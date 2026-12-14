@@ -1,0 +1,7 @@
+[package]
+name = "chant_codegen"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+chant_core = { path = "../chant_core" }

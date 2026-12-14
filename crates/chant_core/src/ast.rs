@@ -1,0 +1,241 @@
+use std::fmt;
+
+use crate::lexer::InterpPart;
+use crate::span::Span;
+
+/// Compact index into `Program::exprs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ExprId(pub u32);
+
+/// Compact index into `Program::stmts`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct StmtId(pub u32);
+
+/// The 4 strictly locked core types in Chant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Type {
+    Text,
+    Number,
+    List,
+    Flag,
+}
+
+impl Type {
+    /// Returns the visual CLI type badge for this type.
+    #[inline]
+    pub const fn badge(self) -> &'static str {
+        match self {
+            Type::Text => "[TEXT]",
+            Type::Number => "[NUMBER]",
+            Type::List => "[LIST]",
+            Type::Flag => "[FLAG]",
+        }
+    }
+}
+
+impl fmt::Display for Type {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Type::Text => f.write_str("TEXT"),
+            Type::Number => f.write_str("NUMBER"),
+            Type::List => f.write_str("LIST"),
+            Type::Flag => f.write_str("FLAG"),
+        }
+    }
+}
+
+/// Flat arena-backed AST for a Chant program.
+#[derive(Debug, Clone)]
+pub struct Program<'src> {
+    pub exprs: Vec<Expr<'src>>,
+    pub stmts: Vec<Stmt<'src>>,
+    pub root: Vec<StmtId>,
+}
+
+impl<'src> Program<'src> {
+    /// Creates an empty program arena.
+    pub fn new() -> Self {
+        Self {
+            exprs: Vec::new(),
+            stmts: Vec::new(),
+            root: Vec::new(),
+        }
+    }
+
+    /// Allocates an expression node and returns its handle.
+    #[inline]
+    pub fn alloc_expr(&mut self, expr: Expr<'src>) -> ExprId {
+        let id = ExprId(self.exprs.len() as u32);
+        self.exprs.push(expr);
+        id
+    }
+
+    /// Allocates a statement node and returns its handle.
+    #[inline]
+    pub fn alloc_stmt(&mut self, stmt: Stmt<'src>) -> StmtId {
+        let id = StmtId(self.stmts.len() as u32);
+        self.stmts.push(stmt);
+        id
+    }
+
+    /// Borrows an expression node by ID.
+    #[inline]
+    pub fn expr(&self, id: ExprId) -> &Expr<'src> {
+        &self.exprs[id.0 as usize]
+    }
+
+    /// Borrows a statement node by ID.
+    #[inline]
+    pub fn stmt(&self, id: StmtId) -> &Stmt<'src> {
+        &self.stmts[id.0 as usize]
+    }
+}
+
+impl<'src> Default for Program<'src> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Expression AST node.
+#[derive(Debug, Clone)]
+pub struct Expr<'src> {
+    pub kind: ExprKind<'src>,
+    pub span: Span,
+}
+
+/// Unary operator variants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnaryOp {
+    Neg,
+    Not,
+}
+
+/// Binary operator variants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    And,
+    Or,
+    Is,
+}
+
+/// Expression variants.
+#[derive(Debug, Clone)]
+pub enum ExprKind<'src> {
+    Str {
+        raw: &'src str,
+        parts: Vec<InterpPart<'src>>,
+    },
+    Num {
+        value: f64,
+        raw: &'src str,
+    },
+    Bool(bool),
+    List(Vec<ExprId>),
+    Var(&'src str),
+    Unary {
+        op: UnaryOp,
+        expr: ExprId,
+    },
+    Binary {
+        op: BinOp,
+        lhs: ExprId,
+        rhs: ExprId,
+    },
+    IsEmpty(ExprId),
+}
+
+/// Statement AST node.
+#[derive(Debug, Clone)]
+pub struct Stmt<'src> {
+    pub kind: StmtKind<'src>,
+    pub span: Span,
+}
+
+/// Assignment operator variants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssignOp {
+    Set,
+    AddAssign,
+    Inc,
+}
+
+/// Mandatory failure guard attached to risky operations.
+#[derive(Debug, Clone)]
+pub enum Guard {
+    Stop {
+        message: ExprId,
+        span: Span,
+    },
+    Skip {
+        span: Span,
+    },
+    Block {
+        body: Vec<StmtId>,
+        span: Span,
+    },
+}
+
+/// Statement variants.
+#[derive(Debug, Clone)]
+pub enum StmtKind<'src> {
+    Decl {
+        mutable: bool,
+        name: &'src str,
+        name_span: Span,
+        value: ExprId,
+    },
+    Assign {
+        name: &'src str,
+        name_span: Span,
+        op: AssignOp,
+        value: Option<ExprId>,
+    },
+    Ask {
+        prompt: ExprId,
+        target: &'src str,
+        target_span: Span,
+        guard: Option<Guard>,
+    },
+    ToNumber {
+        source: &'src str,
+        source_span: Span,
+        target: &'src str,
+        target_span: Span,
+        guard: Option<Guard>,
+    },
+    Show {
+        value: ExprId,
+    },
+    Calc {
+        expr: ExprId,
+        target: &'src str,
+        target_span: Span,
+    },
+    If {
+        cond: ExprId,
+        then_body: Vec<StmtId>,
+        else_body: Option<Vec<StmtId>>,
+        inline: bool,
+    },
+    Stop {
+        message: ExprId,
+    },
+    Skip,
+    Run {
+        command: ExprId,
+        target: Option<(&'src str, Span)>,
+        guard: Option<Guard>,
+    },
+}
