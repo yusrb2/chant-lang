@@ -23,6 +23,13 @@ pub fn emit_rust(checked: &CheckedProgram<'_>) -> String {
         )
     });
 
+    let needs_args = checked.program.exprs.iter().any(|e| matches!(e.kind, ExprKind::Args))
+        || checked
+            .program
+            .stmts
+            .iter()
+            .any(|s| matches!(s.kind, StmtKind::Arg { .. }) || matches!(s.kind, StmtKind::Each { list: "args", .. }));
+
     let mut emitter = RustEmitter {
         checked,
         out: String::with_capacity(1024),
@@ -34,10 +41,30 @@ pub fn emit_rust(checked: &CheckedProgram<'_>) -> String {
         emitter.out.push_str("use std::io::{self, Write};\n\n");
     }
 
-    emitter.out.push_str("fn main() {\n");
     let root = checked.program.root.clone();
+    let mut task_defs = Vec::new();
+    for &id in &root {
+        if let StmtKind::Task { name, body, .. } = &checked.program.stmt(id).kind {
+            task_defs.push((*name, body.clone()));
+        }
+    }
+
+    emitter.out.push_str("fn main() {\n");
+    if needs_args {
+        emitter
+            .out
+            .push_str("    let args: Vec<String> = std::env::args().skip(1).collect();\n");
+    }
     emitter.emit_block(&root, 1);
     emitter.out.push_str("}\n");
+
+    for (name, body) in &task_defs {
+        let _ = writeln!(emitter.out, "\nfn {name}() {{");
+        emitter.push_scope();
+        emitter.emit_block(body, 1);
+        emitter.pop_scope();
+        emitter.out.push_str("}\n");
+    }
 
     if emitter.needs_ask_helper {
         emitter.out.push_str(
@@ -342,6 +369,21 @@ impl<'a, 'src> RustEmitter<'a, 'src> {
                 };
                 self.emit_fallible_bind(target, &opt_expr, guard.as_ref(), level, fallback);
             }
+            StmtKind::Arg {
+                index,
+                target,
+                guard,
+                ..
+            } => {
+                let idx_rs = self.emit_expr(index);
+                let opt_expr = format!("args.get((({idx_rs} as usize).saturating_sub(1))).cloned()");
+                self.emit_fallible_bind(target, &opt_expr, guard.as_ref(), level, "String::new()");
+            }
+            StmtKind::Task { .. } => {}
+            StmtKind::Do { name, .. } => {
+                self.indent(level);
+                let _ = writeln!(self.out, "{name}();");
+            }
         }
     }
 
@@ -533,11 +575,13 @@ impl<'a, 'src> RustEmitter<'a, 'src> {
                 format!("vec![{}]", elems.join(", "))
             }
             ExprKind::Var(name) => (*name).to_string(),
+            ExprKind::Args => "args".to_string(),
             ExprKind::Unary { op, expr } => {
                 let inner = self.emit_expr(*expr);
                 match op {
                     UnaryOp::Neg => format!("-{inner}"),
                     UnaryOp::Not => format!("!{inner}"),
+                    UnaryOp::Trim => format!("{inner}.trim().to_string()"),
                 }
             }
             ExprKind::IsEmpty(inner) => {
@@ -553,6 +597,17 @@ impl<'a, 'src> RustEmitter<'a, 'src> {
                 format!("({inner_rs}.len() as f64)")
             }
             ExprKind::Binary { op, lhs, rhs } => {
+                if matches!(op, BinOp::Contains | BinOp::StartsWith | BinOp::EndsWith) {
+                    let l = self.emit_expr(*lhs);
+                    let r = self.emit_expr_as_str(*rhs);
+                    let method = match op {
+                        BinOp::Contains => "contains",
+                        BinOp::StartsWith => "starts_with",
+                        BinOp::EndsWith => "ends_with",
+                        _ => unreachable!(),
+                    };
+                    return format!("{l}.{method}({r})");
+                }
                 let l = self.emit_expr(*lhs);
                 let r = self.emit_expr(*rhs);
                 let sym = match op {
@@ -569,6 +624,7 @@ impl<'a, 'src> RustEmitter<'a, 'src> {
                     BinOp::Ge => ">=",
                     BinOp::And => "&&",
                     BinOp::Or => "||",
+                    BinOp::Contains | BinOp::StartsWith | BinOp::EndsWith => unreachable!(),
                 };
                 format!("{l} {sym} {r}")
             }

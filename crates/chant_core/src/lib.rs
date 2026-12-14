@@ -417,4 +417,17 @@ task helper:
 ";
         assert!(compile_frontend(task_ok).is_ok());
     }
+
+    #[test]
+    fn checks_examples_log_filter_chs_end_to_end() {
+        let src = include_str!("../../../examples/log_filter.chs");
+        let checked = compile_frontend(src).expect("examples/log_filter.chs must pass check");
+        assert!(checked
+            .symbols
+            .iter()
+            .any(|s| s.name == "log_path" && s.ty == ast::Type::Text && s.tainted));
+        assert!(checked.symbols.iter().any(|s| {
+            s.name == "matches" && s.ty == ast::Type::List(Some(ast::ElemType::Text)) && s.tainted
+        }));
+    }
 }
