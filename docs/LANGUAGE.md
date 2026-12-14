@@ -216,3 +216,12 @@ run exec ["ls", [dir]] or stop "Failed"
 # Blocked: bare `stop` or `skip` outside an `each` loop
 # Fix: use `stop "message"` to exit the program, or place `stop`/`skip` inside `each`.
 ```
+
+---
+
+## 12. Tooling & Ergonomics (`V0.7`)
+
+- **Cached Run:** `chant run <file.chs>` caches compiled native binaries under `${XDG_CACHE_HOME:-~/.cache}/chant/bin-<fnv1a>` (`--no-cache` bypasses, `--verbose` prints hit/miss timing, `-- <args...>` forwards CLI arguments).
+- **Portable Static Binaries:** `chant build <file.chs> --static [-o <out>]` probes `musl-gcc`, `zig cc -target <arch>-linux-musl`, or `gcc -static` with `-Os -ffunction-sections -fdata-sections -Wl,--gc-sections -s`.
+- **Live Watch:** `chant watch <file.chs> [--run]` polls file `mtime` every `150ms` to auto-check or auto-run on save.
+- **Zero-Dependency LSP:** `chant lsp` serves `initialize`, `didOpen`, `didChange`, and `publishDiagnostics` (`E001`–`E010`) over JSON-RPC stdio (see [Neovim](editors/neovim/chant.lua) and [Helix](editors/helix/languages.toml)).
