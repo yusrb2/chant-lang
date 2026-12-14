@@ -1,0 +1,227 @@
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+const CHANT_BIN: &str = env!("CARGO_BIN_EXE_chant");
+const MAX_BINARY_BYTES: u64 = 20 * 1024;
+
+struct TempDirGuard {
+    path: PathBuf,
+}
+
+impl TempDirGuard {
+    fn new(label: &str) -> Self {
+        let dir = PathBuf::from(format!(
+            "/tmp/chant_e2e_{}_{}",
+            std::process::id(),
+            label
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        Self { path: dir }
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .expect("canonicalize repo root")
+}
+
+fn build_example(chs_path: &Path, out_bin: &Path) {
+    let out = Command::new(CHANT_BIN)
+        .arg("build")
+        .arg(chs_path)
+        .arg("-o")
+        .arg(out_bin)
+        .output()
+        .expect("run chant build");
+
+    assert!(
+        out.status.success(),
+        "chant build failed for {}: stdout={} stderr={}",
+        chs_path.display(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let size = fs::metadata(out_bin).expect("stat built binary").len();
+    assert!(
+        size < MAX_BINARY_BYTES,
+        "binary {} size ({size} bytes) exceeded {MAX_BINARY_BYTES} bytes",
+        out_bin.display()
+    );
+}
+
+#[test]
+fn e2e_hello_valid_and_invalid_stdin() {
+    let tmp = TempDirGuard::new("hello");
+    let bin = tmp.path.join("hello_bin");
+    let src = repo_root().join("examples/hello.chs");
+    build_example(&src, &bin);
+
+    // Valid input
+    let mut child = Command::new(&bin)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn hello_bin");
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(b"Budi\n25\n")
+        .expect("write stdin");
+    let ok_out = child.wait_with_output().expect("wait hello_bin");
+    assert!(ok_out.status.success(), "expected exit 0 on valid input");
+    assert!(ok_out.stderr.is_empty(), "unexpected stderr");
+    let stdout = String::from_utf8_lossy(&ok_out.stdout);
+    assert!(stdout.contains("Access granted for Budi on Chant!"));
+    assert!(stdout.contains("Age: 25, Score: 31, Tags: [fast, tiny, safe]"));
+
+    // Invalid non-numeric age triggers `or stop` guard
+    let mut bad_child = Command::new(&bin)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn hello_bin invalid");
+    bad_child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(b"Budi\nabc\n")
+        .expect("write invalid stdin");
+    let bad_out = bad_child.wait_with_output().expect("wait invalid");
+    assert_eq!(bad_out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&bad_out.stderr);
+    assert!(stderr.contains("Error: Age must be a valid number"));
+}
+
+#[test]
+fn e2e_list_ops() {
+    let tmp = TempDirGuard::new("list_ops");
+    let bin = tmp.path.join("list_ops_bin");
+    let src = repo_root().join("examples/list_ops.chs");
+    build_example(&src, &bin);
+
+    let out = Command::new(&bin).output().expect("run list_ops_bin");
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Active tasks (3): [lex, check, codegen]"));
+    assert!(stdout.contains(" -> Running stage: lex"));
+    assert!(stdout.contains(" -> Running stage: codegen"));
+    assert!(!stdout.contains(" -> Running stage: check"));
+    assert!(stdout.contains("Score: 10"));
+    assert!(stdout.contains("Score: 42"));
+    assert!(!stdout.contains("Score: 99"));
+}
+
+#[test]
+fn e2e_file_and_capture() {
+    let tmp = TempDirGuard::new("file_and_capture");
+    let bin = tmp.path.join("file_cap_bin");
+    let src = repo_root().join("examples/file_and_capture.chs");
+    build_example(&src, &bin);
+
+    let out = Command::new(&bin).output().expect("run file_cap_bin");
+    let _ = fs::remove_file("/tmp/chant_v03_demo.txt");
+
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("File bytes captured cleanly."));
+    assert!(stdout.contains("Read 3 line(s) from /tmp/chant_v03_demo.txt:"));
+    assert!(stdout.contains(" - alpha"));
+    assert!(stdout.contains(" - beta"));
+    assert!(stdout.contains(" - gamma"));
+    assert!(stdout.contains(" * captured: one"));
+    assert!(stdout.contains(" * captured: two"));
+}
+
+#[test]
+fn e2e_log_filter() {
+    let tmp = TempDirGuard::new("log_filter");
+    let bin = tmp.path.join("log_filter_bin");
+    let src = repo_root().join("examples/log_filter.chs");
+    build_example(&src, &bin);
+
+    let sample_log = tmp.path.join("app.log");
+    fs::write(
+        &sample_log,
+        "# ignored comment\nINFO ok\n  ERROR disk full  \n\nERROR timeout\n",
+    )
+    .expect("write sample log");
+
+    let out = Command::new(&bin)
+        .arg(&sample_log)
+        .arg("ERROR")
+        .output()
+        .expect("run log_filter_bin");
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Matched 2 line(s) containing 'ERROR':"));
+    assert!(stdout.contains("  ERROR disk full"));
+    assert!(stdout.contains("  ERROR timeout"));
+
+    // Missing args triggers `arg` guard
+    let fail = Command::new(&bin).output().expect("run without args");
+    assert_eq!(fail.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&fail.stderr).contains("Error: Usage: log_filter"));
+}
+
+#[test]
+fn e2e_safe_exec_env_exists_prevents_shell_injection() {
+    let tmp = TempDirGuard::new("safe_exec");
+    let chs = tmp.path.join("safe_exec_test.chs");
+    let bin = tmp.path.join("safe_exec_bin");
+
+    let script = r#"env "CHANT_TEST_FILE" into [target] or stop "CHANT_TEST_FILE missing"
+if [target] does not exist:
+    run exec ["touch", [target]] or stop "Touch failed"
+if [target] exists:
+    show "SAFE_EXEC_OK"
+"#;
+    fs::write(&chs, script).expect("write safe_exec_test.chs");
+    build_example(&chs, &bin);
+
+    // Shell metacharacters must be treated literally by execvp, NEVER executed by a shell.
+    let metachar_name = "evil; touch pwned.txt";
+    let ok = Command::new(&bin)
+        .current_dir(&tmp.path)
+        .env("CHANT_TEST_FILE", metachar_name)
+        .output()
+        .expect("run safe_exec_bin");
+
+    assert!(
+        ok.status.success(),
+        "expected exit 0, stderr={}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    assert!(String::from_utf8_lossy(&ok.stdout).contains("SAFE_EXEC_OK"));
+    assert!(
+        tmp.path.join(metachar_name).exists(),
+        "literal file with metacharacters should have been created"
+    );
+    assert!(
+        !tmp.path.join("pwned.txt").exists(),
+        "shell injection occurred: pwned.txt must NOT exist"
+    );
+
+    // Missing env var triggers `or stop` guard
+    let missing = Command::new(&bin)
+        .current_dir(&tmp.path)
+        .env_remove("CHANT_TEST_FILE")
+        .output()
+        .expect("run without env var");
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("Error: CHANT_TEST_FILE missing"));
+}
