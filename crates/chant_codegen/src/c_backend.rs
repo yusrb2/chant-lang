@@ -487,7 +487,7 @@ static void chant_track_alloc(void *ptr, int kind) {
 
         if self.usage.uses_text_list {
             self.out.push_str(
-                r#"static char *chant_strdup(const char *s) {
+                r#"static char *chant_strdup(const char * restrict s) {
     size_t n = strlen(s) + 1;
     char *copy = (char *)chant_xmalloc(n);
     memcpy(copy, s, n);
@@ -625,7 +625,7 @@ static void chant_flag_list_add(ChantFlagList l, bool v) {
 
         if self.usage.uses_ask {
             self.out.push_str(
-                r#"static int chant_ask(const char *prompt, char *buf, size_t cap) {
+                r#"static int chant_ask(const char * restrict prompt, char * restrict buf, size_t cap) {
     if (prompt && prompt[0] != '\0') {
         printf("%s ", prompt);
         fflush(stdout);
@@ -647,7 +647,7 @@ static void chant_flag_list_add(ChantFlagList l, bool v) {
 
         if self.usage.uses_to_number {
             self.out.push_str(
-                r#"static int chant_to_number(const char *s, double *out) {
+                r#"static int chant_to_number(const char * restrict s, double * restrict out) {
     if (!s || s[0] == '\0') return 0;
     errno = 0;
     char *end = NULL;
@@ -767,7 +767,7 @@ static void chant_flag_list_add(ChantFlagList l, bool v) {
 
         if self.usage.uses_read_text {
             self.out.push_str(
-                r#"static int chant_read_text(const char *path, char *buf, size_t cap) {
+                r#"static int chant_read_text(const char * restrict path, char * restrict buf, size_t cap) {
     if (!path || !buf || cap == 0) return 0;
     FILE *fp = fopen(path, "rb");
     if (!fp) {
@@ -804,7 +804,7 @@ static void chant_flag_list_add(ChantFlagList l, bool v) {
 
         if self.usage.uses_write {
             self.out.push_str(
-                r#"static int chant_write_file(const char *path, const char *content, int append) {
+                r#"static int chant_write_file(const char * restrict path, const char * restrict content, int append) {
     if (!path || !content) return 0;
     FILE *fp = fopen(path, append ? "ab" : "wb");
     if (!fp) return 0;
@@ -821,7 +821,7 @@ static void chant_flag_list_add(ChantFlagList l, bool v) {
 
         if self.usage.uses_capture_text {
             self.out.push_str(
-                r#"static int chant_capture_text(const char *cmd, char *out, size_t cap) {
+                r#"static inline int chant_capture_text(const char * restrict cmd, char * restrict out, size_t cap) {
     return chant_run(cmd, out, cap);
 }
 
@@ -846,7 +846,7 @@ static void chant_flag_list_add(ChantFlagList l, bool v) {
 
         if self.usage.uses_cli_args {
             self.out.push_str(
-                r#"CHANT_UNUSED static int chant_arg(double idx, char *buf, size_t cap) {
+                r#"CHANT_UNUSED static inline int chant_arg(double idx, char * restrict buf, size_t cap) {
     if (!chant_cli_args || !buf || cap == 0) return 0;
     long long i = (long long)idx;
     if (i < 1 || (double)i != idx || (size_t)i > chant_cli_args->len) {
@@ -863,7 +863,7 @@ static void chant_flag_list_add(ChantFlagList l, bool v) {
 
         if self.usage.uses_env {
             self.out.push_str(
-                r#"static int chant_env(const char *name, char *buf, size_t cap) {
+                r#"static inline int chant_env(const char * restrict name, char * restrict buf, size_t cap) {
     if (!name || !buf || cap == 0) return 0;
     const char *val = getenv(name);
     if (!val || val[0] == '\0') {
@@ -880,7 +880,7 @@ static void chant_flag_list_add(ChantFlagList l, bool v) {
 
         if self.usage.uses_contains {
             self.out.push_str(
-                r#"static bool chant_contains(const char *hay, const char *needle) {
+                r#"static inline bool chant_contains(const char * restrict hay, const char * restrict needle) {
     if (!hay || !needle) return false;
     return strstr(hay, needle) != NULL;
 }
@@ -891,7 +891,7 @@ static void chant_flag_list_add(ChantFlagList l, bool v) {
 
         if self.usage.uses_starts_with {
             self.out.push_str(
-                r#"static bool chant_starts_with(const char *s, const char *prefix) {
+                r#"static inline bool chant_starts_with(const char * restrict s, const char * restrict prefix) {
     if (!s || !prefix) return false;
     size_t plen = strlen(prefix);
     return strncmp(s, prefix, plen) == 0;
@@ -903,7 +903,7 @@ static void chant_flag_list_add(ChantFlagList l, bool v) {
 
         if self.usage.uses_ends_with {
             self.out.push_str(
-                r#"static bool chant_ends_with(const char *s, const char *suffix) {
+                r#"static inline bool chant_ends_with(const char * restrict s, const char * restrict suffix) {
     if (!s || !suffix) return false;
     size_t slen = strlen(s);
     size_t xlen = strlen(suffix);
@@ -917,7 +917,7 @@ static void chant_flag_list_add(ChantFlagList l, bool v) {
 
         if self.usage.uses_trim {
             self.out.push_str(
-                r#"static const char *chant_trim(const char *s) {
+                r#"static inline const char *chant_trim(const char * restrict s) {
     static char bufs[4][4096];
     static int idx = 0;
     char *b = bufs[idx];
