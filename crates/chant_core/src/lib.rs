@@ -1,6 +1,7 @@
 pub mod ast;
 pub mod checker;
 pub mod diagnostics;
+pub mod ir;
 pub mod lexer;
 pub mod parser;
 pub mod span;
@@ -491,5 +492,19 @@ run \"echo [cmd]\" or stop \"Failed\"
             .symbols
             .iter()
             .any(|s| s.name == "target" && s.ty == ast::Type::Text && s.tainted));
+    }
+
+    #[test]
+    fn lowers_checked_ast_to_typed_ir() {
+        let src = "\
+calc 2 + 3 * 4 -> [total]
+show \"Total: [total]\"
+";
+        let checked = compile_frontend(src).expect("should compile");
+        let ir = ir::lower_to_ir(&checked);
+        let text = ir::format_ir(&ir, true);
+        assert!(text.contains("# Chant IR (raw, unoptimized)"));
+        assert!(text.contains("let total: NUMBER"));
+        assert!(text.contains("show [TEXT]"));
     }
 }
