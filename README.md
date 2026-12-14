@@ -86,6 +86,18 @@ Chant rejects unsafe patterns at compile time with actionable diagnostics (`Line
 
 Run `chant check examples/guard_demo.chs` to see all diagnostics in action.
 
+## Benchmarks (`benchmarks/run_bench.sh`)
+
+10,000-line log filtering workload (`trim`, `contains "ERROR"`, `contains "WARN"`, counting totals across 7 runs after warmup; Linux `x86_64`, GCC 16, Python 3.14.10):
+
+| Runtime                | Artifact Size         | Median Time | Peak RSS |
+| :--------------------- | :-------------------- | ----------: | -------: |
+| **Chant (C99 native)** | `14.23 KB` standalone |   `2.81 ms` | `2576 KB` |
+| Python 3               | `372 B` + runtime     |  `11.97 ms` | `11672 KB` |
+| Bash (builtin loop)    | `465 B` + bash        | `256.60 ms` | `5748 KB` |
+
+Reproduce locally: `./benchmarks/run_bench.sh`
+
 ## Documentation & Editors
 
 - [Language Cheat Sheet & Guardrails Reference](docs/LANGUAGE.md)
