@@ -27,3 +27,11 @@ if [ok] is true:
 # 6. Command Injection Shield (tainted `ask` input passed directly to `run`)
 ask "Folder name:" -> [folder] or stop "Folder required"
 run "ls [folder]" or stop "Command failed"
+
+# 7. LIST Strict Type Lock (adding TEXT into LIST<NUMBER> forbidden)
+mut nums: [1, 2]
+add "oops" to [nums]
+
+# 8. LIST Immutability by Default (mutating non-mut list forbidden)
+frozen: ["a", "b"]
+add "c" to [frozen]

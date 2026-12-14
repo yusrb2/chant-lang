@@ -244,4 +244,18 @@ each c in [cmds]:
             .iter()
             .any(|d| d.code == "E006"));
     }
+
+    #[test]
+    fn checks_examples_list_ops_chs_end_to_end() {
+        let src = include_str!("../../../examples/list_ops.chs");
+        let checked = compile_frontend(src).expect("examples/list_ops.chs must pass check");
+        assert!(checked
+            .symbols
+            .iter()
+            .any(|s| s.name == "tasks" && s.ty == ast::Type::List(Some(ast::ElemType::Text))));
+        assert!(checked
+            .symbols
+            .iter()
+            .any(|s| s.name == "scores" && s.ty == ast::Type::List(Some(ast::ElemType::Number))));
+    }
 }
