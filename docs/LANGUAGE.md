@@ -1,0 +1,199 @@
+# Chant V0.5 Language Reference
+
+One-page syntax and guardrail cheat sheet for `.chs` scripts.
+
+---
+
+## 1. Locked Core Types & Mutability
+
+Chant has 4 locked core types. Type is inferred on declaration and never implicitly coerced.
+
+```chant
+name: "Chant"                 # TEXT   (immutable)
+tax: 0.11                     # NUMBER (immutable, IEEE-754 f64)
+active: true                  # FLAG   (immutable, true | false)
+tags: ["fast", "tiny"]        # LIST<TEXT> (immutable homogeneous list)
+
+mut counter: 0                # mutable NUMBER
+counter += 2
+counter++
+```
+
+Read variables with square brackets `[var]`, including inside strings:
+
+```chant
+show "App: [name], count: [counter]"
+```
+
+---
+
+## 2. Input, Conversion & Math
+
+```chant
+ask "Age:" -> [raw_age] or stop "Age is required"
+to number [raw_age] -> [age] or stop "Must be a valid number"
+calc [age] * 2 + [counter] -> [score]
+```
+
+Failure guards (`or`) accept `or stop "msg"`, `or skip`, or an indented `or:` fallback block.
+
+---
+
+## 3. Control Flow & Inline Guards
+
+```chant
+if [user] is empty -> stop "Name cannot be empty"
+
+if [age] >= 18 and [active] is true:
+    show "Adult"
+else:
+    show "Minor"
+```
+
+Boolean operators: `and`, `or`, `not`, `==`, `!=`, `<`, `<=`, `>`, `>=`, `is`, `is not`, `is empty`, `is not empty`.
+
+---
+
+## 4. `LIST` Operations & Bounded `each` Loops
+
+```chant
+mut items: []                 # locks to TEXT or NUMBER on first `add`
+add "alpha" to [items]
+add "beta" to [items]
+remove "alpha" from [items]
+
+calc count of [items] -> [n]
+if [items] is not empty:
+    each item in [items]:
+        if [item] is "skip_me" -> skip
+        if [item] is "halt" -> stop
+        show "Item: [item]"
+```
+
+Inside `each`, bare `skip` continues to the next element and bare `stop` breaks out of the loop.
+
+---
+
+## 5. Safe File I/O (`read`, `write`, `append`)
+
+Every file operation requires an `or` guard. Data read from disk is marked **tainted**.
+
+```chant
+write "alpha\nbeta\n" to "/tmp/data.txt" or stop "Write failed"
+append "gamma\n" to "/tmp/data.txt" or stop "Append failed"
+
+read text from "/tmp/data.txt" into [body] or stop "Read failed"
+read lines from "/tmp/data.txt" into [lines] or stop "Read lines failed"
+```
+
+---
+
+## 6. Command Execution (`run`, `capture`)
+
+```chant
+capture text from "uname -s" into [kernel] or stop "Failed"
+capture lines from "printf 'a\nb\n'" into [rows] or stop "Failed"
+run "true" or stop "Command failed"
+```
+
+`capture` output is marked **tainted**. Passing tainted variables into `run` or `capture` is rejected at compile time (`E006`).
+
+---
+
+## 7. CLI Arguments (`arg`, `args`)
+
+```chant
+arg 1 into [log_path] or stop "Usage: tool <logfile>"
+calc count of args -> [argc]
+
+each a in args:
+    show "Arg: [a]"
+```
+
+CLI arguments (`arg` and `args`) are external untrusted input and are marked **tainted**.
+
+---
+
+## 8. Text Predicates & `trim`
+
+```chant
+clean: trim [raw_line]
+if [clean] starts with "#":
+    show "Comment"
+if [clean] contains "ERROR" and not ([clean] ends with "IGNORE"):
+    show "Alert: [clean]"
+```
+
+---
+
+## 9. Modular Tasks (`task` / `do`)
+
+`task` blocks live at the top level, keep their own local scope, and reset the 3-level nesting counter:
+
+```chant
+task banner:
+    title: "Log Filter"
+    show "=== [title] ==="
+
+do banner
+```
+
+---
+
+## 10. Mentor Guardrails Catalog (`E001`–`E010`)
+
+### `E001` — Strict Type Lock
+```chant
+# Blocked:
+calc "Score: " + 10 -> [x]      # TEXT + NUMBER is forbidden
+# Fix: use interpolation
+msg: "Score: 10"
+```
+
+### `E002` — Immutability by Default
+```chant
+# Blocked:
+count: 0
+count++                         # immutable
+# Fix:
+mut count: 0
+count++
+```
+
+### `E003` — Boolean Conditions Required
+```chant
+# Blocked:
+if [count]:
+    show "non-zero"
+# Fix:
+if [count] > 0:
+    show "non-zero"
+```
+
+### `E004` — Mandatory `or` Guard
+```chant
+# Blocked:
+read text from "/tmp/f.txt" into [doc]
+# Fix:
+read text from "/tmp/f.txt" into [doc] or stop "Cannot read file"
+```
+
+### `E005` — Complexity Depth Limit (Max 3 Levels)
+```chant
+# Blocked: 4 nested `if`/`each` blocks
+# Fix: flatten with early `if ... -> stop` guards or extract a `task`.
+```
+
+### `E006` — Command Injection Shield
+```chant
+# Blocked:
+ask "Folder:" -> [dir] or stop "Required"
+run "ls [dir]" or stop "Failed"
+# Fix: convert numeric inputs with `to number`, or avoid interpolating untrusted input into shell strings.
+```
+
+### `E009` — Loop Control Scope
+```chant
+# Blocked: bare `stop` or `skip` outside an `each` loop
+# Fix: use `stop "message"` to exit the program, or place `stop`/`skip` inside `each`.
+```
