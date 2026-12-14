@@ -577,7 +577,28 @@ impl<'a, 'src> RustEmitter<'a, 'src> {
 }
 
 fn escape_rust_str(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                if let Some(&next) = chars.peek() {
+                    if matches!(next, '"' | '\\' | 'n' | 't' | 'r') {
+                        out.push('\\');
+                        out.push(chars.next().unwrap());
+                        continue;
+                    }
+                }
+                out.push_str("\\\\");
+            }
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 fn escape_rust_fmt(s: &str) -> String {
