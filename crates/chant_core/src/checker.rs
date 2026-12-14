@@ -1,5 +1,5 @@
 use crate::ast::{
-    AssignOp, BinOp, ExprId, ExprKind, Guard, Program, StmtId, StmtKind, Type, UnaryOp,
+    AssignOp, BinOp, ElemType, ExprId, ExprKind, Guard, Program, StmtId, StmtKind, Type, UnaryOp,
 };
 use crate::diagnostics::Diagnostic;
 use crate::lexer::InterpPart;
@@ -34,6 +34,7 @@ struct Checker<'src> {
     scopes: Vec<Vec<usize>>,
     expr_types: Vec<Type>,
     diags: Vec<Diagnostic>,
+    loop_depth: usize,
 }
 
 const MAX_NESTING_DEPTH: usize = 3;
@@ -47,6 +48,7 @@ pub fn check<'src>(program: Program<'src>) -> Result<CheckedProgram<'src>, Vec<D
         scopes: vec![Vec::new()],
         expr_types: vec![Type::Text; expr_len],
         diags: Vec::new(),
+        loop_depth: 0,
     };
 
     let root_ids = checker.program.root.clone();
@@ -158,6 +160,107 @@ impl<'src> Checker<'src> {
         }
     }
 
+    fn check_depth(&mut self, next_depth: usize, span: Span, context: &str) {
+        if next_depth > MAX_NESTING_DEPTH {
+            self.diags.push(Diagnostic::error(
+                "E005",
+                "Complexity Depth Limit Exceeded",
+                format!(
+                    "{context} nesting depth {next_depth} exceeds the maximum allowed depth of {MAX_NESTING_DEPTH}."
+                ),
+                "Reduce nesting with early `if ... -> stop` guards or extract a helper function.",
+                span,
+            ));
+        }
+    }
+
+    fn check_list_mutation_target(
+        &mut self,
+        list: &'src str,
+        list_span: Span,
+        val_eval: &ExprEval,
+        val_span: Span,
+        op_name: &str,
+        allow_lock_empty: bool,
+    ) {
+        let Some(sym_idx) = self.lookup(list) else {
+            self.diags.push(Diagnostic::error(
+                "E007",
+                "Undefined Variable",
+                format!("List variable `{list}` has not been declared yet."),
+                format!("Declare it first, e.g., `mut {list}: []`."),
+                list_span,
+            ));
+            return;
+        };
+
+        let sym = &self.symbols[sym_idx];
+        if !sym.mutable {
+            self.diags.push(Diagnostic::error(
+                "E002",
+                "Immutability Violation",
+                format!("Cannot `{op_name}` on `{list}` because lists are immutable by default."),
+                format!("Change the declaration to `mut {list}: ...` to allow mutation."),
+                list_span,
+            ));
+            return;
+        }
+
+        let Type::List(elem_opt) = sym.ty else {
+            self.diags.push(Diagnostic::error(
+                "E001",
+                "Strict Type Lock Violation",
+                format!("`{op_name}` requires a LIST target, but `{list}` is {}.", sym.ty),
+                "Pass a mutable LIST variable to `add` / `remove`.",
+                list_span,
+            ));
+            return;
+        };
+
+        let Some(val_ty) = val_eval.ty else {
+            return;
+        };
+        let Some(val_elem) = ElemType::from_type(val_ty) else {
+            self.diags.push(Diagnostic::error(
+                "E001",
+                "Strict Type Lock Violation",
+                "Nested LIST elements are not supported in Chant.",
+                "Use scalar values (TEXT, NUMBER, or FLAG) inside a LIST.",
+                val_span,
+            ));
+            return;
+        };
+
+        match elem_opt {
+            None if allow_lock_empty => {
+                self.symbols[sym_idx].ty = Type::List(Some(val_elem));
+            }
+            None => {}
+            Some(expected) if expected != val_elem => {
+                self.diags.push(Diagnostic::error(
+                    "E001",
+                    "Strict Type Lock Violation",
+                    format!(
+                        "Cannot `{op_name}` {} into `{list}`, which is locked as {}.",
+                        val_ty,
+                        Type::List(Some(expected))
+                    ),
+                    format!(
+                        "Only {} values can be used with `{list}`.",
+                        expected.to_type()
+                    ),
+                    val_span,
+                ));
+                return;
+            }
+            Some(_) => {}
+        }
+
+        if allow_lock_empty {
+            self.symbols[sym_idx].tainted |= val_eval.tainted;
+        }
+    }
+
     fn check_guard(
         &mut self,
         guard: &Option<Guard>,
@@ -196,17 +299,7 @@ impl<'src> Checker<'src> {
             Guard::Skip { .. } => {}
             Guard::Block { body, span } => {
                 let next_depth = depth + 1;
-                if next_depth > MAX_NESTING_DEPTH {
-                    self.diags.push(Diagnostic::error(
-                        "E005",
-                        "Complexity Depth Limit Exceeded",
-                        format!(
-                            "Block nesting depth {next_depth} exceeds the maximum allowed depth of {MAX_NESTING_DEPTH}."
-                        ),
-                        "Flatten your logic with early `if ... -> stop` guards or extract a helper function.",
-                        *span,
-                    ));
-                }
+                self.check_depth(next_depth, *span, "Block");
                 self.push_scope();
                 self.check_block(body, next_depth);
                 self.pop_scope();
@@ -446,17 +539,7 @@ impl<'src> Checker<'src> {
                     self.check_block(&then_body, depth);
                 } else {
                     let next_depth = depth + 1;
-                    if next_depth > MAX_NESTING_DEPTH {
-                        self.diags.push(Diagnostic::error(
-                            "E005",
-                            "Complexity Depth Limit Exceeded",
-                            format!(
-                                "Indentation depth {next_depth} exceeds the maximum allowed depth of {MAX_NESTING_DEPTH}."
-                            ),
-                            "Reduce nesting with early `if ... -> stop` guards or extract a helper function.",
-                            stmt.span,
-                        ));
-                    }
+                    self.check_depth(next_depth, stmt.span, "Indentation");
                     self.push_scope();
                     self.check_block(&then_body, next_depth);
                     self.pop_scope();
@@ -484,7 +567,112 @@ impl<'src> Checker<'src> {
                 }
             }
 
-            StmtKind::Skip => {}
+            StmtKind::Break => {
+                if self.loop_depth == 0 {
+                    self.diags.push(Diagnostic::error(
+                        "E009",
+                        "Loop Control Outside `each` Loop",
+                        "Bare `stop` can only break out of an `each` loop.",
+                        "To exit the program, provide a message like `stop \"Reason\"`, or move `stop` inside an `each ... in ...:` loop.",
+                        stmt.span,
+                    ));
+                }
+            }
+
+            StmtKind::Skip => {
+                if self.loop_depth == 0 {
+                    self.diags.push(Diagnostic::error(
+                        "E009",
+                        "Loop Control Outside `each` Loop",
+                        "`skip` can only skip iterations inside an `each` loop.",
+                        "Move `skip` inside an `each ... in ...:` loop, or use `or skip` on a risky operation.",
+                        stmt.span,
+                    ));
+                }
+            }
+
+            StmtKind::Add {
+                value,
+                list,
+                list_span,
+            } => {
+                let eval = self.check_expr(value);
+                let val_span = self.program.expr(value).span;
+                self.check_list_mutation_target(list, list_span, &eval, val_span, "add", true);
+            }
+
+            StmtKind::Remove {
+                value,
+                list,
+                list_span,
+            } => {
+                let eval = self.check_expr(value);
+                let val_span = self.program.expr(value).span;
+                self.check_list_mutation_target(list, list_span, &eval, val_span, "remove", false);
+            }
+
+            StmtKind::Each {
+                item,
+                item_span,
+                list,
+                list_span,
+                body,
+            } => {
+                let Some(list_idx) = self.lookup(list) else {
+                    self.diags.push(Diagnostic::error(
+                        "E007",
+                        "Undefined Variable",
+                        format!("List variable `{list}` has not been declared yet."),
+                        format!("Declare `{list}` before iterating over it."),
+                        list_span,
+                    ));
+                    return;
+                };
+
+                let (list_ty, list_tainted) =
+                    (self.symbols[list_idx].ty, self.symbols[list_idx].tainted);
+                let elem_ty = match list_ty {
+                    Type::List(Some(et)) => et,
+                    Type::List(None) => {
+                        self.diags.push(Diagnostic::error(
+                            "E001",
+                            "Strict Type Lock Violation",
+                            format!(
+                                "Cannot iterate over `{list}` because its element type is still unknown (`[]`)."
+                            ),
+                            format!("Initialize `{list}` with typed items or `add` an element before `each`."),
+                            list_span,
+                        ));
+                        return;
+                    }
+                    other => {
+                        self.diags.push(Diagnostic::error(
+                            "E001",
+                            "Strict Type Lock Violation",
+                            format!("`each` requires a LIST to iterate over, but `{list}` is {other}."),
+                            "Pass a LIST variable after `in`.",
+                            list_span,
+                        ));
+                        return;
+                    }
+                };
+
+                let next_depth = depth + 1;
+                self.check_depth(next_depth, stmt.span, "Loop");
+
+                self.push_scope();
+                self.declare(Symbol {
+                    name: item,
+                    ty: elem_ty.to_type(),
+                    mutable: false,
+                    tainted: list_tainted,
+                    span: item_span,
+                });
+                self.loop_depth += 1;
+                self.check_block(&body, next_depth);
+                self.loop_depth -= 1;
+                self.pop_scope();
+            }
 
             StmtKind::Run {
                 command,
@@ -554,20 +742,31 @@ impl<'src> Checker<'src> {
                 tainted: false,
             },
             ExprKind::List(items) => {
-                let mut elem_ty: Option<Type> = None;
+                let mut elem_ty: Option<ElemType> = None;
                 let mut tainted = false;
                 for item_id in items {
                     let item_eval = self.check_expr(item_id);
                     tainted |= item_eval.tainted;
                     if let Some(ty) = item_eval.ty {
+                        let Some(et) = ElemType::from_type(ty) else {
+                            self.diags.push(Diagnostic::error(
+                                "E001",
+                                "Strict Type Lock Violation",
+                                "Nested LIST literals are not supported in Chant.",
+                                "Keep list elements as TEXT, NUMBER, or FLAG values.",
+                                self.program.expr(item_id).span,
+                            ));
+                            continue;
+                        };
                         match elem_ty {
-                            None => elem_ty = Some(ty),
-                            Some(expected) if expected != ty => {
+                            None => elem_ty = Some(et),
+                            Some(expected) if expected != et => {
                                 self.diags.push(Diagnostic::error(
                                     "E001",
                                     "Strict Type Lock Violation",
                                     format!(
-                                        "List elements must share the same type; expected {expected}, found {ty}."
+                                        "List elements must share the same type; expected {}, found {ty}.",
+                                        expected.to_type()
                                     ),
                                     "Keep all elements in a LIST the same type.",
                                     self.program.expr(item_id).span,
@@ -578,7 +777,7 @@ impl<'src> Checker<'src> {
                     }
                 }
                 ExprEval {
-                    ty: Some(Type::List),
+                    ty: Some(Type::List(elem_ty)),
                     tainted,
                 }
             }
@@ -646,10 +845,15 @@ impl<'src> Checker<'src> {
                     },
                 }
             }
-            ExprKind::IsEmpty(inner_id) => {
+            ExprKind::IsEmpty(inner_id) | ExprKind::IsNotEmpty(inner_id) => {
                 let inner = self.check_expr(inner_id);
+                let label = if matches!(expr.kind, ExprKind::IsEmpty(_)) {
+                    "is empty"
+                } else {
+                    "is not empty"
+                };
                 match inner.ty {
-                    Some(Type::Text | Type::List) => ExprEval {
+                    Some(Type::Text | Type::List(_)) => ExprEval {
                         ty: Some(Type::Flag),
                         tainted: false,
                     },
@@ -657,8 +861,34 @@ impl<'src> Checker<'src> {
                         self.diags.push(Diagnostic::error(
                             "E001",
                             "Strict Type Lock Violation",
-                            format!("`is empty` can only check TEXT or LIST, found {other}."),
-                            "Use `is empty` on a TEXT or LIST variable.",
+                            format!("`{label}` can only check TEXT or LIST, found {other}."),
+                            format!("Use `{label}` on a TEXT or LIST variable."),
+                            expr.span,
+                        ));
+                        ExprEval {
+                            ty: None,
+                            tainted: false,
+                        }
+                    }
+                    None => ExprEval {
+                        ty: None,
+                        tainted: false,
+                    },
+                }
+            }
+            ExprKind::CountOf(inner_id) => {
+                let inner = self.check_expr(inner_id);
+                match inner.ty {
+                    Some(Type::List(_)) => ExprEval {
+                        ty: Some(Type::Number),
+                        tainted: inner.tainted,
+                    },
+                    Some(other) => {
+                        self.diags.push(Diagnostic::error(
+                            "E001",
+                            "Strict Type Lock Violation",
+                            format!("`count of` requires a LIST, found {other}."),
+                            "Pass a LIST variable to `count of`.",
                             expr.span,
                         ));
                         ExprEval {
@@ -715,7 +945,13 @@ impl<'src> Checker<'src> {
                                 }
                             }
                             BinOp::Eq | BinOp::Ne | BinOp::Is => {
-                                if lt == rt {
+                                let same_or_empty_list = lt == rt
+                                    || matches!(
+                                        (lt, rt),
+                                        (Type::List(None), Type::List(_))
+                                            | (Type::List(_), Type::List(None))
+                                    );
+                                if same_or_empty_list {
                                     Some(Type::Flag)
                                 } else {
                                     self.diags.push(Diagnostic::error(

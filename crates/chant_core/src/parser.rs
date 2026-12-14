@@ -146,6 +146,25 @@ impl<'a, 'src> Parser<'a, 'src> {
         Some((name, open.span.merge(close.span)))
     }
 
+    fn expect_var_target(&mut self, context: &str) -> Option<(&'src str, Span)> {
+        if self.at(TokenKind::LBracket) {
+            return self.expect_bracketed_ident(context);
+        }
+        let tok = self.current();
+        if let TokenKind::Ident(name) = tok.kind {
+            self.advance();
+            return Some((name, tok.span));
+        }
+        self.diags.push(Diagnostic::error(
+            "P002",
+            "Expected Variable Name",
+            format!("Expected `[variable]` or `variable` for {context}."),
+            "Provide a list variable like `[items]` or `items`.",
+            tok.span,
+        ));
+        None
+    }
+
     fn expect_arrow(&mut self, context: &str) -> bool {
         if self.at(TokenKind::Arrow) {
             self.advance();
@@ -265,6 +284,9 @@ impl<'a, 'src> Parser<'a, 'src> {
             TokenKind::Calc => self.parse_calc(),
             TokenKind::If => self.parse_if(),
             TokenKind::Stop => self.parse_stop(),
+            TokenKind::Add => self.parse_add(),
+            TokenKind::Remove => self.parse_remove(),
+            TokenKind::Each => self.parse_each(),
             TokenKind::Skip => {
                 let t = self.advance();
                 if !self.expect_line_end("`skip`") {
@@ -550,6 +572,15 @@ impl<'a, 'src> Parser<'a, 'src> {
 
     fn parse_stop(&mut self) -> Option<StmtId> {
         let stop_tok = self.advance();
+        if self.at(TokenKind::Newline) || self.at(TokenKind::Dedent) || self.at(TokenKind::Eof) {
+            if !self.expect_line_end("`stop` statement") {
+                return None;
+            }
+            return Some(self.program.alloc_stmt(Stmt {
+                kind: StmtKind::Break,
+                span: stop_tok.span,
+            }));
+        }
         let message = self.parse_expr(true)?;
         let end_span = self.program.expr(message).span;
         if !self.expect_line_end("`stop` statement") {
@@ -558,6 +589,116 @@ impl<'a, 'src> Parser<'a, 'src> {
         Some(self.program.alloc_stmt(Stmt {
             kind: StmtKind::Stop { message },
             span: stop_tok.span.merge(end_span),
+        }))
+    }
+
+    fn parse_add(&mut self) -> Option<StmtId> {
+        let add_tok = self.advance();
+        let value = self.parse_expr(false)?;
+        if !self.at(TokenKind::To) {
+            let t = self.current();
+            self.diags.push(Diagnostic::error(
+                "P021",
+                "Expected `to` in `add` Statement",
+                "List append syntax is `add <expr> to [list]`.",
+                "Write `add \"item\" to [my_list]`.",
+                t.span,
+            ));
+            return None;
+        }
+        self.advance();
+        let (list, list_span) = self.expect_var_target("`add` target list")?;
+        if !self.expect_line_end("`add` statement") {
+            return None;
+        }
+        Some(self.program.alloc_stmt(Stmt {
+            kind: StmtKind::Add {
+                value,
+                list,
+                list_span,
+            },
+            span: add_tok.span.merge(list_span),
+        }))
+    }
+
+    fn parse_remove(&mut self) -> Option<StmtId> {
+        let rem_tok = self.advance();
+        let value = self.parse_expr(false)?;
+        if !matches!(self.current().kind, TokenKind::Ident("from")) {
+            let t = self.current();
+            self.diags.push(Diagnostic::error(
+                "P022",
+                "Expected `from` in `remove` Statement",
+                "List removal syntax is `remove <expr> from [list]`.",
+                "Write `remove \"item\" from [my_list]`.",
+                t.span,
+            ));
+            return None;
+        }
+        self.advance();
+        let (list, list_span) = self.expect_var_target("`remove` target list")?;
+        if !self.expect_line_end("`remove` statement") {
+            return None;
+        }
+        Some(self.program.alloc_stmt(Stmt {
+            kind: StmtKind::Remove {
+                value,
+                list,
+                list_span,
+            },
+            span: rem_tok.span.merge(list_span),
+        }))
+    }
+
+    fn parse_each(&mut self) -> Option<StmtId> {
+        let each_tok = self.advance();
+        let item_tok = self.current();
+        let item = match item_tok.kind {
+            TokenKind::Ident(name) => {
+                self.advance();
+                name
+            }
+            _ => {
+                self.diags.push(Diagnostic::error(
+                    "P023",
+                    "Expected Loop Variable Name After `each`",
+                    "Loop syntax is `each item in [list]:`.",
+                    "Provide an identifier for the loop item, e.g. `each item in [tasks]:`.",
+                    item_tok.span,
+                ));
+                return None;
+            }
+        };
+
+        if !matches!(self.current().kind, TokenKind::Ident("in")) {
+            let t = self.current();
+            self.diags.push(Diagnostic::error(
+                "P024",
+                "Expected `in` After Loop Variable",
+                "Loop syntax is `each <item> in [list]:`.",
+                format!("Write `each {item} in [my_list]:`."),
+                t.span,
+            ));
+            return None;
+        }
+        self.advance();
+
+        let (list, list_span) = self.expect_var_target("`each` list")?;
+        let body = self.parse_block("`each` loop")?;
+        let end_span = body
+            .last()
+            .map(|id| self.program.stmt(*id).span)
+            .unwrap_or(list_span);
+
+        Some(self.program.alloc_stmt(Stmt {
+            kind: StmtKind::Each {
+                item,
+                item_span: item_tok.span,
+                list,
+                list_span,
+                body,
+            },
+            span: each_tok.span.merge(end_span),
         }))
     }
 
@@ -606,12 +747,22 @@ impl<'a, 'src> Parser<'a, 'src> {
             let action_stmt = match action_tok.kind {
                 TokenKind::Stop => {
                     self.advance();
-                    let msg = self.parse_expr(true)?;
-                    let msg_span = self.program.expr(msg).span;
-                    self.program.alloc_stmt(Stmt {
-                        kind: StmtKind::Stop { message: msg },
-                        span: action_tok.span.merge(msg_span),
-                    })
+                    if self.at(TokenKind::Newline)
+                        || self.at(TokenKind::Dedent)
+                        || self.at(TokenKind::Eof)
+                    {
+                        self.program.alloc_stmt(Stmt {
+                            kind: StmtKind::Break,
+                            span: action_tok.span,
+                        })
+                    } else {
+                        let msg = self.parse_expr(true)?;
+                        let msg_span = self.program.expr(msg).span;
+                        self.program.alloc_stmt(Stmt {
+                            kind: StmtKind::Stop { message: msg },
+                            span: action_tok.span.merge(msg_span),
+                        })
+                    }
                 }
                 TokenKind::Skip => {
                     self.advance();
@@ -738,14 +889,26 @@ impl<'a, 'src> Parser<'a, 'src> {
                         });
                         continue;
                     }
+                    if self.at(TokenKind::Not) && self.peek(1).kind == TokenKind::Empty {
+                        self.advance();
+                        let empty_tok = self.advance();
+                        let span = self.program.expr(lhs).span.merge(empty_tok.span);
+                        lhs = self.program.alloc_expr(Expr {
+                            kind: ExprKind::IsNotEmpty(lhs),
+                            span,
+                        });
+                        continue;
+                    }
+                    let op = if self.at(TokenKind::Not) {
+                        self.advance();
+                        BinOp::Ne
+                    } else {
+                        BinOp::Is
+                    };
                     let rhs = self.parse_additive()?;
                     let span = self.program.expr(lhs).span.merge(self.program.expr(rhs).span);
                     lhs = self.program.alloc_expr(Expr {
-                        kind: ExprKind::Binary {
-                            op: BinOp::Is,
-                            lhs,
-                            rhs,
-                        },
+                        kind: ExprKind::Binary { op, lhs, rhs },
                         span,
                     });
                     continue;
@@ -945,6 +1108,36 @@ impl<'a, 'src> Parser<'a, 'src> {
                         span: open.span.merge(close.span),
                     }))
                 }
+            }
+            TokenKind::Ident("count")
+                if matches!(self.peek(1).kind, TokenKind::Ident("of")) =>
+            {
+                let count_tok = self.advance();
+                self.advance(); // consume `of`
+                let target_expr = if self.at(TokenKind::LBracket) {
+                    self.parse_primary()?
+                } else if let TokenKind::Ident(name) = self.current().kind {
+                    let t = self.advance();
+                    self.program.alloc_expr(Expr {
+                        kind: ExprKind::Var(name),
+                        span: t.span,
+                    })
+                } else {
+                    let t = self.current();
+                    self.diags.push(Diagnostic::error(
+                        "P025",
+                        "Expected List After `count of`",
+                        "Expected `[list]` or `list` after `count of`.",
+                        "Write `count of [items]`.",
+                        t.span,
+                    ));
+                    return None;
+                };
+                let span = count_tok.span.merge(self.program.expr(target_expr).span);
+                Some(self.program.alloc_expr(Expr {
+                    kind: ExprKind::CountOf(target_expr),
+                    span,
+                }))
             }
             TokenKind::Ident(name) => {
                 self.advance();

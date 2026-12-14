@@ -11,12 +11,43 @@ pub struct ExprId(pub u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct StmtId(pub u32);
 
+/// Element types permitted inside a homogeneous Chant `LIST`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ElemType {
+    Text,
+    Number,
+    Flag,
+}
+
+impl ElemType {
+    /// Converts a scalar element type into its corresponding [`Type`].
+    #[inline]
+    pub const fn to_type(self) -> Type {
+        match self {
+            ElemType::Text => Type::Text,
+            ElemType::Number => Type::Number,
+            ElemType::Flag => Type::Flag,
+        }
+    }
+
+    /// Converts a [`Type`] into an [`ElemType`], returning `None` for nested lists.
+    #[inline]
+    pub const fn from_type(ty: Type) -> Option<Self> {
+        match ty {
+            Type::Text => Some(ElemType::Text),
+            Type::Number => Some(ElemType::Number),
+            Type::Flag => Some(ElemType::Flag),
+            Type::List(_) => None,
+        }
+    }
+}
+
 /// The 4 strictly locked core types in Chant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Type {
     Text,
     Number,
-    List,
+    List(Option<ElemType>),
     Flag,
 }
 
@@ -27,7 +58,7 @@ impl Type {
         match self {
             Type::Text => "[TEXT]",
             Type::Number => "[NUMBER]",
-            Type::List => "[LIST]",
+            Type::List(_) => "[LIST]",
             Type::Flag => "[FLAG]",
         }
     }
@@ -38,7 +69,10 @@ impl fmt::Display for Type {
         match self {
             Type::Text => f.write_str("TEXT"),
             Type::Number => f.write_str("NUMBER"),
-            Type::List => f.write_str("LIST"),
+            Type::List(None) => f.write_str("LIST"),
+            Type::List(Some(ElemType::Text)) => f.write_str("LIST<TEXT>"),
+            Type::List(Some(ElemType::Number)) => f.write_str("LIST<NUMBER>"),
+            Type::List(Some(ElemType::Flag)) => f.write_str("LIST<FLAG>"),
             Type::Flag => f.write_str("FLAG"),
         }
     }
@@ -154,6 +188,8 @@ pub enum ExprKind<'src> {
         rhs: ExprId,
     },
     IsEmpty(ExprId),
+    IsNotEmpty(ExprId),
+    CountOf(ExprId),
 }
 
 /// Statement AST node.
@@ -232,7 +268,25 @@ pub enum StmtKind<'src> {
     Stop {
         message: ExprId,
     },
+    Break,
     Skip,
+    Add {
+        value: ExprId,
+        list: &'src str,
+        list_span: Span,
+    },
+    Remove {
+        value: ExprId,
+        list: &'src str,
+        list_span: Span,
+    },
+    Each {
+        item: &'src str,
+        item_span: Span,
+        list: &'src str,
+        list_span: Span,
+        body: Vec<StmtId>,
+    },
     Run {
         command: ExprId,
         target: Option<(&'src str, Span)>,

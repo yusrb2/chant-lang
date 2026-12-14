@@ -155,6 +155,93 @@ run \"echo [user_cmd]\" or stop \"Failed\"
         assert!(checked
             .symbols
             .iter()
-            .any(|s| s.name == "tags" && s.ty == ast::Type::List));
+            .any(|s| s.name == "tags" && s.ty == ast::Type::List(Some(ast::ElemType::Text))));
+    }
+
+    #[test]
+    fn enforces_list_type_lock_and_immutability() {
+        // Locking an empty mutable list on first `add`, then rejecting mismatched `add`.
+        let mismatch = "\
+mut nums: []
+add 10 to [nums]
+add \"oops\" to [nums]
+";
+        assert!(compile_frontend(mismatch)
+            .unwrap_err()
+            .iter()
+            .any(|d| d.code == "E001"));
+
+        // Immutable list cannot be mutated with `add` or `remove`.
+        let immut_add = "\
+items: [\"a\", \"b\"]
+add \"c\" to [items]
+";
+        assert!(compile_frontend(immut_add)
+            .unwrap_err()
+            .iter()
+            .any(|d| d.code == "E002"));
+
+        let immut_rem = "\
+items: [\"a\", \"b\"]
+remove \"a\" from [items]
+";
+        assert!(compile_frontend(immut_rem)
+            .unwrap_err()
+            .iter()
+            .any(|d| d.code == "E002"));
+    }
+
+    #[test]
+    fn enforces_each_depth_limit_and_loop_control_scope() {
+        // Depth 4 with `each` triggers E005.
+        let deep = "\
+ok: true
+items: [\"a\"]
+if [ok] is true:
+    if [ok] is true:
+        if [ok] is true:
+            each x in [items]:
+                show [x]
+";
+        assert!(compile_frontend(deep)
+            .unwrap_err()
+            .iter()
+            .any(|d| d.code == "E005"));
+
+        // Bare `stop` and `skip` outside an `each` loop trigger E009.
+        assert!(compile_frontend("stop\n")
+            .unwrap_err()
+            .iter()
+            .any(|d| d.code == "E009"));
+        assert!(compile_frontend("skip\n")
+            .unwrap_err()
+            .iter()
+            .any(|d| d.code == "E009"));
+
+        // Loop item is immutable by default inside `each`.
+        let mut_item = "\
+items: [1, 2]
+each n in [items]:
+    n++
+";
+        assert!(compile_frontend(mut_item)
+            .unwrap_err()
+            .iter()
+            .any(|d| d.code == "E002"));
+    }
+
+    #[test]
+    fn propagates_taint_through_list_and_each_into_run() {
+        let src = "\
+mut cmds: [\"whoami\"]
+ask \"Extra cmd:\" -> [user_cmd] or stop \"Required\"
+add [user_cmd] to [cmds]
+each c in [cmds]:
+    run \"echo [c]\" or stop \"Failed\"
+";
+        assert!(compile_frontend(src)
+            .unwrap_err()
+            .iter()
+            .any(|d| d.code == "E006"));
     }
 }

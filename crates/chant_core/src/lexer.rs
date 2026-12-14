@@ -36,6 +36,9 @@ pub enum TokenKind<'src> {
     Read,
     Write,
     Find,
+    Add,
+    Remove,
+    Each,
 
     Colon,
     Comma,
@@ -178,6 +181,9 @@ fn keyword_or_ident<'src>(word: &'src str) -> TokenKind<'src> {
         "read" => TokenKind::Read,
         "write" => TokenKind::Write,
         "find" => TokenKind::Find,
+        "add" => TokenKind::Add,
+        "remove" => TokenKind::Remove,
+        "each" => TokenKind::Each,
         _ => TokenKind::Ident(word),
     }
 }
