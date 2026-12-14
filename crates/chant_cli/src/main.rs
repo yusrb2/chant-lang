@@ -3,6 +3,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command, Stdio};
+use std::time::Instant;
 
 use chant_codegen::{c_backend, rust_peek};
 use chant_core::ast::{
@@ -168,6 +169,7 @@ fn cmd_check(args: &[String]) -> i32 {
 fn cmd_build(args: &[String]) -> i32 {
     let mut file_path: Option<&str> = None;
     let mut out_path: Option<PathBuf> = None;
+    let mut static_build = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -179,6 +181,10 @@ fn cmd_build(args: &[String]) -> i32 {
                 }
                 out_path = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
+            }
+            "--static" => {
+                static_build = true;
+                i += 1;
             }
             arg if arg.starts_with('-') => {
                 eprintln!("Unknown flag `{arg}` for `build`.");
@@ -196,7 +202,7 @@ fn cmd_build(args: &[String]) -> i32 {
     }
 
     let Some(path) = file_path else {
-        eprintln!("Usage: chant build <file.chs> [-o <out>]");
+        eprintln!("Usage: chant build <file.chs> [--static] [-o <out>]");
         return 1;
     };
 
@@ -212,16 +218,34 @@ fn cmd_build(args: &[String]) -> i32 {
         return 1;
     };
 
-    if let Err(msg) = compile_to_native(&checked, &out) {
-        eprintln!("{msg}");
-        return 1;
-    }
+    let toolchain_label = if static_build {
+        match compile_to_native_static(&checked, &out) {
+            Ok(tc) => Some(tc),
+            Err(msg) => {
+                eprintln!("{msg}");
+                return 1;
+            }
+        }
+    } else {
+        if let Err(msg) = compile_to_native(&checked, &out) {
+            eprintln!("{msg}");
+            return 1;
+        }
+        None
+    };
 
     match fs::metadata(&out) {
         Ok(meta) => {
             let bytes = meta.len();
             let kb = bytes as f64 / 1024.0;
-            println!("Built `{}` ({kb:.2} KB / {bytes} bytes)", out.display());
+            if let Some(tc) = toolchain_label {
+                println!(
+                    "Built static `{}` via {tc} ({kb:.2} KB / {bytes} bytes)",
+                    out.display()
+                );
+            } else {
+                println!("Built `{}` ({kb:.2} KB / {bytes} bytes)", out.display());
+            }
             0
         }
         Err(e) => {
@@ -231,13 +255,17 @@ fn cmd_build(args: &[String]) -> i32 {
     }
 }
 
-fn compile_to_native(checked: &CheckedProgram<'_>, out: &Path) -> Result<(), String> {
+fn write_temp_c(checked: &CheckedProgram<'_>) -> Result<PathBuf, String> {
     let c_code = c_backend::emit_c(checked);
     let pid = process::id();
     let tmp_c = PathBuf::from(format!("/tmp/chant_{pid}.c"));
-
     fs::write(&tmp_c, c_code)
         .map_err(|e| format!("Failed to write temporary C file `{}`: {e}", tmp_c.display()))?;
+    Ok(tmp_c)
+}
+
+fn compile_to_native(checked: &CheckedProgram<'_>, out: &Path) -> Result<(), String> {
+    let tmp_c = write_temp_c(checked)?;
 
     let mut compiler_used = "gcc";
     let status = Command::new("gcc")
@@ -278,13 +306,158 @@ fn compile_to_native(checked: &CheckedProgram<'_>, out: &Path) -> Result<(), Str
     }
 }
 
+fn tool_exists(bin: &str, probe_arg: &str) -> bool {
+    Command::new(bin)
+        .arg(probe_arg)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+fn compile_to_native_static(
+    checked: &CheckedProgram<'_>,
+    out: &Path,
+) -> Result<&'static str, String> {
+    let tmp_c = write_temp_c(checked)?;
+    let static_flags = [
+        "-static",
+        "-Os",
+        "-std=c99",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-ffunction-sections",
+        "-fdata-sections",
+        "-Wl,--gc-sections",
+        "-s",
+    ];
+
+    let mut failures: Vec<String> = Vec::new();
+
+    if tool_exists("musl-gcc", "--version") {
+        let res = Command::new("musl-gcc")
+            .args(static_flags)
+            .arg(&tmp_c)
+            .arg("-o")
+            .arg(out)
+            .output();
+        match res {
+            Ok(o) if o.status.success() => {
+                let _ = fs::remove_file(&tmp_c);
+                return Ok("musl-gcc");
+            }
+            Ok(o) => failures.push(format!(
+                "musl-gcc: {}",
+                String::from_utf8_lossy(&o.stderr).trim()
+            )),
+            Err(e) => failures.push(format!("musl-gcc: {e}")),
+        }
+    }
+
+    if tool_exists("zig", "version") {
+        let target = format!("{}-linux-musl", env::consts::ARCH);
+        let res = Command::new("zig")
+            .args(["cc", "-target", &target])
+            .args(static_flags)
+            .arg(&tmp_c)
+            .arg("-o")
+            .arg(out)
+            .output();
+        match res {
+            Ok(o) if o.status.success() => {
+                let _ = fs::remove_file(&tmp_c);
+                return Ok("zig cc");
+            }
+            Ok(o) => failures.push(format!(
+                "zig cc: {}",
+                String::from_utf8_lossy(&o.stderr).trim()
+            )),
+            Err(e) => failures.push(format!("zig cc: {e}")),
+        }
+    }
+
+    if tool_exists("gcc", "--version") {
+        let res = Command::new("gcc")
+            .args(static_flags)
+            .arg(&tmp_c)
+            .arg("-o")
+            .arg(out)
+            .output();
+        match res {
+            Ok(o) if o.status.success() => {
+                let _ = fs::remove_file(&tmp_c);
+                return Ok("gcc -static");
+            }
+            Ok(o) => failures.push(format!(
+                "gcc -static: {}",
+                String::from_utf8_lossy(&o.stderr).trim()
+            )),
+            Err(e) => failures.push(format!("gcc -static: {e}")),
+        }
+    }
+
+    let _ = fs::remove_file(&tmp_c);
+    let detail = if failures.is_empty() {
+        "no `musl-gcc`, `zig`, or `gcc` found in PATH".to_string()
+    } else {
+        failures.join("; ")
+    };
+    Err(format!(
+        "Static build failed ({detail}). Install `musl` (`musl-gcc`), `zig`, or static `libc.a` for `gcc -static`."
+    ))
+}
+
+fn fnv1a_64_chant(source: &str) -> u64 {
+    const OFFSET: u64 = 0xcbf29ce484222325;
+    const PRIME: u64 = 0x100000001b3;
+    let mut hash = OFFSET;
+    for &b in VERSION.as_bytes() {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(PRIME);
+    }
+    hash ^= 0u64;
+    hash = hash.wrapping_mul(PRIME);
+    for &b in source.as_bytes() {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(PRIME);
+    }
+    hash
+}
+
+fn resolve_cache_dir() -> PathBuf {
+    if let Ok(xdg) = env::var("XDG_CACHE_HOME") {
+        if !xdg.trim().is_empty() {
+            return PathBuf::from(xdg).join("chant");
+        }
+    }
+    if let Ok(home) = env::var("HOME") {
+        if !home.trim().is_empty() {
+            return PathBuf::from(home).join(".cache").join("chant");
+        }
+    }
+    PathBuf::from("/tmp/chant-cache")
+}
+
 fn cmd_run(args: &[String]) -> i32 {
     let mut file_path: Option<&str> = None;
     let mut dry_run = false;
+    let mut no_cache = false;
+    let mut verbose = false;
+    let mut script_args: Vec<&str> = Vec::new();
+    let mut passthrough = false;
 
     for arg in args {
+        if passthrough {
+            script_args.push(arg);
+            continue;
+        }
         match arg.as_str() {
+            "--" => passthrough = true,
             "--dry-run" => dry_run = true,
+            "--no-cache" => no_cache = true,
+            "--verbose" | "-v" => verbose = true,
             a if a.starts_with('-') => {
                 eprintln!("Unknown flag `{a}` for `run`.");
                 return 1;
@@ -300,37 +473,117 @@ fn cmd_run(args: &[String]) -> i32 {
     }
 
     let Some(path) = file_path else {
-        eprintln!("Usage: chant run <file.chs> [--dry-run]");
-        return 1;
-    };
-
-    let Ok((_, checked)) = read_and_check(path) else {
+        eprintln!("Usage: chant run <file.chs> [--dry-run] [--no-cache] [--verbose] [-- args...]");
         return 1;
     };
 
     if dry_run {
+        let Ok((_, checked)) = read_and_check(path) else {
+            return 1;
+        };
         return simulate_dry_run(&checked);
     }
 
-    let pid = process::id();
-    let tmp_bin = PathBuf::from(format!("/tmp/chant_run_{pid}"));
-    if let Err(msg) = compile_to_native(&checked, &tmp_bin) {
-        eprintln!("{msg}");
-        return 1;
+    if no_cache {
+        let Ok((_, checked)) = read_and_check(path) else {
+            return 1;
+        };
+        let t0 = Instant::now();
+        let pid = process::id();
+        let tmp_bin = PathBuf::from(format!("/tmp/chant_run_{pid}"));
+        if let Err(msg) = compile_to_native(&checked, &tmp_bin) {
+            eprintln!("{msg}");
+            return 1;
+        }
+        if verbose {
+            eprintln!(
+                "[chant run] --no-cache: built in {:.1} ms",
+                t0.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+        let run_res = Command::new(&tmp_bin)
+            .args(&script_args)
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .status();
+        let _ = fs::remove_file(&tmp_bin);
+        return match run_res {
+            Ok(st) => st.code().unwrap_or(1),
+            Err(e) => {
+                eprintln!("Failed to execute temporary binary: {e}");
+                1
+            }
+        };
     }
 
-    let run_res = Command::new(&tmp_bin)
+    let source = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("Failed to read `{path}`: {e}");
+            return 1;
+        }
+    };
+
+    let hash = fnv1a_64_chant(&source);
+    let cache_dir = resolve_cache_dir();
+    let cached_bin = cache_dir.join(format!("bin-{hash:016x}"));
+
+    if cached_bin.is_file() {
+        if verbose {
+            eprintln!("[chant run] cache hit ({})", cached_bin.display());
+        }
+    } else {
+        let t0 = Instant::now();
+        let leaked: &'static str = Box::leak(source.clone().into_boxed_str());
+        let checked = match compile_frontend(leaked) {
+            Ok(c) => c,
+            Err(diags) => {
+                for d in &diags {
+                    eprintln!("{}", d.render(&source, path));
+                }
+                eprintln!("Found {} error(s) in `{path}`.", diags.len());
+                return 1;
+            }
+        };
+
+        if let Err(e) = fs::create_dir_all(&cache_dir) {
+            eprintln!("Failed to create cache dir `{}`: {e}", cache_dir.display());
+            return 1;
+        }
+        let tmp_bin = cache_dir.join(format!("bin-{hash:016x}.tmp.{}", process::id()));
+        if let Err(msg) = compile_to_native(&checked, &tmp_bin) {
+            let _ = fs::remove_file(&tmp_bin);
+            eprintln!("{msg}");
+            return 1;
+        }
+        if let Err(e) = fs::rename(&tmp_bin, &cached_bin) {
+            let _ = fs::remove_file(&tmp_bin);
+            if !cached_bin.is_file() {
+                eprintln!("Failed to store cached binary `{}`: {e}", cached_bin.display());
+                return 1;
+            }
+        }
+        if verbose {
+            eprintln!(
+                "[chant run] cache miss: built in {:.1} ms ({})",
+                t0.elapsed().as_secs_f64() * 1000.0,
+                cached_bin.display()
+            );
+        }
+    }
+
+    let run_res = Command::new(&cached_bin)
+        .args(&script_args)
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
         .status();
 
-    let _ = fs::remove_file(&tmp_bin);
-
     match run_res {
         Ok(st) => st.code().unwrap_or(1),
         Err(e) => {
-            eprintln!("Failed to execute temporary binary: {e}");
+            eprintln!("Failed to execute cached binary `{}`: {e}", cached_bin.display());
             1
         }
     }
@@ -1018,5 +1271,14 @@ if [ok] is true:
         assert_eq!(formatted, expected);
         assert_eq!(format_chant_source(&formatted), expected, "formatter must be idempotent");
         assert!(validate_syntax(&formatted).is_ok());
+    }
+
+    #[test]
+    fn fnv1a_hash_is_deterministic_and_content_sensitive() {
+        let h1 = fnv1a_64_chant("show \"hello\"\n");
+        let h2 = fnv1a_64_chant("show \"hello\"\n");
+        let h3 = fnv1a_64_chant("show \"world\"\n");
+        assert_eq!(h1, h2);
+        assert_ne!(h1, h3);
     }
 }
