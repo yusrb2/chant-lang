@@ -223,6 +223,13 @@ pub enum Guard {
     },
 }
 
+/// Read/capture granularity mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadMode {
+    Text,
+    Lines,
+}
+
 /// Statement variants.
 #[derive(Debug, Clone)]
 pub enum StmtKind<'src> {
@@ -290,6 +297,26 @@ pub enum StmtKind<'src> {
     Run {
         command: ExprId,
         target: Option<(&'src str, Span)>,
+        guard: Option<Guard>,
+    },
+    Read {
+        mode: ReadMode,
+        path: ExprId,
+        target: &'src str,
+        target_span: Span,
+        guard: Option<Guard>,
+    },
+    Write {
+        content: ExprId,
+        path: ExprId,
+        append: bool,
+        guard: Option<Guard>,
+    },
+    Capture {
+        mode: ReadMode,
+        command: ExprId,
+        target: &'src str,
+        target_span: Span,
         guard: Option<Guard>,
     },
 }

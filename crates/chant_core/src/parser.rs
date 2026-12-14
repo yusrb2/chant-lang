@@ -1,4 +1,7 @@
-use crate::ast::{AssignOp, BinOp, Expr, ExprId, ExprKind, Guard, Program, Stmt, StmtId, StmtKind, UnaryOp};
+use crate::ast::{
+    AssignOp, BinOp, Expr, ExprId, ExprKind, Guard, Program, ReadMode, Stmt, StmtId, StmtKind,
+    UnaryOp,
+};
 use crate::diagnostics::Diagnostic;
 use crate::lexer::{parse_interpolation, Token, TokenKind};
 use crate::span::Span;
@@ -277,6 +280,24 @@ impl<'a, 'src> Parser<'a, 'src> {
         let tok = self.current();
         match tok.kind {
             TokenKind::Mut => self.parse_mut_decl(),
+            TokenKind::Read => self.parse_read(),
+            TokenKind::Write => self.parse_write(false),
+            TokenKind::Ident("append")
+                if !matches!(
+                    self.peek(1).kind,
+                    TokenKind::Colon | TokenKind::Eq | TokenKind::PlusEq | TokenKind::PlusPlus
+                ) =>
+            {
+                self.parse_write(true)
+            }
+            TokenKind::Ident("capture")
+                if !matches!(
+                    self.peek(1).kind,
+                    TokenKind::Colon | TokenKind::Eq | TokenKind::PlusEq | TokenKind::PlusPlus
+                ) =>
+            {
+                self.parse_capture()
+            }
             TokenKind::Ident(_) => self.parse_ident_stmt(),
             TokenKind::Ask => self.parse_ask(),
             TokenKind::To => self.parse_to_number(),
@@ -733,6 +754,189 @@ impl<'a, 'src> Parser<'a, 'src> {
                 guard,
             },
             span: run_tok.span.merge(end_span),
+        }))
+    }
+
+    fn expect_read_mode(&mut self, op_name: &str) -> Option<ReadMode> {
+        let tok = self.current();
+        match tok.kind {
+            TokenKind::Ident("text") => {
+                self.advance();
+                Some(ReadMode::Text)
+            }
+            TokenKind::Ident("lines") => {
+                self.advance();
+                Some(ReadMode::Lines)
+            }
+            _ => {
+                self.diags.push(Diagnostic::error(
+                    "P026",
+                    format!("Expected `text` or `lines` After `{op_name}`"),
+                    format!("`{op_name}` requires specifying `text` or `lines`."),
+                    format!("Write `{op_name} text from ...` or `{op_name} lines from ...`."),
+                    tok.span,
+                ));
+                None
+            }
+        }
+    }
+
+    fn parse_read(&mut self) -> Option<StmtId> {
+        let read_tok = self.advance();
+        let mode = self.expect_read_mode("read")?;
+        if !matches!(self.current().kind, TokenKind::Ident("from")) {
+            let t = self.current();
+            self.diags.push(Diagnostic::error(
+                "P027",
+                "Expected `from` in `read` Statement",
+                "File read syntax is `read text|lines from <path> into [target] or ...`.",
+                "Add `from <path>` after `read text` or `read lines`.",
+                t.span,
+            ));
+            return None;
+        }
+        self.advance();
+
+        let path = self.parse_expr(false)?;
+        if !matches!(self.current().kind, TokenKind::Ident("into")) {
+            let t = self.current();
+            self.diags.push(Diagnostic::error(
+                "P028",
+                "Expected `into` in `read` Statement",
+                "File read syntax is `read text|lines from <path> into [target] or ...`.",
+                "Add `into [variable]` after the file path.",
+                t.span,
+            ));
+            return None;
+        }
+        self.advance();
+
+        let (target, target_span) = self.expect_var_target("`read` target")?;
+        let guard = match self.parse_optional_guard()? {
+            Ok(g) => g,
+            Err(()) => return None,
+        };
+        let end_span = match &guard {
+            Some(Guard::Stop { span, .. } | Guard::Skip { span } | Guard::Block { span, .. }) => {
+                *span
+            }
+            None => target_span,
+        };
+        if !matches!(guard, Some(Guard::Block { .. })) && !self.expect_line_end("`read` statement")
+        {
+            return None;
+        }
+        Some(self.program.alloc_stmt(Stmt {
+            kind: StmtKind::Read {
+                mode,
+                path,
+                target,
+                target_span,
+                guard,
+            },
+            span: read_tok.span.merge(end_span),
+        }))
+    }
+
+    fn parse_write(&mut self, append: bool) -> Option<StmtId> {
+        let op_tok = self.advance();
+        let op_name = if append { "append" } else { "write" };
+        let content = self.parse_expr(false)?;
+        if !self.at(TokenKind::To) {
+            let t = self.current();
+            self.diags.push(Diagnostic::error(
+                "P029",
+                format!("Expected `to` in `{op_name}` Statement"),
+                format!("File {op_name} syntax is `{op_name} <text> to <path> or ...`."),
+                format!("Add `to \"path\"` after the content in `{op_name}`."),
+                t.span,
+            ));
+            return None;
+        }
+        self.advance();
+
+        let path = self.parse_expr(false)?;
+        let mut end_span = self.program.expr(path).span;
+        let guard = match self.parse_optional_guard()? {
+            Ok(g) => g,
+            Err(()) => return None,
+        };
+        if let Some(Guard::Stop { span, .. } | Guard::Skip { span } | Guard::Block { span, .. }) =
+            &guard
+        {
+            end_span = *span;
+        }
+        if !matches!(guard, Some(Guard::Block { .. }))
+            && !self.expect_line_end(&format!("`{op_name}` statement"))
+        {
+            return None;
+        }
+        Some(self.program.alloc_stmt(Stmt {
+            kind: StmtKind::Write {
+                content,
+                path,
+                append,
+                guard,
+            },
+            span: op_tok.span.merge(end_span),
+        }))
+    }
+
+    fn parse_capture(&mut self) -> Option<StmtId> {
+        let cap_tok = self.advance();
+        let mode = self.expect_read_mode("capture")?;
+        if !matches!(self.current().kind, TokenKind::Ident("from")) {
+            let t = self.current();
+            self.diags.push(Diagnostic::error(
+                "P030",
+                "Expected `from` in `capture` Statement",
+                "Capture syntax is `capture text|lines from <cmd> into [target] or ...`.",
+                "Add `from <command>` after `capture text` or `capture lines`.",
+                t.span,
+            ));
+            return None;
+        }
+        self.advance();
+
+        let command = self.parse_expr(false)?;
+        if !matches!(self.current().kind, TokenKind::Ident("into")) {
+            let t = self.current();
+            self.diags.push(Diagnostic::error(
+                "P031",
+                "Expected `into` in `capture` Statement",
+                "Capture syntax is `capture text|lines from <cmd> into [target] or ...`.",
+                "Add `into [variable]` after the command.",
+                t.span,
+            ));
+            return None;
+        }
+        self.advance();
+
+        let (target, target_span) = self.expect_var_target("`capture` target")?;
+        let guard = match self.parse_optional_guard()? {
+            Ok(g) => g,
+            Err(()) => return None,
+        };
+        let end_span = match &guard {
+            Some(Guard::Stop { span, .. } | Guard::Skip { span } | Guard::Block { span, .. }) => {
+                *span
+            }
+            None => target_span,
+        };
+        if !matches!(guard, Some(Guard::Block { .. }))
+            && !self.expect_line_end("`capture` statement")
+        {
+            return None;
+        }
+        Some(self.program.alloc_stmt(Stmt {
+            kind: StmtKind::Capture {
+                mode,
+                command,
+                target,
+                target_span,
+                guard,
+            },
+            span: cap_tok.span.merge(end_span),
         }))
     }
 

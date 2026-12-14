@@ -258,4 +258,81 @@ each c in [cmds]:
             .iter()
             .any(|s| s.name == "scores" && s.ty == ast::Type::List(Some(ast::ElemType::Number))));
     }
+
+    #[test]
+    fn enforces_file_io_and_capture_guards_and_types() {
+        // Missing `or` guards must trigger E004
+        for bad in [
+            "read text from \"/tmp/a.txt\" into [s]\n",
+            "read lines from \"/tmp/a.txt\" into [xs]\n",
+            "write \"hi\" to \"/tmp/a.txt\"\n",
+            "append \"hi\" to \"/tmp/a.txt\"\n",
+            "capture text from \"uname\" into [s]\n",
+            "capture lines from \"uname\" into [xs]\n",
+        ] {
+            assert!(
+                compile_frontend(bad)
+                    .unwrap_err()
+                    .iter()
+                    .any(|d| d.code == "E004"),
+                "expected E004 for: {bad}"
+            );
+        }
+
+        // Type mismatch on write content / read path
+        let bad_type = "n: 42\nwrite [n] to \"/tmp/a.txt\" or stop \"fail\"\n";
+        assert!(compile_frontend(bad_type)
+            .unwrap_err()
+            .iter()
+            .any(|d| d.code == "E001"));
+
+        // Overwriting immutable target fails with E002
+        let immut = "out: \"init\"\nread text from \"/tmp/a.txt\" into [out] or stop \"fail\"\n";
+        assert!(compile_frontend(immut)
+            .unwrap_err()
+            .iter()
+            .any(|d| d.code == "E002"));
+
+        // Empty mutable list locks to LIST<TEXT> on read lines
+        let lock_empty = "\
+mut lines_buf: []
+read lines from \"/tmp/a.txt\" into [lines_buf] or stop \"fail\"
+add \"extra\" to [lines_buf]
+";
+        let checked = compile_frontend(lock_empty).expect("mut [] should lock to LIST<TEXT>");
+        assert!(checked.symbols.iter().any(|s| {
+            s.name == "lines_buf" && s.ty == ast::Type::List(Some(ast::ElemType::Text))
+        }));
+    }
+
+    #[test]
+    fn propagates_taint_from_read_and_capture_into_run_and_capture() {
+        let read_to_run = "\
+read text from \"/tmp/a.txt\" into [data] or stop \"fail\"
+run \"echo [data]\" or stop \"fail\"
+";
+        assert!(compile_frontend(read_to_run)
+            .unwrap_err()
+            .iter()
+            .any(|d| d.code == "E006"));
+
+        let read_lines_to_capture = "\
+read lines from \"/tmp/a.txt\" into [rows] or stop \"fail\"
+each row in [rows]:
+    capture text from \"echo [row]\" into [out] or stop \"fail\"
+";
+        assert!(compile_frontend(read_lines_to_capture)
+            .unwrap_err()
+            .iter()
+            .any(|d| d.code == "E006"));
+
+        let capture_to_run = "\
+capture text from \"uname\" into [os] or stop \"fail\"
+run \"echo [os]\" or stop \"fail\"
+";
+        assert!(compile_frontend(capture_to_run)
+            .unwrap_err()
+            .iter()
+            .any(|d| d.code == "E006"));
+    }
 }
