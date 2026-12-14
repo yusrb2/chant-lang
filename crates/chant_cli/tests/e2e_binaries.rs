@@ -225,3 +225,108 @@ if [target] exists:
     assert_eq!(missing.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&missing.stderr).contains("Error: CHANT_TEST_FILE missing"));
 }
+
+#[test]
+fn e2e_run_cache_hit_and_miss() {
+    let tmp = TempDirGuard::new("run_cache");
+    let src = repo_root().join("examples/list_ops.chs");
+
+    let first = Command::new(CHANT_BIN)
+        .arg("run")
+        .arg(&src)
+        .arg("--verbose")
+        .env("XDG_CACHE_HOME", &tmp.path)
+        .output()
+        .expect("first chant run");
+    assert!(first.status.success());
+    let first_err = String::from_utf8_lossy(&first.stderr);
+    assert!(
+        first_err.contains("cache miss"),
+        "expected cache miss on first run, got: {first_err}"
+    );
+
+    let second = Command::new(CHANT_BIN)
+        .arg("run")
+        .arg(&src)
+        .arg("--verbose")
+        .env("XDG_CACHE_HOME", &tmp.path)
+        .output()
+        .expect("second chant run");
+    assert!(second.status.success());
+    let second_err = String::from_utf8_lossy(&second.stderr);
+    assert!(
+        second_err.contains("cache hit"),
+        "expected cache hit on second run, got: {second_err}"
+    );
+    assert_eq!(first.stdout, second.stdout);
+}
+
+#[test]
+fn e2e_build_static() {
+    let tmp = TempDirGuard::new("build_static");
+    let src = repo_root().join("examples/list_ops.chs");
+    let out_bin = tmp.path.join("list_ops_static");
+
+    let build = Command::new(CHANT_BIN)
+        .arg("build")
+        .arg(&src)
+        .arg("--static")
+        .arg("-o")
+        .arg(&out_bin)
+        .output()
+        .expect("run chant build --static");
+    assert!(
+        build.status.success(),
+        "static build failed: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    assert!(String::from_utf8_lossy(&build.stdout).contains("Built static"));
+
+    let run = Command::new(&out_bin).output().expect("run static binary");
+    assert!(run.status.success());
+    assert!(String::from_utf8_lossy(&run.stdout).contains("Active tasks (3): [lex, check, codegen]"));
+}
+
+#[test]
+fn e2e_lsp_stdio_diagnostics() {
+    fn frame(body: &str) -> String {
+        format!("Content-Length: {}\r\n\r\n{}", body.len(), body)
+    }
+
+    let mut child = Command::new(CHANT_BIN)
+        .arg("lsp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn chant lsp");
+
+    let mut payload = String::new();
+    payload.push_str(&frame(
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+    ));
+    payload.push_str(&frame(
+        r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///tmp/test.chs","text":"x: 1\nx++\n"}}}"#,
+    ));
+    payload.push_str(&frame(
+        r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file:///tmp/test.chs"},"contentChanges":[{"text":"mut x: 1\nx++\n"}]}}"#,
+    ));
+    payload.push_str(&frame(
+        r#"{"jsonrpc":"2.0","id":2,"method":"shutdown"}"#,
+    ));
+    payload.push_str(&frame(r#"{"jsonrpc":"2.0","method":"exit"}"#));
+
+    child
+        .stdin
+        .as_mut()
+        .expect("lsp stdin")
+        .write_all(payload.as_bytes())
+        .expect("write lsp frames");
+
+    let out = child.wait_with_output().expect("wait chant lsp");
+    assert!(out.status.success(), "chant lsp exited non-zero");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("\"chant-lsp\""));
+    assert!(stdout.contains("\"code\":\"E002\""));
+    assert!(stdout.contains("\"diagnostics\":[]"));
+}
