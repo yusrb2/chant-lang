@@ -373,3 +373,132 @@ fn e2e_peek_ir_raw_vs_optimized() {
     assert!(!opt_out.contains("DEAD DEBUG TRACE"));
     assert!(opt_out.contains("\"Chant IR: 62\""));
 }
+
+#[test]
+fn e2e_chant_arena_asan_ubsan_zero_leaks() {
+    let tmp = TempDirGuard::new("asan_arena");
+
+    // Create a multi-line file with >120 lines plus a line >4100 bytes without trailing newline
+    let data_file = tmp.path.join("rows.txt");
+    let mut file_body = String::new();
+    for i in 0..120 {
+        file_body.push_str(&format!("row-{i}\n"));
+    }
+    file_body.push_str(&"A".repeat(4200));
+    fs::write(&data_file, &file_body).expect("write rows.txt");
+
+    // 1. Normal workload spanning multiple list growths, remove, read lines, and CLI args
+    let chs_normal = format!(
+        "mut tags: [\"alpha\", \"beta\", \"gamma\"]\n\
+         add \"delta\" to [tags]\n\
+         remove \"beta\" from [tags]\n\
+         mut nums: [1, 2]\n\
+         add 3 to [nums]\n\
+         remove 2 from [nums]\n\
+         mut flags: [true]\n\
+         add false to [flags]\n\
+         read lines from \"{}\" into [rows] or stop \"read failed\"\n\
+         calc count of [rows] -> [row_count]\n\
+         each a in args:\n    add [a] to [tags]\n\
+         calc count of [tags] -> [tag_count]\n\
+         show \"rows=[row_count], tags=[tag_count]\"\n",
+        data_file.display()
+    );
+
+    let checked = chant_core::compile_frontend(&chs_normal).expect("frontend ok");
+    let c_src = chant_codegen::c_backend::emit_c(&checked);
+    let c_path = tmp.path.join("arena_normal.c");
+    let bin_path = tmp.path.join("arena_normal_bin");
+    fs::write(&c_path, &c_src).expect("write arena_normal.c");
+
+    let cc = Command::new("gcc")
+        .args([
+            "-std=c99",
+            "-O1",
+            "-g",
+            "-fsanitize=address,undefined",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+        ])
+        .arg(&c_path)
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .expect("run gcc asan");
+    assert!(
+        cc.status.success(),
+        "ASan compile failed: {}",
+        String::from_utf8_lossy(&cc.stderr)
+    );
+
+    let run = Command::new(&bin_path)
+        .args(["x", "y"])
+        .env("ASAN_OPTIONS", "detect_leaks=1:halt_on_error=1")
+        .env("UBSAN_OPTIONS", "print_stacktrace=1:halt_on_error=1")
+        .output()
+        .expect("run arena_normal_bin");
+    assert!(
+        run.status.success(),
+        "ASan normal run failed: stderr={}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert!(
+        run.stderr.is_empty(),
+        "expected clean ASan/UBSan stderr, got: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(stdout.contains("rows=121, tags=5"));
+
+    // 2. Early-exit `or stop` after arena allocations must trigger atexit(chant_arena_destroy) with 0 leaks
+    let missing_file = tmp.path.join("does_not_exist.txt");
+    let chs_early = format!(
+        "mut items: [\"one\", \"two\", \"three\"]\n\
+         add \"four\" to [items]\n\
+         read lines from \"{}\" into [rows] or stop \"Read aborted cleanly\"\n\
+         read text from \"{}\" into [text_out] or stop \"Missing text file\"\n",
+        data_file.display(),
+        missing_file.display()
+    );
+
+    let checked_early = chant_core::compile_frontend(&chs_early).expect("early frontend ok");
+    let c_early = chant_codegen::c_backend::emit_c(&checked_early);
+    let c_early_path = tmp.path.join("arena_early.c");
+    let bin_early_path = tmp.path.join("arena_early_bin");
+    fs::write(&c_early_path, &c_early).expect("write arena_early.c");
+
+    let cc_early = Command::new("gcc")
+        .args([
+            "-std=c99",
+            "-O1",
+            "-g",
+            "-fsanitize=address,undefined",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+        ])
+        .arg(&c_early_path)
+        .arg("-o")
+        .arg(&bin_early_path)
+        .output()
+        .expect("run gcc asan early");
+    assert!(
+        cc_early.status.success(),
+        "ASan early compile failed: {}",
+        String::from_utf8_lossy(&cc_early.stderr)
+    );
+
+    let run_early = Command::new(&bin_early_path)
+        .env("ASAN_OPTIONS", "detect_leaks=1:halt_on_error=1")
+        .env("UBSAN_OPTIONS", "print_stacktrace=1:halt_on_error=1")
+        .output()
+        .expect("run arena_early_bin");
+    assert!(!run_early.status.success(), "expected exit 1 on or stop");
+    let early_err = String::from_utf8_lossy(&run_early.stderr);
+    assert!(early_err.contains("Error: Missing text file"));
+    assert!(
+        !early_err.contains("LeakSanitizer") && !early_err.contains("AddressSanitizer") && !early_err.contains("runtime error:"),
+        "sanitizer detected issue on early exit: {early_err}"
+    );
+}
