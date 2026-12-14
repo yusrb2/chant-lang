@@ -2,18 +2,27 @@ pub mod ast;
 pub mod checker;
 pub mod diagnostics;
 pub mod ir;
+pub mod ir_opt;
 pub mod lexer;
 pub mod parser;
 pub mod span;
 
 use crate::checker::CheckedProgram;
 use crate::diagnostics::Diagnostic;
+use crate::ir::IrProgram;
 
 /// Runs the full Chant frontend pipeline (`lex -> parse -> check`).
 pub fn compile_frontend<'src>(source: &'src str) -> Result<CheckedProgram<'src>, Vec<Diagnostic>> {
     let tokens = lexer::tokenize(source)?;
     let program = parser::parse(&tokens)?;
     checker::check(program)
+}
+
+/// Lowers a validated Chant AST to typed IR and runs all optimization passes.
+pub fn compile_to_ir(checked: &CheckedProgram<'_>) -> IrProgram {
+    let mut ir = ir::lower_to_ir(checked);
+    ir_opt::optimize_ir(&mut ir);
+    ir
 }
 
 #[cfg(test)]
@@ -506,5 +515,80 @@ show \"Total: [total]\"
         assert!(text.contains("# Chant IR (raw, unoptimized)"));
         assert!(text.contains("let total: NUMBER"));
         assert!(text.contains("show [TEXT]"));
+    }
+
+    #[test]
+    fn ir_constant_folding_and_identities() {
+        let src = "\
+calc 2 + 3 * 4 -> [res]
+show [res]
+mut x: 5
+x += 1
+calc [x] + 0 -> [add_zero]
+calc [x] * 1 -> [mul_one]
+calc [x] * 0 -> [mul_zero]
+show \"[add_zero] [mul_one] [mul_zero]\"
+div_zero: 10
+calc [div_zero] / 0 -> [runtime_div]
+show [runtime_div]
+";
+        let checked = compile_frontend(src).expect("should compile");
+        let ir = compile_to_ir(&checked);
+        assert!(ir.folded_constants >= 5);
+
+        let dumped = ir::format_ir(&ir, false);
+        assert!(dumped.contains("show [NUMBER] 14"), "expected folded 14 in:\n{dumped}");
+        // Constant 0 from `x * 0` folds directly into the interpolated string.
+        assert!(dumped.contains("\" 0\""), "expected folded zero in interp:\n{dumped}");
+        // Division by zero must remain a runtime Binary Div.
+        assert!(dumped.contains("10 / 0"), "div by zero must not fold:\n{dumped}");
+    }
+
+    #[test]
+    fn ir_constant_propagation_strings_and_branch_dce() {
+        let src = "\
+a: \"hello\"
+b: \"world\"
+unused_dead: 999
+greeting: \"  [a] [b]  \"
+clean: trim [greeting]
+has_world: [clean] contains \"world\"
+debug: false
+if [debug] is true:
+    show \"DEAD BRANCH SHOULD VANISH\"
+else:
+    show \"[clean] -> [has_world]\"
+";
+        let checked = compile_frontend(src).expect("should compile");
+        let ir = compile_to_ir(&checked);
+        assert!(ir.folded_constants >= 4);
+        assert!(ir.eliminated_instrs >= 4);
+
+        let dumped = ir::format_ir(&ir, false);
+        assert!(!dumped.contains("unused_dead"), "DCE must strip unused immutable var:\n{dumped}");
+        assert!(!dumped.contains("DEAD BRANCH"), "DCE must prune dead if branch:\n{dumped}");
+        assert!(
+            dumped.contains("show [TEXT] \"hello world -> true\""),
+            "expected full string/flag constant propagation in:\n{dumped}"
+        );
+    }
+
+    #[test]
+    fn ir_preserves_mutable_state_and_side_effects() {
+        let src = "\
+items: [\"a\", \"b\", \"c\"]
+n: count of [items]
+show [n]
+mut counter: 0
+each item in [items]:
+    counter += 1
+    show \"[counter]: [item]\"
+";
+        let checked = compile_frontend(src).expect("should compile");
+        let ir = compile_to_ir(&checked);
+        let dumped = ir::format_ir(&ir, false);
+        assert!(dumped.contains("show [NUMBER] 3"), "count_of const list should fold:\n{dumped}");
+        assert!(dumped.contains("counter: NUMBER += 1"), "mut increment must stay:\n{dumped}");
+        assert!(dumped.contains("each item: TEXT in items:"), "each loop must stay:\n{dumped}");
     }
 }
