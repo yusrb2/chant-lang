@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::fmt::Write;
 
 use chant_core::ast::{
-    AssignOp, BinOp, ExprId, ExprKind, Guard, StmtId, StmtKind, Type, UnaryOp,
+    AssignOp, BinOp, ElemType, ExprId, ExprKind, Guard, StmtId, StmtKind, Type, UnaryOp,
 };
 use chant_core::checker::CheckedProgram;
 use chant_core::lexer::InterpPart;
@@ -226,9 +226,39 @@ impl<'a, 'src> RustEmitter<'a, 'src> {
                 self.indent(level);
                 let _ = writeln!(self.out, "eprintln!(\"Error: {{}}\", {msg_rs}); std::process::exit(1);");
             }
+            StmtKind::Break => {
+                self.indent(level);
+                self.out.push_str("break;\n");
+            }
             StmtKind::Skip => {
                 self.indent(level);
-                self.out.push_str("// skip\n");
+                self.out.push_str("continue;\n");
+            }
+            StmtKind::Add { value, list, .. } => {
+                let val_rs = self.emit_expr(value);
+                self.indent(level);
+                let _ = writeln!(self.out, "{list}.push({val_rs});");
+            }
+            StmtKind::Remove { value, list, .. } => {
+                let val_rs = self.emit_expr(value);
+                self.indent(level);
+                if self.expr_type(value) == Type::Text {
+                    let _ = writeln!(self.out, "{list}.retain(|x| x != &{val_rs});");
+                } else {
+                    let _ = writeln!(self.out, "{list}.retain(|&x| x != {val_rs});");
+                }
+            }
+            StmtKind::Each {
+                item, list, body, ..
+            } => {
+                self.indent(level);
+                let _ = writeln!(self.out, "for {item} in &{list} {{");
+                self.push_scope();
+                self.mark_declared(item);
+                self.emit_block(&body, level + 1);
+                self.pop_scope();
+                self.indent(level);
+                self.out.push_str("}\n");
             }
             StmtKind::Run {
                 command,
@@ -329,7 +359,7 @@ impl<'a, 'src> RustEmitter<'a, 'src> {
                         match part {
                             InterpPart::Lit(l) => fmt_str.push_str(&escape_rust_fmt(l)),
                             InterpPart::Var(v, _) => {
-                                if self.symbol_type(v) == Type::List {
+                                if matches!(self.symbol_type(v), Type::List(_)) {
                                     fmt_str.push_str("{:?}");
                                 } else {
                                     fmt_str.push_str("{}");
@@ -345,7 +375,7 @@ impl<'a, 'src> RustEmitter<'a, 'src> {
             }
             _ => {
                 let rs = self.emit_expr(expr_id);
-                if self.expr_type(expr_id) == Type::List {
+                if matches!(self.expr_type(expr_id), Type::List(_)) {
                     format!("println!(\"{{:?}}\", {rs});")
                 } else {
                     format!("println!(\"{{}}\", {rs});")
@@ -390,7 +420,7 @@ impl<'a, 'src> RustEmitter<'a, 'src> {
                         match part {
                             InterpPart::Lit(l) => fmt_str.push_str(&escape_rust_fmt(l)),
                             InterpPart::Var(v, _) => {
-                                if self.symbol_type(v) == Type::List {
+                                if matches!(self.symbol_type(v), Type::List(_)) {
                                     fmt_str.push_str("{:?}");
                                 } else {
                                     fmt_str.push_str("{}");
@@ -413,6 +443,17 @@ impl<'a, 'src> RustEmitter<'a, 'src> {
             }
             ExprKind::Bool(b) => b.to_string(),
             ExprKind::List(items) => {
+                if items.is_empty() {
+                    if let Type::List(Some(et)) = self.expr_type(expr_id) {
+                        let ty_str = match et {
+                            ElemType::Text => "String",
+                            ElemType::Number => "f64",
+                            ElemType::Flag => "bool",
+                        };
+                        return format!("Vec::<{ty_str}>::new()");
+                    }
+                    return "Vec::new()".to_string();
+                }
                 let elems: Vec<String> = items.iter().map(|id| self.emit_expr(*id)).collect();
                 format!("vec![{}]", elems.join(", "))
             }
@@ -427,6 +468,14 @@ impl<'a, 'src> RustEmitter<'a, 'src> {
             ExprKind::IsEmpty(inner) => {
                 let inner_rs = self.emit_expr(*inner);
                 format!("{inner_rs}.is_empty()")
+            }
+            ExprKind::IsNotEmpty(inner) => {
+                let inner_rs = self.emit_expr(*inner);
+                format!("!{inner_rs}.is_empty()")
+            }
+            ExprKind::CountOf(inner) => {
+                let inner_rs = self.emit_expr(*inner);
+                format!("({inner_rs}.len() as f64)")
             }
             ExprKind::Binary { op, lhs, rhs } => {
                 let l = self.emit_expr(*lhs);
