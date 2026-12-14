@@ -384,6 +384,27 @@ impl<'a, 'src> RustEmitter<'a, 'src> {
                 self.indent(level);
                 let _ = writeln!(self.out, "{name}();");
             }
+            StmtKind::RunExec { args, guard } => {
+                let args_rs = self.emit_expr(args);
+                self.indent(level);
+                let _ = writeln!(self.out, "let _cmd = {args_rs};");
+                self.indent(level);
+                let _ = writeln!(
+                    self.out,
+                    "let _ok = _cmd.first().and_then(|bin| std::process::Command::new(bin).args(&_cmd[1..]).status().ok()).map(|s| s.success()).unwrap_or(false);"
+                );
+                self.emit_ok_guard(guard.as_ref(), level);
+            }
+            StmtKind::Env {
+                name,
+                target,
+                guard,
+                ..
+            } => {
+                let name_rs = self.emit_expr_as_str(name);
+                let opt_expr = format!("std::env::var({name_rs}).ok().filter(|v| !v.is_empty())");
+                self.emit_fallible_bind(target, &opt_expr, guard.as_ref(), level, "String::new()");
+            }
         }
     }
 
@@ -595,6 +616,14 @@ impl<'a, 'src> RustEmitter<'a, 'src> {
             ExprKind::CountOf(inner) => {
                 let inner_rs = self.emit_expr(*inner);
                 format!("({inner_rs}.len() as f64)")
+            }
+            ExprKind::Exists(inner) => {
+                let path_rs = self.emit_expr_as_str(*inner);
+                format!("std::path::Path::new({path_rs}).exists()")
+            }
+            ExprKind::NotExists(inner) => {
+                let path_rs = self.emit_expr_as_str(*inner);
+                format!("!std::path::Path::new({path_rs}).exists()")
             }
             ExprKind::Binary { op, lhs, rhs } => {
                 if matches!(op, BinOp::Contains | BinOp::StartsWith | BinOp::EndsWith) {

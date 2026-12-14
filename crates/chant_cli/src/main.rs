@@ -241,7 +241,17 @@ fn compile_to_native(checked: &CheckedProgram<'_>, out: &Path) -> Result<(), Str
 
     let mut compiler_used = "gcc";
     let status = Command::new("gcc")
-        .args(["-Os", "-s", "-std=c99", "-Wall", "-Wextra"])
+        .args([
+            "-Os",
+            "-std=c99",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-ffunction-sections",
+            "-fdata-sections",
+            "-Wl,--gc-sections",
+            "-s",
+        ])
         .arg(&tmp_c)
         .arg("-o")
         .arg(out)
@@ -846,6 +856,21 @@ impl<'a, 'src> DryRunner<'a, 'src> {
                     }
                 }
             }
+            StmtKind::RunExec { args, .. } => {
+                let argv = match self.eval_expr(args) {
+                    SimVal::List(items) => {
+                        items.iter().map(SimVal::display).collect::<Vec<_>>().join(" ")
+                    }
+                    other => other.display(),
+                };
+                println!("[DRY-RUN] skipped OS exec: [{argv}]");
+            }
+            StmtKind::Env { name, target, .. } => {
+                let var_name = self.eval_expr(name).display();
+                let sample = format!("(dry-run:{var_name})");
+                println!("[DRY-RUN] env \"{var_name}\" -> [{target}] = \"{sample}\"");
+                self.env.insert(target, SimVal::Text(sample));
+            }
         }
         SimFlow::Next
     }
@@ -911,6 +936,14 @@ impl<'a, 'src> DryRunner<'a, 'src> {
                 SimVal::List(l) => SimVal::Number(l.len() as f64),
                 _ => SimVal::Number(0.0),
             },
+            ExprKind::Exists(inner) => {
+                let p = self.eval_expr(*inner).display();
+                SimVal::Flag(self.vfs.contains_key(&p))
+            }
+            ExprKind::NotExists(inner) => {
+                let p = self.eval_expr(*inner).display();
+                SimVal::Flag(!self.vfs.contains_key(&p))
+            }
             ExprKind::Binary { op, lhs, rhs } => {
                 let l = self.eval_expr(*lhs);
                 let r = self.eval_expr(*rhs);
