@@ -33,6 +33,7 @@ struct Checker<'src> {
     program: Program<'src>,
     symbols: Vec<Symbol<'src>>,
     scopes: Vec<Vec<usize>>,
+    tasks: Vec<(&'src str, Span)>,
     expr_types: Vec<Type>,
     diags: Vec<Diagnostic>,
     loop_depth: usize,
@@ -47,12 +48,14 @@ pub fn check<'src>(program: Program<'src>) -> Result<CheckedProgram<'src>, Vec<D
         program,
         symbols: Vec::new(),
         scopes: vec![Vec::new()],
+        tasks: Vec::new(),
         expr_types: vec![Type::Text; expr_len],
         diags: Vec::new(),
         loop_depth: 0,
     };
 
     let root_ids = checker.program.root.clone();
+    checker.register_tasks(&root_ids);
     checker.check_block(&root_ids, 0);
 
     if checker.diags.is_empty() {
@@ -67,6 +70,28 @@ pub fn check<'src>(program: Program<'src>) -> Result<CheckedProgram<'src>, Vec<D
 }
 
 impl<'src> Checker<'src> {
+    fn register_tasks(&mut self, root_ids: &[StmtId]) {
+        for &id in root_ids {
+            if let StmtKind::Task {
+                name, name_span, ..
+            } = &self.program.stmt(id).kind
+            {
+                if let Some((_, prev_span)) = self.tasks.iter().find(|(n, _)| n == name) {
+                    let prev_line = prev_span.line;
+                    self.diags.push(Diagnostic::error(
+                        "E008",
+                        "Duplicate Task Definition",
+                        format!("Task `{name}` was already defined on line {prev_line}."),
+                        "Give each `task` a unique name.",
+                        *name_span,
+                    ));
+                } else {
+                    self.tasks.push((name, *name_span));
+                }
+            }
+        }
+    }
+
     fn push_scope(&mut self) {
         self.scopes.push(Vec::new());
     }
@@ -654,7 +679,37 @@ impl<'src> Checker<'src> {
                 list_span,
                 body,
             } => {
-                let Some(list_idx) = self.lookup(list) else {
+                let (elem_ty, list_tainted) = if let Some(list_idx) = self.lookup(list) {
+                    let (list_ty, tainted) =
+                        (self.symbols[list_idx].ty, self.symbols[list_idx].tainted);
+                    match list_ty {
+                        Type::List(Some(et)) => (et, tainted),
+                        Type::List(None) => {
+                            self.diags.push(Diagnostic::error(
+                                "E001",
+                                "Strict Type Lock Violation",
+                                format!(
+                                    "Cannot iterate over `{list}` because its element type is still unknown (`[]`)."
+                                ),
+                                format!("Initialize `{list}` with typed items or `add` an element before `each`."),
+                                list_span,
+                            ));
+                            return;
+                        }
+                        other => {
+                            self.diags.push(Diagnostic::error(
+                                "E001",
+                                "Strict Type Lock Violation",
+                                format!("`each` requires a LIST to iterate over, but `{list}` is {other}."),
+                                "Pass a LIST variable after `in`.",
+                                list_span,
+                            ));
+                            return;
+                        }
+                    }
+                } else if list == "args" {
+                    (ElemType::Text, true)
+                } else {
                     self.diags.push(Diagnostic::error(
                         "E007",
                         "Undefined Variable",
@@ -663,34 +718,6 @@ impl<'src> Checker<'src> {
                         list_span,
                     ));
                     return;
-                };
-
-                let (list_ty, list_tainted) =
-                    (self.symbols[list_idx].ty, self.symbols[list_idx].tainted);
-                let elem_ty = match list_ty {
-                    Type::List(Some(et)) => et,
-                    Type::List(None) => {
-                        self.diags.push(Diagnostic::error(
-                            "E001",
-                            "Strict Type Lock Violation",
-                            format!(
-                                "Cannot iterate over `{list}` because its element type is still unknown (`[]`)."
-                            ),
-                            format!("Initialize `{list}` with typed items or `add` an element before `each`."),
-                            list_span,
-                        ));
-                        return;
-                    }
-                    other => {
-                        self.diags.push(Diagnostic::error(
-                            "E001",
-                            "Strict Type Lock Violation",
-                            format!("`each` requires a LIST to iterate over, but `{list}` is {other}."),
-                            "Pass a LIST variable after `in`.",
-                            list_span,
-                        ));
-                        return;
-                    }
                 };
 
                 let next_depth = depth + 1;
@@ -800,6 +827,64 @@ impl<'src> Checker<'src> {
                 // Captured command output is external untrusted data.
                 self.check_arrow_target(target, target_span, target_ty, true, "capture");
             }
+
+            StmtKind::Arg {
+                index,
+                target,
+                target_span,
+                guard,
+            } => {
+                let idx_eval = self.check_expr(index);
+                if let Some(ty) = idx_eval.ty {
+                    if ty != Type::Number {
+                        self.diags.push(Diagnostic::error(
+                            "E001",
+                            "Strict Type Lock Violation",
+                            format!("`arg` index must be NUMBER, found {ty}."),
+                            "Pass a 1-based numeric index, e.g. `arg 1 into [input] or stop \"Missing\"`.",
+                            self.program.expr(index).span,
+                        ));
+                    }
+                }
+                self.check_guard(&guard, "arg", stmt.span, depth);
+                // CLI arguments are external untrusted input.
+                self.check_arrow_target(target, target_span, Type::Text, true, "arg");
+            }
+
+            StmtKind::Task {
+                name_span,
+                body,
+                ..
+            } => {
+                if depth > 0 {
+                    self.diags.push(Diagnostic::error(
+                        "E010",
+                        "Task Must Be Top-Level",
+                        "`task` definitions cannot be nested inside `if`, `each`, or `or:` blocks.",
+                        "Move this `task` definition to the top level of the file.",
+                        name_span,
+                    ));
+                    return;
+                }
+                let saved_scopes = std::mem::replace(&mut self.scopes, vec![Vec::new()]);
+                let saved_loop_depth = self.loop_depth;
+                self.loop_depth = 0;
+                self.check_block(&body, 1);
+                self.loop_depth = saved_loop_depth;
+                self.scopes = saved_scopes;
+            }
+
+            StmtKind::Do { name, name_span } => {
+                if !self.tasks.iter().any(|(n, _)| *n == name) {
+                    self.diags.push(Diagnostic::error(
+                        "E007",
+                        "Undefined Task",
+                        format!("Task `{name}` has not been defined."),
+                        format!("Define `task {name}:` at the top level before calling `do {name}`."),
+                        name_span,
+                    ));
+                }
+            }
         }
     }
 
@@ -835,6 +920,10 @@ impl<'src> Checker<'src> {
             ExprKind::Bool(_) => ExprEval {
                 ty: Some(Type::Flag),
                 tainted: false,
+            },
+            ExprKind::Args => ExprEval {
+                ty: Some(Type::List(Some(ElemType::Text))),
+                tainted: true,
             },
             ExprKind::List(items) => {
                 let mut elem_ty: Option<ElemType> = None;
@@ -927,6 +1016,23 @@ impl<'src> Checker<'src> {
                             "Strict Type Lock Violation",
                             format!("`not` requires FLAG, found {other}."),
                             "Apply `not` only to FLAG expressions.",
+                            expr.span,
+                        ));
+                        ExprEval {
+                            ty: None,
+                            tainted: false,
+                        }
+                    }
+                    (UnaryOp::Trim, Some(Type::Text)) => ExprEval {
+                        ty: Some(Type::Text),
+                        tainted: inner.tainted,
+                    },
+                    (UnaryOp::Trim, Some(other)) => {
+                        self.diags.push(Diagnostic::error(
+                            "E001",
+                            "Strict Type Lock Violation",
+                            format!("`trim` requires TEXT, found {other}."),
+                            "Apply `trim` only to TEXT values.",
                             expr.span,
                         ));
                         ExprEval {
@@ -1068,6 +1174,20 @@ impl<'src> Checker<'src> {
                                         "Boolean Condition Required",
                                         format!("Logical operator requires FLAG on both sides, found {lt} and {rt}."),
                                         "Combine two FLAG conditions with `and` / `or`.",
+                                        expr.span,
+                                    ));
+                                    None
+                                }
+                            }
+                            BinOp::Contains | BinOp::StartsWith | BinOp::EndsWith => {
+                                if lt == Type::Text && rt == Type::Text {
+                                    Some(Type::Flag)
+                                } else {
+                                    self.diags.push(Diagnostic::error(
+                                        "E001",
+                                        "Strict Type Lock Violation",
+                                        format!("Text predicate requires TEXT on both sides, found {lt} and {rt}."),
+                                        "Compare two TEXT values with `contains`, `starts with`, or `ends with`.",
                                         expr.span,
                                     ));
                                     None
