@@ -1,0 +1,14 @@
+# Helix editor configuration for Chant (.chs)
+# Copy or merge into ~/.config/helix/languages.toml
+
+[[language]]
+name = "chant"
+scope = "source.chs"
+file-types = ["chs"]
+comment-token = "#"
+indent = { tab-width = 4, unit = "    " }
+language-servers = ["chant-lsp"]
+
+[language-server.chant-lsp]
+command = "chant"
+args = ["lsp"]

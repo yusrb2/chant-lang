@@ -41,9 +41,21 @@ chant check app.chs
 # Simulate execution safely (virtual FS, no OS commands run)
 chant run app.chs --dry-run
 
-# Compile to a stripped native Linux binary (~14 KB)
+# Run with content-addressed FNV-1a cache (${XDG_CACHE_HOME:-~/.cache}/chant/)
+chant run app.chs --verbose
+chant run app.chs --no-cache -- arg1 arg2
+
+# Compile to a stripped native Linux binary (~14 KB dynamic, or portable static)
 chant build app.chs -o app
+chant build app.chs --static -o app-static
 ./app
+
+# Live check/run loop on save (150ms polling)
+chant watch app.chs
+chant watch app.chs --run
+
+# Start zero-dependency JSON-RPC LSP on stdio
+chant lsp
 
 # Inspect side-by-side Rust equivalent
 chant peek app.chs --to rust
@@ -77,3 +89,5 @@ Run `chant check examples/guard_demo.chs` to see all diagnostics in action.
 - [Language Cheat Sheet & Guardrails Reference](docs/LANGUAGE.md)
 - [Micro Editor Syntax](editors/micro/chant.yaml)
 - [VS Code / TextMate Grammar](editors/vscode/chant.tmLanguage.json)
+- [Neovim LSP Config (`vim.lsp.start`)](editors/neovim/chant.lua)
+- [Helix LSP Config (`languages.toml`)](editors/helix/languages.toml)
