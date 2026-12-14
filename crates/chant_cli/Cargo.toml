@@ -1,0 +1,12 @@
+[package]
+name = "chant_cli"
+edition.workspace = true
+version.workspace = true
+
+[[bin]]
+name = "chant"
+path = "src/main.rs"
+
+[dependencies]
+chant_core = { path = "../chant_core" }
+chant_codegen = { path = "../chant_codegen" }

@@ -1,0 +1,764 @@
+use crate::ast::{
+    AssignOp, BinOp, ExprId, ExprKind, Guard, Program, StmtId, StmtKind, Type, UnaryOp,
+};
+use crate::diagnostics::Diagnostic;
+use crate::lexer::InterpPart;
+use crate::span::Span;
+
+/// Metadata for a declared variable in a checked Chant program.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Symbol<'src> {
+    pub name: &'src str,
+    pub ty: Type,
+    pub mutable: bool,
+    pub tainted: bool,
+    pub span: Span,
+}
+
+/// Validated Chant program with resolved expression types and symbol table.
+#[derive(Debug, Clone)]
+pub struct CheckedProgram<'src> {
+    pub program: Program<'src>,
+    pub symbols: Vec<Symbol<'src>>,
+    pub expr_types: Vec<Type>,
+}
+
+struct ExprEval {
+    ty: Option<Type>,
+    tainted: bool,
+}
+
+struct Checker<'src> {
+    program: Program<'src>,
+    symbols: Vec<Symbol<'src>>,
+    scopes: Vec<Vec<usize>>,
+    expr_types: Vec<Type>,
+    diags: Vec<Diagnostic>,
+}
+
+const MAX_NESTING_DEPTH: usize = 3;
+
+/// Type-checks and enforces Chant architectural guardrails in a single pass.
+pub fn check<'src>(program: Program<'src>) -> Result<CheckedProgram<'src>, Vec<Diagnostic>> {
+    let expr_len = program.exprs.len();
+    let mut checker = Checker {
+        program,
+        symbols: Vec::new(),
+        scopes: vec![Vec::new()],
+        expr_types: vec![Type::Text; expr_len],
+        diags: Vec::new(),
+    };
+
+    let root_ids = checker.program.root.clone();
+    checker.check_block(&root_ids, 0);
+
+    if checker.diags.is_empty() {
+        Ok(CheckedProgram {
+            program: checker.program,
+            symbols: checker.symbols,
+            expr_types: checker.expr_types,
+        })
+    } else {
+        Err(checker.diags)
+    }
+}
+
+impl<'src> Checker<'src> {
+    fn push_scope(&mut self) {
+        self.scopes.push(Vec::new());
+    }
+
+    fn pop_scope(&mut self) {
+        self.scopes.pop();
+    }
+
+    fn lookup(&self, name: &str) -> Option<usize> {
+        for scope in self.scopes.iter().rev() {
+            for &sym_idx in scope.iter().rev() {
+                if self.symbols[sym_idx].name == name {
+                    return Some(sym_idx);
+                }
+            }
+        }
+        None
+    }
+
+    fn lookup_in_current_scope(&self, name: &str) -> Option<usize> {
+        self.scopes.last().and_then(|scope| {
+            scope
+                .iter()
+                .copied()
+                .find(|&idx| self.symbols[idx].name == name)
+        })
+    }
+
+    fn declare(&mut self, sym: Symbol<'src>) -> usize {
+        let idx = self.symbols.len();
+        self.symbols.push(sym);
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.push(idx);
+        }
+        idx
+    }
+
+    fn check_block(&mut self, stmts: &[StmtId], depth: usize) {
+        for &stmt_id in stmts {
+            self.check_stmt(stmt_id, depth);
+        }
+    }
+
+    fn check_arrow_target(
+        &mut self,
+        name: &'src str,
+        span: Span,
+        ty: Type,
+        tainted: bool,
+        op_name: &str,
+    ) {
+        if let Some(idx) = self.lookup(name) {
+            let existing = &self.symbols[idx];
+            if !existing.mutable {
+                self.diags.push(Diagnostic::error(
+                    "E002",
+                    "Immutability Violation",
+                    format!(
+                        "Cannot write `{op_name}` result into immutable variable `{name}`."
+                    ),
+                    format!(
+                        "Either declare `mut {name}: ...` earlier or route the result to a new variable name."
+                    ),
+                    span,
+                ));
+                return;
+            }
+            if existing.ty != ty {
+                self.diags.push(Diagnostic::error(
+                    "E001",
+                    "Strict Type Lock Violation",
+                    format!(
+                        "Cannot assign {ty} result from `{op_name}` to `{name}`, which is locked as {}.",
+                        existing.ty
+                    ),
+                    format!(
+                        "Route the result into a new variable name instead of reusing `{name}`."
+                    ),
+                    span,
+                ));
+                return;
+            }
+            self.symbols[idx].tainted = tainted;
+        } else {
+            self.declare(Symbol {
+                name,
+                ty,
+                mutable: false,
+                tainted,
+                span,
+            });
+        }
+    }
+
+    fn check_guard(
+        &mut self,
+        guard: &Option<Guard>,
+        op_name: &str,
+        stmt_span: Span,
+        depth: usize,
+    ) {
+        let Some(g) = guard else {
+            self.diags.push(Diagnostic::error(
+                "E004",
+                "Missing Mandatory `or` Guard",
+                format!("Risky operation `{op_name}` must handle failure explicitly."),
+                format!(
+                    "Add `or stop \"Error message\"`, `or skip`, or an `or:` fallback block to `{op_name}`."
+                ),
+                stmt_span,
+            ));
+            return;
+        };
+
+        match g {
+            Guard::Stop { message, .. } => {
+                let eval = self.check_expr(*message);
+                if let Some(ty) = eval.ty {
+                    if ty != Type::Text {
+                        self.diags.push(Diagnostic::error(
+                            "E001",
+                            "Strict Type Lock Violation",
+                            format!("`or stop` message must be TEXT, found {ty}."),
+                            "Provide a text message like `or stop \"Operation failed\"`.",
+                            self.program.expr(*message).span,
+                        ));
+                    }
+                }
+            }
+            Guard::Skip { .. } => {}
+            Guard::Block { body, span } => {
+                let next_depth = depth + 1;
+                if next_depth > MAX_NESTING_DEPTH {
+                    self.diags.push(Diagnostic::error(
+                        "E005",
+                        "Complexity Depth Limit Exceeded",
+                        format!(
+                            "Block nesting depth {next_depth} exceeds the maximum allowed depth of {MAX_NESTING_DEPTH}."
+                        ),
+                        "Flatten your logic with early `if ... -> stop` guards or extract a helper function.",
+                        *span,
+                    ));
+                }
+                self.push_scope();
+                self.check_block(body, next_depth);
+                self.pop_scope();
+            }
+        }
+    }
+
+    fn check_stmt(&mut self, stmt_id: StmtId, depth: usize) {
+        let stmt = self.program.stmt(stmt_id).clone();
+        match stmt.kind {
+            StmtKind::Decl {
+                mutable,
+                name,
+                name_span,
+                value,
+            } => {
+                let eval = self.check_expr(value);
+                if let Some(existing_idx) = self.lookup_in_current_scope(name) {
+                    let prev_line = self.symbols[existing_idx].span.line;
+                    self.diags.push(Diagnostic::error(
+                        "E008",
+                        "Duplicate Variable Declaration",
+                        format!(
+                            "Variable `{name}` was already declared in this scope on line {prev_line}."
+                        ),
+                        format!(
+                            "If you intended to update `{name}`, declare it with `mut` and assign using `{name} = ...`."
+                        ),
+                        name_span,
+                    ));
+                    return;
+                }
+                if let Some(ty) = eval.ty {
+                    self.declare(Symbol {
+                        name,
+                        ty,
+                        mutable,
+                        tainted: eval.tainted,
+                        span: name_span,
+                    });
+                }
+            }
+
+            StmtKind::Assign {
+                name,
+                name_span,
+                op,
+                value,
+            } => {
+                let eval = value.map(|v| self.check_expr(v));
+                let Some(sym_idx) = self.lookup(name) else {
+                    self.diags.push(Diagnostic::error(
+                        "E007",
+                        "Undefined Variable",
+                        format!("Variable `{name}` has not been declared yet."),
+                        format!("Declare it first, e.g., `mut {name}: ...`."),
+                        name_span,
+                    ));
+                    return;
+                };
+
+                let (sym_ty, sym_mut) = (self.symbols[sym_idx].ty, self.symbols[sym_idx].mutable);
+                if !sym_mut {
+                    let op_str = match op {
+                        AssignOp::Set => "=",
+                        AssignOp::AddAssign => "+=",
+                        AssignOp::Inc => "++",
+                    };
+                    self.diags.push(Diagnostic::error(
+                        "E002",
+                        "Immutability Violation",
+                        format!(
+                            "Cannot mutate `{name}` with `{op_str}` because variables are immutable by default."
+                        ),
+                        format!("Change the declaration to `mut {name}: ...` to allow mutation."),
+                        stmt.span,
+                    ));
+                    return;
+                }
+
+                match op {
+                    AssignOp::Inc => {
+                        if sym_ty != Type::Number {
+                            self.diags.push(Diagnostic::error(
+                                "E001",
+                                "Strict Type Lock Violation",
+                                format!("Cannot apply `++` to `{name}` of type {sym_ty}; expected NUMBER."),
+                                "Only NUMBER variables can be incremented with `++`.",
+                                stmt.span,
+                            ));
+                        }
+                    }
+                    AssignOp::AddAssign => {
+                        if sym_ty != Type::Number {
+                            self.diags.push(Diagnostic::error(
+                                "E001",
+                                "Strict Type Lock Violation",
+                                format!("Cannot apply `+=` to `{name}` of type {sym_ty}; expected NUMBER."),
+                                "Only NUMBER variables support `+=`. For text, create a new interpolated string.",
+                                stmt.span,
+                            ));
+                        } else if let Some(ExprEval { ty: Some(rhs_ty), tainted }) = eval {
+                            if rhs_ty != Type::Number {
+                                self.diags.push(Diagnostic::error(
+                                    "E001",
+                                    "Strict Type Lock Violation",
+                                    format!("Cannot add {rhs_ty} to NUMBER variable `{name}`."),
+                                    "Right-hand side of `+=` must evaluate to NUMBER.",
+                                    value.map(|v| self.program.expr(v).span).unwrap_or(stmt.span),
+                                ));
+                            } else {
+                                self.symbols[sym_idx].tainted |= tainted;
+                            }
+                        }
+                    }
+                    AssignOp::Set => {
+                        if let Some(ExprEval { ty: Some(rhs_ty), tainted }) = eval {
+                            if rhs_ty != sym_ty {
+                                self.diags.push(Diagnostic::error(
+                                    "E001",
+                                    "Strict Type Lock Violation",
+                                    format!(
+                                        "Cannot assign {rhs_ty} value to `{name}`, which is locked as {sym_ty}."
+                                    ),
+                                    format!(
+                                        "Assign a {sym_ty} value to `{name}` or declare a new variable."
+                                    ),
+                                    value.map(|v| self.program.expr(v).span).unwrap_or(stmt.span),
+                                ));
+                            } else {
+                                self.symbols[sym_idx].tainted = tainted;
+                            }
+                        }
+                    }
+                }
+            }
+
+            StmtKind::Ask {
+                prompt,
+                target,
+                target_span,
+                guard,
+            } => {
+                let eval = self.check_expr(prompt);
+                if let Some(ty) = eval.ty {
+                    if ty != Type::Text {
+                        self.diags.push(Diagnostic::error(
+                            "E001",
+                            "Strict Type Lock Violation",
+                            format!("`ask` prompt must be TEXT, found {ty}."),
+                            "Pass a quoted string prompt, e.g., `ask \"Enter name:\" -> [name] or stop \"Required\"`.",
+                            self.program.expr(prompt).span,
+                        ));
+                    }
+                }
+                self.check_guard(&guard, "ask", stmt.span, depth);
+                // Input from `ask` is TEXT and tainted until sanitized/converted.
+                self.check_arrow_target(target, target_span, Type::Text, true, "ask");
+            }
+
+            StmtKind::ToNumber {
+                source,
+                source_span,
+                target,
+                target_span,
+                guard,
+            } => {
+                if let Some(src_idx) = self.lookup(source) {
+                    let src_ty = self.symbols[src_idx].ty;
+                    if src_ty != Type::Text {
+                        self.diags.push(Diagnostic::error(
+                            "E001",
+                            "Strict Type Lock Violation",
+                            format!("`to number` expects a TEXT variable, but `{source}` is {src_ty}."),
+                            "Pass a TEXT variable into `to number [...]`.",
+                            source_span,
+                        ));
+                    }
+                } else {
+                    self.diags.push(Diagnostic::error(
+                        "E007",
+                        "Undefined Variable",
+                        format!("Source variable `[{source}]` is not declared."),
+                        format!("Declare `{source}` or read it with `ask` before converting."),
+                        source_span,
+                    ));
+                }
+                self.check_guard(&guard, "to number", stmt.span, depth);
+                // Numeric parsing sanitizes taint.
+                self.check_arrow_target(target, target_span, Type::Number, false, "to number");
+            }
+
+            StmtKind::Show { value } => {
+                self.check_expr(value);
+            }
+
+            StmtKind::Calc {
+                expr,
+                target,
+                target_span,
+            } => {
+                let eval = self.check_expr(expr);
+                if let Some(ty) = eval.ty {
+                    if ty != Type::Number {
+                        self.diags.push(Diagnostic::error(
+                            "E001",
+                            "Strict Type Lock Violation",
+                            format!("`calc` expression must evaluate to NUMBER, found {ty}."),
+                            "Use arithmetic on NUMBER values in `calc`.",
+                            self.program.expr(expr).span,
+                        ));
+                    }
+                }
+                self.check_arrow_target(target, target_span, Type::Number, eval.tainted, "calc");
+            }
+
+            StmtKind::If {
+                cond,
+                then_body,
+                else_body,
+                inline,
+            } => {
+                let cond_eval = self.check_expr(cond);
+                if let Some(ty) = cond_eval.ty {
+                    if ty != Type::Flag {
+                        self.diags.push(Diagnostic::error(
+                            "E003",
+                            "Boolean Condition Required",
+                            format!("`if` condition must evaluate to FLAG, found {ty}."),
+                            "Write an explicit comparison such as `[count] > 0`, `[name] is empty`, or `[flag] is true`.",
+                            self.program.expr(cond).span,
+                        ));
+                    }
+                }
+
+                if inline {
+                    self.check_block(&then_body, depth);
+                } else {
+                    let next_depth = depth + 1;
+                    if next_depth > MAX_NESTING_DEPTH {
+                        self.diags.push(Diagnostic::error(
+                            "E005",
+                            "Complexity Depth Limit Exceeded",
+                            format!(
+                                "Indentation depth {next_depth} exceeds the maximum allowed depth of {MAX_NESTING_DEPTH}."
+                            ),
+                            "Reduce nesting with early `if ... -> stop` guards or extract a helper function.",
+                            stmt.span,
+                        ));
+                    }
+                    self.push_scope();
+                    self.check_block(&then_body, next_depth);
+                    self.pop_scope();
+
+                    if let Some(else_stmts) = else_body {
+                        self.push_scope();
+                        self.check_block(&else_stmts, next_depth);
+                        self.pop_scope();
+                    }
+                }
+            }
+
+            StmtKind::Stop { message } => {
+                let eval = self.check_expr(message);
+                if let Some(ty) = eval.ty {
+                    if ty != Type::Text {
+                        self.diags.push(Diagnostic::error(
+                            "E001",
+                            "Strict Type Lock Violation",
+                            format!("`stop` message must be TEXT, found {ty}."),
+                            "Provide a text string after `stop`, e.g., `stop \"Invalid input\"`.",
+                            self.program.expr(message).span,
+                        ));
+                    }
+                }
+            }
+
+            StmtKind::Skip => {}
+
+            StmtKind::Run {
+                command,
+                target,
+                guard,
+            } => {
+                let cmd_eval = self.check_expr(command);
+                if let Some(ty) = cmd_eval.ty {
+                    if ty != Type::Text {
+                        self.diags.push(Diagnostic::error(
+                            "E001",
+                            "Strict Type Lock Violation",
+                            format!("`run` command must be TEXT, found {ty}."),
+                            "Pass a TEXT command string to `run`.",
+                            self.program.expr(command).span,
+                        ));
+                    }
+                }
+                if cmd_eval.tainted {
+                    self.diags.push(Diagnostic::error(
+                        "E006",
+                        "Command Injection Shield Triggered",
+                        "Untrusted user input from `ask` flows directly into `run` without sanitization.",
+                        "Do not interpolate raw `ask` variables into `run` commands; validate with explicit allow-lists or convert to NUMBER first.",
+                        self.program.expr(command).span,
+                    ));
+                }
+                self.check_guard(&guard, "run", stmt.span, depth);
+                if let Some((name, span)) = target {
+                    self.check_arrow_target(name, span, Type::Text, false, "run");
+                }
+            }
+        }
+    }
+
+    fn check_expr(&mut self, expr_id: ExprId) -> ExprEval {
+        let expr = self.program.expr(expr_id).clone();
+        let eval = match expr.kind {
+            ExprKind::Str { parts, .. } => {
+                let mut tainted = false;
+                for part in parts {
+                    if let InterpPart::Var(name, var_span) = part {
+                        if let Some(sym_idx) = self.lookup(name) {
+                            tainted |= self.symbols[sym_idx].tainted;
+                        } else {
+                            self.diags.push(Diagnostic::error(
+                                "E007",
+                                "Undefined Variable in String Interpolation",
+                                format!("Variable `[{name}]` is not declared."),
+                                format!("Declare `{name}` before interpolating `[{name}]`."),
+                                var_span,
+                            ));
+                        }
+                    }
+                }
+                ExprEval {
+                    ty: Some(Type::Text),
+                    tainted,
+                }
+            }
+            ExprKind::Num { .. } => ExprEval {
+                ty: Some(Type::Number),
+                tainted: false,
+            },
+            ExprKind::Bool(_) => ExprEval {
+                ty: Some(Type::Flag),
+                tainted: false,
+            },
+            ExprKind::List(items) => {
+                let mut elem_ty: Option<Type> = None;
+                let mut tainted = false;
+                for item_id in items {
+                    let item_eval = self.check_expr(item_id);
+                    tainted |= item_eval.tainted;
+                    if let Some(ty) = item_eval.ty {
+                        match elem_ty {
+                            None => elem_ty = Some(ty),
+                            Some(expected) if expected != ty => {
+                                self.diags.push(Diagnostic::error(
+                                    "E001",
+                                    "Strict Type Lock Violation",
+                                    format!(
+                                        "List elements must share the same type; expected {expected}, found {ty}."
+                                    ),
+                                    "Keep all elements in a LIST the same type.",
+                                    self.program.expr(item_id).span,
+                                ));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                ExprEval {
+                    ty: Some(Type::List),
+                    tainted,
+                }
+            }
+            ExprKind::Var(name) => {
+                if let Some(sym_idx) = self.lookup(name) {
+                    let sym = &self.symbols[sym_idx];
+                    ExprEval {
+                        ty: Some(sym.ty),
+                        tainted: sym.tainted,
+                    }
+                } else {
+                    self.diags.push(Diagnostic::error(
+                        "E007",
+                        "Undefined Variable",
+                        format!("Variable `[{name}]` has not been declared yet."),
+                        format!("Declare `{name}` before referencing `[{name}]`."),
+                        expr.span,
+                    ));
+                    ExprEval {
+                        ty: None,
+                        tainted: false,
+                    }
+                }
+            }
+            ExprKind::Unary { op, expr: inner_id } => {
+                let inner = self.check_expr(inner_id);
+                match (op, inner.ty) {
+                    (UnaryOp::Neg, Some(Type::Number)) => ExprEval {
+                        ty: Some(Type::Number),
+                        tainted: inner.tainted,
+                    },
+                    (UnaryOp::Neg, Some(other)) => {
+                        self.diags.push(Diagnostic::error(
+                            "E001",
+                            "Strict Type Lock Violation",
+                            format!("Unary `-` requires NUMBER, found {other}."),
+                            "Only negate NUMBER values.",
+                            expr.span,
+                        ));
+                        ExprEval {
+                            ty: None,
+                            tainted: false,
+                        }
+                    }
+                    (UnaryOp::Not, Some(Type::Flag)) => ExprEval {
+                        ty: Some(Type::Flag),
+                        tainted: inner.tainted,
+                    },
+                    (UnaryOp::Not, Some(other)) => {
+                        self.diags.push(Diagnostic::error(
+                            "E001",
+                            "Strict Type Lock Violation",
+                            format!("`not` requires FLAG, found {other}."),
+                            "Apply `not` only to FLAG expressions.",
+                            expr.span,
+                        ));
+                        ExprEval {
+                            ty: None,
+                            tainted: false,
+                        }
+                    }
+                    (_, None) => ExprEval {
+                        ty: None,
+                        tainted: false,
+                    },
+                }
+            }
+            ExprKind::IsEmpty(inner_id) => {
+                let inner = self.check_expr(inner_id);
+                match inner.ty {
+                    Some(Type::Text | Type::List) => ExprEval {
+                        ty: Some(Type::Flag),
+                        tainted: false,
+                    },
+                    Some(other) => {
+                        self.diags.push(Diagnostic::error(
+                            "E001",
+                            "Strict Type Lock Violation",
+                            format!("`is empty` can only check TEXT or LIST, found {other}."),
+                            "Use `is empty` on a TEXT or LIST variable.",
+                            expr.span,
+                        ));
+                        ExprEval {
+                            ty: None,
+                            tainted: false,
+                        }
+                    }
+                    None => ExprEval {
+                        ty: None,
+                        tainted: false,
+                    },
+                }
+            }
+            ExprKind::Binary { op, lhs, rhs } => {
+                let l = self.check_expr(lhs);
+                let r = self.check_expr(rhs);
+                let tainted = l.tainted || r.tainted;
+                match (l.ty, r.ty) {
+                    (Some(lt), Some(rt)) => {
+                        let out_ty = match op {
+                            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
+                                if lt == Type::Number && rt == Type::Number {
+                                    Some(Type::Number)
+                                } else {
+                                    let fix = if op == BinOp::Add
+                                        && (lt == Type::Text || rt == Type::Text)
+                                    {
+                                        "Chant locks `+` to NUMBER. Use string interpolation instead, e.g., `\"[a][b]\"`."
+                                    } else {
+                                        "Arithmetic operators require NUMBER on both sides."
+                                    };
+                                    self.diags.push(Diagnostic::error(
+                                        "E001",
+                                        "Strict Type Lock Violation",
+                                        format!("Cannot apply arithmetic operator to {lt} and {rt}."),
+                                        fix,
+                                        expr.span,
+                                    ));
+                                    None
+                                }
+                            }
+                            BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                                if lt == Type::Number && rt == Type::Number {
+                                    Some(Type::Flag)
+                                } else {
+                                    self.diags.push(Diagnostic::error(
+                                        "E001",
+                                        "Strict Type Lock Violation",
+                                        format!("Ordering comparison requires NUMBER on both sides, found {lt} and {rt}."),
+                                        "Compare two NUMBER values.",
+                                        expr.span,
+                                    ));
+                                    None
+                                }
+                            }
+                            BinOp::Eq | BinOp::Ne | BinOp::Is => {
+                                if lt == rt {
+                                    Some(Type::Flag)
+                                } else {
+                                    self.diags.push(Diagnostic::error(
+                                        "E001",
+                                        "Strict Type Lock Violation",
+                                        format!("Cannot compare {lt} with {rt}; Chant forbids implicit coercion."),
+                                        "Compare values of the exact same type.",
+                                        expr.span,
+                                    ));
+                                    None
+                                }
+                            }
+                            BinOp::And | BinOp::Or => {
+                                if lt == Type::Flag && rt == Type::Flag {
+                                    Some(Type::Flag)
+                                } else {
+                                    self.diags.push(Diagnostic::error(
+                                        "E003",
+                                        "Boolean Condition Required",
+                                        format!("Logical operator requires FLAG on both sides, found {lt} and {rt}."),
+                                        "Combine two FLAG conditions with `and` / `or`.",
+                                        expr.span,
+                                    ));
+                                    None
+                                }
+                            }
+                        };
+                        ExprEval {
+                            ty: out_ty,
+                            tainted,
+                        }
+                    }
+                    _ => ExprEval {
+                        ty: None,
+                        tainted: false,
+                    },
+                }
+            }
+        };
+
+        if let Some(ty) = eval.ty {
+            self.expr_types[expr_id.0 as usize] = ty;
+        }
+        eval
+    }
+}
