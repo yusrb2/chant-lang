@@ -143,6 +143,7 @@ pub struct Expr<'src> {
 pub enum UnaryOp {
     Neg,
     Not,
+    Trim,
 }
 
 /// Binary operator variants.
@@ -162,6 +163,9 @@ pub enum BinOp {
     And,
     Or,
     Is,
+    Contains,
+    StartsWith,
+    EndsWith,
 }
 
 /// Expression variants.
@@ -178,6 +182,7 @@ pub enum ExprKind<'src> {
     Bool(bool),
     List(Vec<ExprId>),
     Var(&'src str),
+    Args,
     Unary {
         op: UnaryOp,
         expr: ExprId,
@@ -318,5 +323,20 @@ pub enum StmtKind<'src> {
         target: &'src str,
         target_span: Span,
         guard: Option<Guard>,
+    },
+    Arg {
+        index: ExprId,
+        target: &'src str,
+        target_span: Span,
+        guard: Option<Guard>,
+    },
+    Task {
+        name: &'src str,
+        name_span: Span,
+        body: Vec<StmtId>,
+    },
+    Do {
+        name: &'src str,
+        name_span: Span,
     },
 }

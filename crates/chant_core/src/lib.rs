@@ -352,4 +352,69 @@ run \"echo [os]\" or stop \"fail\"
             s.name == "captured" && s.ty == ast::Type::List(Some(ast::ElemType::Text)) && s.tainted
         }));
     }
+
+    #[test]
+    fn enforces_cli_args_text_predicates_and_tasks() {
+        // `arg` without `or` guard triggers E004
+        assert!(compile_frontend("arg 1 into [x]\n")
+            .unwrap_err()
+            .iter()
+            .any(|d| d.code == "E004"));
+
+        // Non-number index in `arg` triggers E001
+        assert!(compile_frontend("arg \"one\" into [x] or stop \"bad\"\n")
+            .unwrap_err()
+            .iter()
+            .any(|d| d.code == "E001"));
+
+        // Tainted `arg` / `args` into `run` or `capture` triggers E006
+        let tainted_arg = "\
+arg 1 into [file] or stop \"Missing\"
+run \"cat [file]\" or stop \"Failed\"
+";
+        assert!(compile_frontend(tainted_arg)
+            .unwrap_err()
+            .iter()
+            .any(|d| d.code == "E006"));
+
+        let tainted_args = "\
+each a in args:
+    capture text from \"echo [a]\" into [out] or stop \"Failed\"
+";
+        assert!(compile_frontend(tainted_args)
+            .unwrap_err()
+            .iter()
+            .any(|d| d.code == "E006"));
+
+        // Text predicates & trim reject NUMBER operands with E001
+        assert!(compile_frontend("n: 5\nif [n] contains \"5\":\n    show \"x\"\n")
+            .unwrap_err()
+            .iter()
+            .any(|d| d.code == "E001"));
+        assert!(compile_frontend("n: 5\nx: trim [n]\n")
+            .unwrap_err()
+            .iter()
+            .any(|d| d.code == "E001"));
+
+        // Undefined `do` target triggers E007
+        assert!(compile_frontend("do missing_task\n")
+            .unwrap_err()
+            .iter()
+            .any(|d| d.code == "E007"));
+
+        // `task` resets depth inside extracted block (allowed) and works before/after `do`
+        let task_ok = "\
+ok: true
+if [ok] is true:
+    if [ok] is true:
+        if [ok] is true:
+            do helper
+task helper:
+    inner_ok: true
+    if [inner_ok] is true:
+        if [inner_ok] is true:
+            show \"extracted cleanly\"
+";
+        assert!(compile_frontend(task_ok).is_ok());
+    }
 }

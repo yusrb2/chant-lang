@@ -298,6 +298,30 @@ impl<'a, 'src> Parser<'a, 'src> {
             {
                 self.parse_capture()
             }
+            TokenKind::Ident("arg")
+                if !matches!(
+                    self.peek(1).kind,
+                    TokenKind::Colon | TokenKind::Eq | TokenKind::PlusEq | TokenKind::PlusPlus
+                ) =>
+            {
+                self.parse_arg()
+            }
+            TokenKind::Ident("task")
+                if !matches!(
+                    self.peek(1).kind,
+                    TokenKind::Colon | TokenKind::Eq | TokenKind::PlusEq | TokenKind::PlusPlus
+                ) =>
+            {
+                self.parse_task()
+            }
+            TokenKind::Ident("do")
+                if !matches!(
+                    self.peek(1).kind,
+                    TokenKind::Colon | TokenKind::Eq | TokenKind::PlusEq | TokenKind::PlusPlus
+                ) =>
+            {
+                self.parse_do()
+            }
             TokenKind::Ident(_) => self.parse_ident_stmt(),
             TokenKind::Ask => self.parse_ask(),
             TokenKind::To => self.parse_to_number(),
@@ -940,6 +964,114 @@ impl<'a, 'src> Parser<'a, 'src> {
         }))
     }
 
+    fn parse_arg(&mut self) -> Option<StmtId> {
+        let arg_tok = self.advance();
+        let index = self.parse_expr(false)?;
+        if !matches!(self.current().kind, TokenKind::Ident("into")) {
+            let t = self.current();
+            self.diags.push(Diagnostic::error(
+                "P032",
+                "Expected `into` in `arg` Statement",
+                "CLI argument syntax is `arg <index> into [target] or ...`.",
+                "Write `arg 1 into [input] or stop \"Usage: ...\"`.",
+                t.span,
+            ));
+            return None;
+        }
+        self.advance();
+
+        let (target, target_span) = self.expect_var_target("`arg` target")?;
+        let guard = match self.parse_optional_guard()? {
+            Ok(g) => g,
+            Err(()) => return None,
+        };
+        let end_span = match &guard {
+            Some(Guard::Stop { span, .. } | Guard::Skip { span } | Guard::Block { span, .. }) => {
+                *span
+            }
+            None => target_span,
+        };
+        if !matches!(guard, Some(Guard::Block { .. })) && !self.expect_line_end("`arg` statement")
+        {
+            return None;
+        }
+        Some(self.program.alloc_stmt(Stmt {
+            kind: StmtKind::Arg {
+                index,
+                target,
+                target_span,
+                guard,
+            },
+            span: arg_tok.span.merge(end_span),
+        }))
+    }
+
+    fn parse_task(&mut self) -> Option<StmtId> {
+        let task_tok = self.advance();
+        let name_tok = self.current();
+        let name = match name_tok.kind {
+            TokenKind::Ident(s) => {
+                self.advance();
+                s
+            }
+            _ => {
+                self.diags.push(Diagnostic::error(
+                    "P033",
+                    "Expected Task Name After `task`",
+                    "Task definitions use `task <name>:` followed by an indented block.",
+                    "Write `task greet:`.",
+                    name_tok.span,
+                ));
+                return None;
+            }
+        };
+
+        let body = self.parse_block("`task` definition")?;
+        let end_span = body
+            .last()
+            .map(|id| self.program.stmt(*id).span)
+            .unwrap_or(name_tok.span);
+        Some(self.program.alloc_stmt(Stmt {
+            kind: StmtKind::Task {
+                name,
+                name_span: name_tok.span,
+                body,
+            },
+            span: task_tok.span.merge(end_span),
+        }))
+    }
+
+    fn parse_do(&mut self) -> Option<StmtId> {
+        let do_tok = self.advance();
+        let name_tok = self.current();
+        let name = match name_tok.kind {
+            TokenKind::Ident(s) => {
+                self.advance();
+                s
+            }
+            _ => {
+                self.diags.push(Diagnostic::error(
+                    "P034",
+                    "Expected Task Name After `do`",
+                    "Task invocation syntax is `do <task_name>`.",
+                    "Write `do greet`.",
+                    name_tok.span,
+                ));
+                return None;
+            }
+        };
+        if !self.expect_line_end("`do` statement") {
+            return None;
+        }
+        Some(self.program.alloc_stmt(Stmt {
+            kind: StmtKind::Do {
+                name,
+                name_span: name_tok.span,
+            },
+            span: do_tok.span.merge(name_tok.span),
+        }))
+    }
+
     fn parse_if(&mut self) -> Option<StmtId> {
         let if_tok = self.advance();
         let cond = self.parse_expr(true)?;
@@ -1082,6 +1214,19 @@ impl<'a, 'src> Parser<'a, 'src> {
                 TokenKind::Le => BinOp::Le,
                 TokenKind::Gt => BinOp::Gt,
                 TokenKind::Ge => BinOp::Ge,
+                TokenKind::Ident("contains") => BinOp::Contains,
+                TokenKind::Ident("starts")
+                    if matches!(self.peek(1).kind, TokenKind::Ident("with")) =>
+                {
+                    self.advance();
+                    BinOp::StartsWith
+                }
+                TokenKind::Ident("ends")
+                    if matches!(self.peek(1).kind, TokenKind::Ident("with")) =>
+                {
+                    self.advance();
+                    BinOp::EndsWith
+                }
                 TokenKind::Is => {
                     self.advance();
                     if self.at(TokenKind::Empty) {
@@ -1191,6 +1336,18 @@ impl<'a, 'src> Parser<'a, 'src> {
                 Some(self.program.alloc_expr(Expr {
                     kind: ExprKind::Unary {
                         op: UnaryOp::Not,
+                        expr: inner,
+                    },
+                    span,
+                }))
+            }
+            TokenKind::Ident("trim") => {
+                self.advance();
+                let inner = self.parse_unary()?;
+                let span = tok.span.merge(self.program.expr(inner).span);
+                Some(self.program.alloc_expr(Expr {
+                    kind: ExprKind::Unary {
+                        op: UnaryOp::Trim,
                         expr: inner,
                     },
                     span,
@@ -1320,6 +1477,12 @@ impl<'a, 'src> Parser<'a, 'src> {
                 self.advance(); // consume `of`
                 let target_expr = if self.at(TokenKind::LBracket) {
                     self.parse_primary()?
+                } else if matches!(self.current().kind, TokenKind::Ident("args")) {
+                    let t = self.advance();
+                    self.program.alloc_expr(Expr {
+                        kind: ExprKind::Args,
+                        span: t.span,
+                    })
                 } else if let TokenKind::Ident(name) = self.current().kind {
                     let t = self.advance();
                     self.program.alloc_expr(Expr {
@@ -1341,6 +1504,13 @@ impl<'a, 'src> Parser<'a, 'src> {
                 Some(self.program.alloc_expr(Expr {
                     kind: ExprKind::CountOf(target_expr),
                     span,
+                }))
+            }
+            TokenKind::Ident("args") => {
+                let t = self.advance();
+                Some(self.program.alloc_expr(Expr {
+                    kind: ExprKind::Args,
+                    span: t.span,
                 }))
             }
             TokenKind::Ident(name) => {
