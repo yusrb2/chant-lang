@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
-use chant_core::ast::{AssignOp, BinOp, ElemType, ReadMode, Type, UnaryOp};
+use chant_core::ast::{AssignOp, BinOp, ElemType, MapValType, ReadMode, Type, UnaryOp};
 use chant_core::checker::CheckedProgram;
 use chant_core::ir::{
     normalize_zero, IrGuard, IrInstr, IrInterpPart, IrOp, IrProgram, IrTask, IrValue,
@@ -40,6 +40,11 @@ struct UsageFlags {
     uses_fmt_num_list: bool,
     uses_fmt_flag_list: bool,
     uses_text_copy: bool,
+    uses_text_map: bool,
+    uses_text_map_clear: bool,
+    uses_num_map: bool,
+    uses_fmt_text_map: bool,
+    uses_fmt_num_map: bool,
 }
 
 impl UsageFlags {
@@ -60,7 +65,15 @@ impl UsageFlags {
     }
 
     fn needs_arena(&self) -> bool {
-        self.needs_list_alloc() || self.needs_stream_lines() || self.uses_exec_list
+        self.needs_list_alloc()
+            || self.needs_stream_lines()
+            || self.uses_exec_list
+            || self.uses_text_map
+            || self.uses_num_map
+    }
+
+    fn needs_strdup(&self) -> bool {
+        self.uses_text_list || self.uses_text_map || self.uses_num_map
     }
 }
 
@@ -69,6 +82,8 @@ fn mark_list_type(ty: Type, u: &mut UsageFlags) {
         Type::List(Some(ElemType::Number)) => u.uses_num_list = true,
         Type::List(Some(ElemType::Flag)) => u.uses_flag_list = true,
         Type::List(_) => u.uses_text_list = true,
+        Type::MapText => u.uses_text_map = true,
+        Type::MapNumber => u.uses_num_map = true,
         _ => {}
     }
 }
@@ -82,6 +97,11 @@ fn mark_fmt_for_type(ty: Type, u: &mut UsageFlags) {
         }
         Type::List(Some(ElemType::Flag)) => u.uses_fmt_flag_list = true,
         Type::List(_) => u.uses_fmt_text_list = true,
+        Type::MapText => u.uses_fmt_text_map = true,
+        Type::MapNumber => {
+            u.uses_fmt_num = true;
+            u.uses_fmt_num_map = true;
+        }
         _ => {}
     }
 }
@@ -120,6 +140,7 @@ fn collect_temp_uses_op(op: &IrOp, counts: &mut HashMap<u32, usize>, exec_only: 
                 collect_temp_uses_val(it, counts, exec_only, false);
             }
         }
+        IrOp::MakeMap(_) => {}
     }
 }
 
@@ -151,6 +172,27 @@ fn collect_temp_uses_block(instrs: &[IrInstr], counts: &mut HashMap<u32, usize>,
             }
             IrInstr::Each { list, body, .. } => {
                 collect_temp_uses_val(list, counts, exec_only, false);
+                collect_temp_uses_block(body, counts, exec_only);
+            }
+            IrInstr::MapSet { key, val, .. } => {
+                collect_temp_uses_val(key, counts, exec_only, false);
+                collect_temp_uses_val(val, counts, exec_only, false);
+            }
+            IrInstr::MapGet {
+                key,
+                default_val,
+                guard,
+                ..
+            } => {
+                collect_temp_uses_val(key, counts, exec_only, false);
+                if let Some(dv) = default_val {
+                    collect_temp_uses_val(dv, counts, exec_only, false);
+                }
+                if let Some(g) = guard {
+                    collect_temp_uses_guard(g, counts, exec_only);
+                }
+            }
+            IrInstr::EachMap { body, .. } => {
                 collect_temp_uses_block(body, counts, exec_only);
             }
             IrInstr::Stop { message } => collect_temp_uses_val(message, counts, exec_only, false),
@@ -226,6 +268,8 @@ fn find_inline_exec_lists(ir: &IrProgram) -> HashSet<u32> {
                 | IrInstr::RunExec { guard: IrGuard::Block(b), .. }
                 | IrInstr::Env { guard: IrGuard::Block(b), .. }
                 | IrInstr::Arg { guard: IrGuard::Block(b), .. } => scan_make_lists(b, out),
+                IrInstr::MapGet { guard: Some(IrGuard::Block(b)), .. }
+                | IrInstr::EachMap { body: b, .. } => scan_make_lists(b, out),
                 _ => {}
             }
         }
@@ -281,6 +325,10 @@ fn find_inline_show_interps(ir: &IrProgram) -> HashSet<u32> {
                 | IrInstr::RunExec { guard: IrGuard::Block(b), .. }
                 | IrInstr::Env { guard: IrGuard::Block(b), .. }
                 | IrInstr::Arg { guard: IrGuard::Block(b), .. } => {
+                    scan(b, show_uses, interp_temps);
+                }
+                IrInstr::MapGet { guard: Some(IrGuard::Block(b)), .. }
+                | IrInstr::EachMap { body: b, .. } => {
                     scan(b, show_uses, interp_temps);
                 }
                 _ => {}
@@ -366,6 +414,10 @@ fn analyze_block_usage(instrs: &[IrInstr], inline_exec_lists: &HashSet<u32>, u: 
                             check_ir_val_args(it, u);
                         }
                     }
+                    IrOp::MakeMap(mvt) => match mvt {
+                        MapValType::Text => u.uses_text_map = true,
+                        MapValType::Number => u.uses_num_map = true,
+                    },
                 }
             }
             IrInstr::DeclVar { ty, val, .. } => {
@@ -489,6 +541,43 @@ fn analyze_block_usage(instrs: &[IrInstr], inline_exec_lists: &HashSet<u32>, u: 
                         u.uses_flag_list_remove = true;
                     }
                 }
+            }
+            IrInstr::MapSet { val_ty, key, val, .. } => {
+                match val_ty {
+                    MapValType::Text => u.uses_text_map = true,
+                    MapValType::Number => u.uses_num_map = true,
+                }
+                check_ir_val_args(key, u);
+                check_ir_val_args(val, u);
+            }
+            IrInstr::MapGet {
+                val_ty,
+                key,
+                default_val,
+                guard,
+                ..
+            } => {
+                match val_ty {
+                    MapValType::Text => {
+                        u.uses_text_map = true;
+                        u.uses_text_copy = true;
+                    }
+                    MapValType::Number => u.uses_num_map = true,
+                }
+                check_ir_val_args(key, u);
+                if let Some(dv) = default_val {
+                    check_ir_val_args(dv, u);
+                }
+                if let Some(g) = guard {
+                    check_ir_guard(g, inline_exec_lists, u);
+                }
+            }
+            IrInstr::EachMap { val_ty, body, .. } => {
+                match val_ty {
+                    MapValType::Text => u.uses_text_map = true,
+                    MapValType::Number => u.uses_num_map = true,
+                }
+                analyze_block_usage(body, inline_exec_lists, u);
             }
             IrInstr::Break | IrInstr::Continue | IrInstr::CallTask { .. } => {}
         }
@@ -669,6 +758,9 @@ impl CEmitter {
         if self.usage.uses_to_number || self.usage.uses_exec {
             self.out.push_str("#include <errno.h>\n");
         }
+        if self.usage.uses_text_map || self.usage.uses_num_map {
+            self.out.push_str("#include <stdint.h>\n");
+        }
         self.out
             .push_str("#include <stdbool.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n");
         if self.usage.uses_exec {
@@ -694,6 +786,16 @@ impl CEmitter {
         if self.usage.uses_flag_list {
             self.out.push_str(
                 "typedef struct {\n    bool *items;\n    size_t len;\n    size_t cap;\n} ChantFlagListData;\ntypedef ChantFlagListData *ChantFlagList;\n\n",
+            );
+        }
+        if self.usage.uses_text_map {
+            self.out.push_str(
+                "typedef struct {\n    char **keys;\n    char **vals;\n    size_t len;\n    size_t cap;\n} ChantTextMapData;\ntypedef ChantTextMapData *ChantTextMap;\n\n",
+            );
+        }
+        if self.usage.uses_num_map {
+            self.out.push_str(
+                "typedef struct {\n    char **keys;\n    double *vals;\n    size_t len;\n    size_t cap;\n} ChantNumMapData;\ntypedef ChantNumMapData *ChantNumMap;\n\n",
             );
         }
 
@@ -779,7 +881,7 @@ CHANT_UNUSED static void chant_arena_reset(ChantArenaMark m) {
                 .push_str("static ChantTextList chant_cli_args = NULL;\n\n");
         }
 
-        if self.usage.uses_text_list {
+        if self.usage.needs_strdup() {
             self.out.push_str(
                 r#"static char *chant_arena_strdup(const char * restrict s) {
     size_t n = strlen(s) + 1;
@@ -788,7 +890,13 @@ CHANT_UNUSED static void chant_arena_reset(ChantArenaMark m) {
     return copy;
 }
 
-static ChantTextList chant_text_list_new(void) {
+"#,
+            );
+        }
+
+        if self.usage.uses_text_list {
+            self.out.push_str(
+                r#"static ChantTextList chant_text_list_new(void) {
     ChantTextList l = (ChantTextList)chant_arena_alloc(sizeof(ChantTextListData));
     l->items = NULL;
     l->len = 0;
@@ -1343,6 +1451,219 @@ static void chant_flag_list_add(ChantFlagList l, bool v) {
 "#,
             );
         }
+
+        if self.usage.uses_text_map || self.usage.uses_num_map {
+            self.out.push_str(
+                r#"static uint64_t chant_hash_str(const char *s) {
+    uint64_t h = UINT64_C(14695981039346656037);
+    while (*s) {
+        h ^= (unsigned char)(*s++);
+        h *= UINT64_C(1099511628211);
+    }
+    return h;
+}
+
+"#,
+            );
+        }
+
+        if self.usage.uses_text_map {
+            self.out.push_str(
+                r#"static ChantTextMap chant_text_map_new(void) {
+    ChantTextMap m = (ChantTextMap)chant_arena_alloc(sizeof(ChantTextMapData));
+    m->cap = 16;
+    m->len = 0;
+    m->keys = (char **)chant_arena_alloc(m->cap * sizeof(char *));
+    m->vals = (char **)chant_arena_alloc(m->cap * sizeof(char *));
+    memset(m->keys, 0, m->cap * sizeof(char *));
+    return m;
+}
+
+static void chant_text_map_set(ChantTextMap m, const char *k, const char *v) {
+    if ((m->len + 1) * 10 >= m->cap * 7) {
+        size_t ocap = m->cap;
+        char **okeys = m->keys;
+        char **ovals = m->vals;
+        size_t ncap = ocap * 2;
+        char **nkeys = (char **)chant_arena_alloc(ncap * sizeof(char *));
+        char **nvals = (char **)chant_arena_alloc(ncap * sizeof(char *));
+        memset(nkeys, 0, ncap * sizeof(char *));
+        for (size_t i = 0; i < ocap; i++) {
+            if (!okeys[i]) continue;
+            size_t idx = (size_t)(chant_hash_str(okeys[i]) & (ncap - 1));
+            while (nkeys[idx]) idx = (idx + 1) & (ncap - 1);
+            nkeys[idx] = okeys[i];
+            nvals[idx] = ovals[i];
+        }
+        m->keys = nkeys;
+        m->vals = nvals;
+        m->cap = ncap;
+    }
+    size_t idx = (size_t)(chant_hash_str(k) & (m->cap - 1));
+    while (m->keys[idx]) {
+        if (strcmp(m->keys[idx], k) == 0) {
+            m->vals[idx] = chant_arena_strdup(v);
+            return;
+        }
+        idx = (idx + 1) & (m->cap - 1);
+    }
+    m->keys[idx] = chant_arena_strdup(k);
+    m->vals[idx] = chant_arena_strdup(v);
+    m->len++;
+}
+
+CHANT_UNUSED static bool chant_text_map_has(ChantTextMap m, const char *k) {
+    size_t idx = (size_t)(chant_hash_str(k) & (m->cap - 1));
+    while (m->keys[idx]) {
+        if (strcmp(m->keys[idx], k) == 0) return true;
+        idx = (idx + 1) & (m->cap - 1);
+    }
+    return false;
+}
+
+CHANT_UNUSED static int chant_text_map_get(ChantTextMap m, const char *k, char *out, size_t cap) {
+    size_t idx = (size_t)(chant_hash_str(k) & (m->cap - 1));
+    while (m->keys[idx]) {
+        if (strcmp(m->keys[idx], k) == 0) {
+            chant_copy_text(out, cap, m->vals[idx]);
+            return 1;
+        }
+        idx = (idx + 1) & (m->cap - 1);
+    }
+    return 0;
+}
+
+"#,
+            );
+            if self.usage.uses_text_map_clear {
+                self.out.push_str(
+                    r#"static inline void chant_text_map_clear(ChantTextMap m) {
+    memset(m->keys, 0, m->cap * sizeof(char *));
+    m->len = 0;
+}
+
+"#,
+                );
+            }
+        }
+
+        if self.usage.uses_num_map {
+            self.out.push_str(
+                r#"static ChantNumMap chant_num_map_new(void) {
+    ChantNumMap m = (ChantNumMap)chant_arena_alloc(sizeof(ChantNumMapData));
+    m->cap = 16;
+    m->len = 0;
+    m->keys = (char **)chant_arena_alloc(m->cap * sizeof(char *));
+    m->vals = (double *)chant_arena_alloc(m->cap * sizeof(double));
+    memset(m->keys, 0, m->cap * sizeof(char *));
+    return m;
+}
+
+static void chant_num_map_set(ChantNumMap m, const char *k, double v) {
+    if ((m->len + 1) * 10 >= m->cap * 7) {
+        size_t ocap = m->cap;
+        char **okeys = m->keys;
+        double *ovals = m->vals;
+        size_t ncap = ocap * 2;
+        char **nkeys = (char **)chant_arena_alloc(ncap * sizeof(char *));
+        double *nvals = (double *)chant_arena_alloc(ncap * sizeof(double));
+        memset(nkeys, 0, ncap * sizeof(char *));
+        for (size_t i = 0; i < ocap; i++) {
+            if (!okeys[i]) continue;
+            size_t idx = (size_t)(chant_hash_str(okeys[i]) & (ncap - 1));
+            while (nkeys[idx]) idx = (idx + 1) & (ncap - 1);
+            nkeys[idx] = okeys[i];
+            nvals[idx] = ovals[i];
+        }
+        m->keys = nkeys;
+        m->vals = nvals;
+        m->cap = ncap;
+    }
+    size_t idx = (size_t)(chant_hash_str(k) & (m->cap - 1));
+    while (m->keys[idx]) {
+        if (strcmp(m->keys[idx], k) == 0) {
+            m->vals[idx] = v;
+            return;
+        }
+        idx = (idx + 1) & (m->cap - 1);
+    }
+    m->keys[idx] = chant_arena_strdup(k);
+    m->vals[idx] = v;
+    m->len++;
+}
+
+CHANT_UNUSED static bool chant_num_map_has(ChantNumMap m, const char *k) {
+    size_t idx = (size_t)(chant_hash_str(k) & (m->cap - 1));
+    while (m->keys[idx]) {
+        if (strcmp(m->keys[idx], k) == 0) return true;
+        idx = (idx + 1) & (m->cap - 1);
+    }
+    return false;
+}
+
+CHANT_UNUSED static int chant_num_map_get(ChantNumMap m, const char *k, double *out) {
+    size_t idx = (size_t)(chant_hash_str(k) & (m->cap - 1));
+    while (m->keys[idx]) {
+        if (strcmp(m->keys[idx], k) == 0) {
+            *out = m->vals[idx];
+            return 1;
+        }
+        idx = (idx + 1) & (m->cap - 1);
+    }
+    return 0;
+}
+
+"#,
+            );
+        }
+
+        if self.usage.uses_fmt_text_map {
+            self.out.push_str(
+                r#"static const char *chant_fmt_text_map(ChantTextMap m) {
+    static char bufs[4][2048];
+    static int idx = 0;
+    char *b = bufs[idx];
+    idx = (idx + 1) & 3;
+    size_t pos = 0;
+    pos += (size_t)snprintf(b + pos, 2048 - pos, "{");
+    int first = 1;
+    for (size_t i = 0; i < m->cap && pos + 16 < 2048; i++) {
+        if (!m->keys[i]) continue;
+        if (!first) pos += (size_t)snprintf(b + pos, 2048 - pos, ", ");
+        first = 0;
+        pos += (size_t)snprintf(b + pos, 2048 - pos, "%s: %s", m->keys[i], m->vals[i]);
+    }
+    snprintf(b + pos, 2048 - pos, "}");
+    return b;
+}
+
+"#,
+            );
+        }
+
+        if self.usage.uses_fmt_num_map {
+            self.out.push_str(
+                r#"static const char *chant_fmt_num_map(ChantNumMap m) {
+    static char bufs[4][2048];
+    static int idx = 0;
+    char *b = bufs[idx];
+    idx = (idx + 1) & 3;
+    size_t pos = 0;
+    pos += (size_t)snprintf(b + pos, 2048 - pos, "{");
+    int first = 1;
+    for (size_t i = 0; i < m->cap && pos + 16 < 2048; i++) {
+        if (!m->keys[i]) continue;
+        if (!first) pos += (size_t)snprintf(b + pos, 2048 - pos, ", ");
+        first = 0;
+        pos += (size_t)snprintf(b + pos, 2048 - pos, "%s: %s", m->keys[i], chant_fmt_num(m->vals[i]));
+    }
+    snprintf(b + pos, 2048 - pos, "}");
+    return b;
+}
+
+"#,
+            );
+        }
     }
 
     fn emit_block(&mut self, instrs: &[IrInstr], level: usize) {
@@ -1384,6 +1705,20 @@ static void chant_flag_list_add(ChantFlagList l, bool v) {
                         let c_ty = c_list_type(elem);
                         self.indent(level);
                         let _ = writeln!(self.out, "CHANT_UNUSED {c_ty} {c_name} = {val_c};");
+                    }
+                    Type::MapText => {
+                        self.indent(level);
+                        let _ = writeln!(
+                            self.out,
+                            "CHANT_UNUSED ChantTextMap {c_name} = {val_c};"
+                        );
+                    }
+                    Type::MapNumber => {
+                        self.indent(level);
+                        let _ = writeln!(
+                            self.out,
+                            "CHANT_UNUSED ChantNumMap {c_name} = {val_c};"
+                        );
                     }
                 }
             }
@@ -1491,6 +1826,18 @@ static void chant_flag_list_add(ChantFlagList l, bool v) {
                             _ => "chant_fmt_text_list",
                         };
                         let _ = writeln!(self.out, "printf(\"%s\\n\", {fmt_fn}({val_c}));");
+                    }
+                    Type::MapText => {
+                        let _ = writeln!(
+                            self.out,
+                            "printf(\"%s\\n\", chant_fmt_text_map({val_c}));"
+                        );
+                    }
+                    Type::MapNumber => {
+                        let _ = writeln!(
+                            self.out,
+                            "printf(\"%s\\n\", chant_fmt_num_map({val_c}));"
+                        );
                     }
                 }
             }
@@ -1715,6 +2062,95 @@ static void chant_flag_list_add(ChantFlagList l, bool v) {
                 );
                 self.emit_guard(&ok_var, guard, level);
             }
+
+            IrInstr::MapSet {
+                map,
+                val_ty,
+                key,
+                val,
+            } => {
+                let map_c = self.lookup_c_var(map);
+                let key_c = self.val_to_c(key);
+                let val_c = self.val_to_c(val);
+                let fn_name = match val_ty {
+                    MapValType::Text => "chant_text_map_set",
+                    MapValType::Number => "chant_num_map_set",
+                };
+                self.indent(level);
+                let _ = writeln!(self.out, "{fn_name}({map_c}, {key_c}, {val_c});");
+            }
+
+            IrInstr::MapGet {
+                map,
+                val_ty,
+                key,
+                target,
+                default_val,
+                guard,
+                ..
+            } => {
+                let map_c = self.lookup_c_var(map);
+                let key_c = self.val_to_c(key);
+                let ok_var = self.next_tmp("ok");
+                match val_ty {
+                    MapValType::Text => {
+                        let c_target = self.ensure_target_var(target, Type::Text, 1024, level);
+                        self.indent(level);
+                        let _ = writeln!(
+                            self.out,
+                            "int {ok_var} = chant_text_map_get({map_c}, {key_c}, {c_target}, sizeof({c_target}));"
+                        );
+                        if let Some(dv) = default_val {
+                            let dv_c = self.val_to_c(dv);
+                            self.indent(level);
+                            let _ = writeln!(
+                                self.out,
+                                "if (!{ok_var}) {{ chant_copy_text({c_target}, sizeof({c_target}), {dv_c}); }}"
+                            );
+                        } else if let Some(g) = guard {
+                            self.emit_guard(&ok_var, g, level);
+                        }
+                    }
+                    MapValType::Number => {
+                        let c_target = self.ensure_target_var(target, Type::Number, 0, level);
+                        self.indent(level);
+                        let _ = writeln!(
+                            self.out,
+                            "int {ok_var} = chant_num_map_get({map_c}, {key_c}, &{c_target});"
+                        );
+                        if let Some(dv) = default_val {
+                            let dv_c = self.val_to_c(dv);
+                            self.indent(level);
+                            let _ = writeln!(self.out, "if (!{ok_var}) {{ {c_target} = {dv_c}; }}");
+                        } else if let Some(g) = guard {
+                            self.emit_guard(&ok_var, g, level);
+                        }
+                    }
+                }
+            }
+
+            IrInstr::EachMap { item, map, body, .. } => {
+                let map_c = self.lookup_c_var(map);
+                let idx_var = self.next_tmp("mi");
+                self.indent(level);
+                let _ = writeln!(
+                    self.out,
+                    "for (size_t {idx_var} = 0; {idx_var} < {map_c}->cap; {idx_var}++) {{"
+                );
+                self.indent(level + 1);
+                let _ = writeln!(self.out, "if (!{map_c}->keys[{idx_var}]) continue;");
+                self.push_scope();
+                let item_c = self.declare_c_var(item, Type::Text);
+                self.indent(level + 1);
+                let _ = writeln!(
+                    self.out,
+                    "CHANT_UNUSED const char *{item_c} = {map_c}->keys[{idx_var}];"
+                );
+                self.emit_block(body, level + 1);
+                self.pop_scope();
+                self.indent(level);
+                self.out.push_str("}\n");
+            }
         }
     }
 
@@ -1738,6 +2174,18 @@ static void chant_flag_list_add(ChantFlagList l, bool v) {
                 let _ = writeln!(
                     self.out,
                     "CHANT_UNUSED ChantTextList {c_name} = chant_text_list_new();"
+                );
+            }
+            Type::MapText => {
+                let _ = writeln!(
+                    self.out,
+                    "CHANT_UNUSED ChantTextMap {c_name} = chant_text_map_new();"
+                );
+            }
+            Type::MapNumber => {
+                let _ = writeln!(
+                    self.out,
+                    "CHANT_UNUSED ChantNumMap {c_name} = chant_num_map_new();"
                 );
             }
         }
@@ -1809,7 +2257,9 @@ static void chant_flag_list_add(ChantFlagList l, bool v) {
                 let v_c = self.val_to_c(val);
                 match inner_ty {
                     Type::Text => format!("({v_c}[0] == '\\0')"),
-                    Type::List(_) => format!("({v_c}->len == 0)"),
+                    Type::List(_) | Type::MapText | Type::MapNumber => {
+                        format!("({v_c}->len == 0)")
+                    }
                     _ => "false".to_string(),
                 }
             }
@@ -1817,7 +2267,9 @@ static void chant_flag_list_add(ChantFlagList l, bool v) {
                 let v_c = self.val_to_c(val);
                 match inner_ty {
                     Type::Text => format!("({v_c}[0] != '\\0')"),
-                    Type::List(_) => format!("({v_c}->len > 0)"),
+                    Type::List(_) | Type::MapText | Type::MapNumber => {
+                        format!("({v_c}->len > 0)")
+                    }
                     _ => "false".to_string(),
                 }
             }
@@ -1833,6 +2285,8 @@ static void chant_flag_list_add(ChantFlagList l, bool v) {
                 let v_c = self.val_to_c(val);
                 format!("(access({v_c}, F_OK) != 0)")
             }
+            IrOp::MakeMap(MapValType::Text) => "chant_text_map_new()".to_string(),
+            IrOp::MakeMap(MapValType::Number) => "chant_num_map_new()".to_string(),
             IrOp::Interpolate { .. } | IrOp::MakeList { .. } => unreachable!(),
         };
 
@@ -1845,6 +2299,8 @@ static void chant_flag_list_add(ChantFlagList l, bool v) {
                 ElemType::Number => "ChantNumList ",
                 ElemType::Flag => "ChantFlagList ",
             },
+            Type::MapText => "ChantTextMap ",
+            Type::MapNumber => "ChantNumMap ",
         };
         self.indent(level);
         let _ = writeln!(self.out, "CHANT_UNUSED {c_ty}_t{dst} = {expr_c};");
@@ -1857,6 +2313,13 @@ static void chant_flag_list_add(ChantFlagList l, bool v) {
             BinOp::Contains => format!("chant_contains({l_c}, {r_c})"),
             BinOp::StartsWith => format!("chant_starts_with({l_c}, {r_c})"),
             BinOp::EndsWith => format!("chant_ends_with({l_c}, {r_c})"),
+            BinOp::Has => {
+                let fn_name = match self.val_type(lhs) {
+                    Type::MapNumber => "chant_num_map_has",
+                    _ => "chant_text_map_has",
+                };
+                format!("{fn_name}({l_c}, {r_c})")
+            }
             BinOp::Eq | BinOp::Ne | BinOp::Is if self.val_type(lhs) == Type::Text => {
                 let cmp = if op == BinOp::Ne { "!= 0" } else { "== 0" };
                 format!("(strcmp({l_c}, {r_c}) {cmp})")
@@ -1898,6 +2361,8 @@ static void chant_flag_list_add(ChantFlagList l, bool v) {
                             };
                             args.push(format!("{fmt_fn}({val_c})"));
                         }
+                        Type::MapText => args.push(format!("chant_fmt_text_map({val_c})")),
+                        Type::MapNumber => args.push(format!("chant_fmt_num_map({val_c})")),
                     }
                 }
             }

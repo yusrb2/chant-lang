@@ -37,18 +37,38 @@ impl ElemType {
             Type::Text => Some(ElemType::Text),
             Type::Number => Some(ElemType::Number),
             Type::Flag => Some(ElemType::Flag),
-            Type::List(_) => None,
+            Type::List(_) | Type::MapText | Type::MapNumber => None,
         }
     }
 }
 
-/// The 4 strictly locked core types in Chant.
+/// Value types permitted inside a homogeneous Chant `MAP<TEXT, V>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MapValType {
+    Text,
+    Number,
+}
+
+impl MapValType {
+    /// Converts a map value type into its corresponding scalar [`Type`].
+    #[inline]
+    pub const fn to_type(self) -> Type {
+        match self {
+            MapValType::Text => Type::Text,
+            MapValType::Number => Type::Number,
+        }
+    }
+}
+
+/// The strictly locked core types in Chant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Type {
     Text,
     Number,
     List(Option<ElemType>),
     Flag,
+    MapText,
+    MapNumber,
 }
 
 impl Type {
@@ -60,6 +80,7 @@ impl Type {
             Type::Number => "[NUMBER]",
             Type::List(_) => "[LIST]",
             Type::Flag => "[FLAG]",
+            Type::MapText | Type::MapNumber => "[MAP]",
         }
     }
 }
@@ -74,6 +95,8 @@ impl fmt::Display for Type {
             Type::List(Some(ElemType::Number)) => f.write_str("LIST<NUMBER>"),
             Type::List(Some(ElemType::Flag)) => f.write_str("LIST<FLAG>"),
             Type::Flag => f.write_str("FLAG"),
+            Type::MapText => f.write_str("MAP<TEXT, TEXT>"),
+            Type::MapNumber => f.write_str("MAP<TEXT, NUMBER>"),
         }
     }
 }
@@ -168,6 +191,7 @@ pub enum BinOp {
     And,
     Or,
     Is,
+    Has,
     Contains,
     StartsWith,
     EndsWith,
@@ -186,6 +210,7 @@ pub enum ExprKind<'src> {
     },
     Bool(bool),
     List(Vec<ExprId>),
+    MapInit(MapValType),
     Var(&'src str),
     Args,
     Unary {
@@ -355,5 +380,20 @@ pub enum StmtKind<'src> {
     Do {
         name: &'src str,
         name_span: Span,
+    },
+    MapSet {
+        map: &'src str,
+        map_span: Span,
+        key: ExprId,
+        value: ExprId,
+    },
+    MapGet {
+        map: &'src str,
+        map_span: Span,
+        key: ExprId,
+        target: &'src str,
+        target_span: Span,
+        default_val: Option<ExprId>,
+        guard: Option<Guard>,
     },
 }

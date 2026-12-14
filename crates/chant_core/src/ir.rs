@@ -1,7 +1,8 @@
 use std::fmt::{self, Write};
 
 use crate::ast::{
-    AssignOp, BinOp, ElemType, ExprId, ExprKind, Guard, ReadMode, StmtId, StmtKind, Type, UnaryOp,
+    AssignOp, BinOp, ElemType, ExprId, ExprKind, Guard, MapValType, ReadMode, StmtId, StmtKind,
+    Type, UnaryOp,
 };
 use crate::checker::CheckedProgram;
 use crate::lexer::InterpPart;
@@ -61,6 +62,7 @@ pub enum IrOp {
         elem: Option<ElemType>,
         items: Vec<IrValue>,
     },
+    MakeMap(MapValType),
     IsEmpty {
         val: IrValue,
         ty: Type,
@@ -71,7 +73,7 @@ pub enum IrOp {
     },
     CountOf {
         val: IrValue,
-        elem: Option<ElemType>,
+        ty: Type,
     },
     Exists(IrValue),
     NotExists(IrValue),
@@ -190,6 +192,27 @@ pub enum IrInstr {
         list: String,
         elem_ty: ElemType,
         val: IrValue,
+    },
+    MapSet {
+        map: String,
+        val_ty: MapValType,
+        key: IrValue,
+        val: IrValue,
+    },
+    MapGet {
+        map: String,
+        val_ty: MapValType,
+        key: IrValue,
+        target: String,
+        target_is_decl: bool,
+        default_val: Option<IrValue>,
+        guard: Option<IrGuard>,
+    },
+    EachMap {
+        item: String,
+        map: String,
+        val_ty: MapValType,
+        body: Vec<IrInstr>,
     },
 }
 
@@ -471,26 +494,57 @@ impl<'a, 'src> Lowerer<'a, 'src> {
             StmtKind::Each {
                 item, list, body, ..
             } => {
-                let (list_val, item_ty) = if list == "args" && self.lookup_var("args").is_none() {
-                    (IrValue::Args, ElemType::Text)
-                } else {
-                    let elem = match self.lookup_var(list).map(|v| v.ty) {
-                        Some(Type::List(Some(et))) => et,
-                        _ => ElemType::Text,
-                    };
-                    (IrValue::Var(list.to_string()), elem)
-                };
-                self.push_scope();
-                self.register_var(item, item_ty.to_type());
-                let mut ir_body = Vec::with_capacity(body.len());
-                self.lower_block(&body, &mut ir_body);
-                self.pop_scope();
-                out.push(IrInstr::Each {
-                    item: item.to_string(),
-                    item_ty,
-                    list: list_val,
-                    body: ir_body,
-                });
+                match self.lookup_var(list).map(|v| v.ty) {
+                    Some(Type::MapText) => {
+                        self.push_scope();
+                        self.register_var(item, Type::Text);
+                        let mut ir_body = Vec::with_capacity(body.len());
+                        self.lower_block(&body, &mut ir_body);
+                        self.pop_scope();
+                        out.push(IrInstr::EachMap {
+                            item: item.to_string(),
+                            map: list.to_string(),
+                            val_ty: MapValType::Text,
+                            body: ir_body,
+                        });
+                    }
+                    Some(Type::MapNumber) => {
+                        self.push_scope();
+                        self.register_var(item, Type::Text);
+                        let mut ir_body = Vec::with_capacity(body.len());
+                        self.lower_block(&body, &mut ir_body);
+                        self.pop_scope();
+                        out.push(IrInstr::EachMap {
+                            item: item.to_string(),
+                            map: list.to_string(),
+                            val_ty: MapValType::Number,
+                            body: ir_body,
+                        });
+                    }
+                    other_ty => {
+                        let (list_val, item_ty) =
+                            if list == "args" && self.lookup_var("args").is_none() {
+                                (IrValue::Args, ElemType::Text)
+                            } else {
+                                let elem = match other_ty {
+                                    Some(Type::List(Some(et))) => et,
+                                    _ => ElemType::Text,
+                                };
+                                (IrValue::Var(list.to_string()), elem)
+                            };
+                        self.push_scope();
+                        self.register_var(item, item_ty.to_type());
+                        let mut ir_body = Vec::with_capacity(body.len());
+                        self.lower_block(&body, &mut ir_body);
+                        self.pop_scope();
+                        out.push(IrInstr::Each {
+                            item: item.to_string(),
+                            item_ty,
+                            list: list_val,
+                            body: ir_body,
+                        });
+                    }
+                }
             }
 
             StmtKind::Run {
@@ -626,6 +680,54 @@ impl<'a, 'src> Lowerer<'a, 'src> {
                     name: name.to_string(),
                 });
             }
+
+            StmtKind::MapSet {
+                map, key, value, ..
+            } => {
+                let val_ty = match self.lookup_var(map).map(|v| v.ty) {
+                    Some(Type::MapNumber) => MapValType::Number,
+                    _ => MapValType::Text,
+                };
+                let key_val = self.lower_expr(key, out);
+                let val_val = self.lower_expr(value, out);
+                out.push(IrInstr::MapSet {
+                    map: map.to_string(),
+                    val_ty,
+                    key: key_val,
+                    val: val_val,
+                });
+            }
+
+            StmtKind::MapGet {
+                map,
+                key,
+                target,
+                default_val,
+                guard,
+                ..
+            } => {
+                let val_ty = match self.lookup_var(map).map(|v| v.ty) {
+                    Some(Type::MapNumber) => MapValType::Number,
+                    _ => MapValType::Text,
+                };
+                let key_val = self.lower_expr(key, out);
+                let def_ir = default_val.map(|id| self.lower_expr(id, out));
+                let target_is_decl = self.bind_target(target, val_ty.to_type());
+                let guard_ir = if def_ir.is_some() {
+                    None
+                } else {
+                    Some(self.lower_guard(guard))
+                };
+                out.push(IrInstr::MapGet {
+                    map: map.to_string(),
+                    val_ty,
+                    key: key_val,
+                    target: target.to_string(),
+                    target_is_decl,
+                    default_val: def_ir,
+                    guard: guard_ir,
+                });
+            }
         }
     }
 
@@ -669,6 +771,19 @@ impl<'a, 'src> Lowerer<'a, 'src> {
             ExprKind::Bool(b) => IrValue::ConstFlag(b),
             ExprKind::Var(name) => IrValue::Var(name.to_string()),
             ExprKind::Args => IrValue::Args,
+            ExprKind::MapInit(mvt) => {
+                let ty = match mvt {
+                    MapValType::Text => Type::MapText,
+                    MapValType::Number => Type::MapNumber,
+                };
+                let dst = self.alloc_temp();
+                out.push(IrInstr::AssignTemp {
+                    dst,
+                    ty,
+                    op: IrOp::MakeMap(mvt),
+                });
+                IrValue::Temp(dst)
+            }
             ExprKind::Str { raw, parts } => {
                 let has_vars = parts.iter().any(|p| matches!(p, InterpPart::Var(_, _)));
                 if !has_vars {
@@ -772,16 +887,13 @@ impl<'a, 'src> Lowerer<'a, 'src> {
                 IrValue::Temp(dst)
             }
             ExprKind::CountOf(inner) => {
-                let elem = match self.expr_type(inner) {
-                    Type::List(et) => et,
-                    _ => None,
-                };
+                let ty = self.expr_type(inner);
                 let val = self.lower_expr(inner, out);
                 let dst = self.alloc_temp();
                 out.push(IrInstr::AssignTemp {
                     dst,
                     ty: Type::Number,
-                    op: IrOp::CountOf { val, elem },
+                    op: IrOp::CountOf { val, ty },
                 });
                 IrValue::Temp(dst)
             }
@@ -950,6 +1062,7 @@ fn format_op(op: &IrOp) -> String {
                 BinOp::And => "and",
                 BinOp::Or => "or",
                 BinOp::Is => "is",
+                BinOp::Has => "has",
                 BinOp::Contains => "contains",
                 BinOp::StartsWith => "starts_with",
                 BinOp::EndsWith => "ends_with",
@@ -973,6 +1086,7 @@ fn format_op(op: &IrOp) -> String {
                 None => format!("list [{}]", items_s.join(", ")),
             }
         }
+        IrOp::MakeMap(mvt) => format!("map<{}>", mvt.to_type()),
         IrOp::IsEmpty { val, .. } => format!("is_empty {val}"),
         IrOp::IsNotEmpty { val, .. } => format!("is_not_empty {val}"),
         IrOp::CountOf { val, .. } => format!("count_of {val}"),
@@ -1155,6 +1269,44 @@ fn format_instr(instr: &IrInstr, level: usize, out: &mut String) {
         }
         IrInstr::ListRemove { list, elem_ty, val } => {
             let _ = writeln!(out, "list_remove<{}> {list}, {val}", elem_ty.to_type());
+        }
+        IrInstr::MapSet {
+            map,
+            val_ty,
+            key,
+            val,
+        } => {
+            let _ = writeln!(out, "map_set<{}> {map}[{key}] = {val}", val_ty.to_type());
+        }
+        IrInstr::MapGet {
+            map,
+            val_ty,
+            key,
+            target,
+            default_val,
+            guard,
+            ..
+        } => {
+            let _ = write!(out, "map_get<{}> {map}[{key}]", val_ty.to_type());
+            if let Some(def_val) = default_val {
+                let _ = writeln!(out, " or {def_val} -> {target}");
+            } else {
+                let _ = write!(out, " -> {target}");
+                if let Some(g) = guard {
+                    format_guard(g, level, out);
+                } else {
+                    out.push('\n');
+                }
+            }
+        }
+        IrInstr::EachMap {
+            item,
+            map,
+            val_ty,
+            body,
+        } => {
+            let _ = writeln!(out, "each_key {item} in {map}<{}>:", val_ty.to_type());
+            format_block(body, level + 1, out);
         }
     }
 }

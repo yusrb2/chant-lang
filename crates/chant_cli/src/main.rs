@@ -11,7 +11,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use chant_codegen::{c_backend, rust_peek};
 use chant_core::ast::{
-    AssignOp, BinOp, ExprId, ExprKind, Guard, ReadMode, StmtId, StmtKind, UnaryOp,
+    AssignOp, BinOp, ExprId, ExprKind, Guard, MapValType, ReadMode, StmtId, StmtKind, UnaryOp,
 };
 use chant_core::checker::CheckedProgram;
 use chant_core::compile_frontend;
@@ -887,6 +887,8 @@ enum SimVal {
     Number(f64),
     Flag(bool),
     List(Vec<SimVal>),
+    TextMap(HashMap<String, String>),
+    NumMap(HashMap<String, f64>),
 }
 
 impl SimVal {
@@ -904,6 +906,17 @@ impl SimVal {
             SimVal::List(items) => {
                 let inner: Vec<String> = items.iter().map(SimVal::display).collect();
                 format!("[{}]", inner.join(", "))
+            }
+            SimVal::TextMap(m) => {
+                let inner: Vec<String> = m.iter().map(|(k, v)| format!("{k}: {v}")).collect();
+                format!("{{{}}}", inner.join(", "))
+            }
+            SimVal::NumMap(m) => {
+                let inner: Vec<String> = m
+                    .iter()
+                    .map(|(k, v)| format!("{k}: {}", SimVal::Number(*v).display()))
+                    .collect();
+                format!("{{{}}}", inner.join(", "))
             }
         }
     }
@@ -1077,6 +1090,10 @@ impl<'a, 'src> DryRunner<'a, 'src> {
             } => {
                 let snapshot = match self.env.get(list) {
                     Some(SimVal::List(items)) => items.clone(),
+                    Some(SimVal::TextMap(m)) => {
+                        m.keys().cloned().map(SimVal::Text).collect()
+                    }
+                    Some(SimVal::NumMap(m)) => m.keys().cloned().map(SimVal::Text).collect(),
                     None if list == "args" => self
                         .sim_args
                         .iter()
@@ -1223,6 +1240,45 @@ impl<'a, 'src> DryRunner<'a, 'src> {
                 println!("[DRY-RUN] env \"{var_name}\" -> [{target}] = \"{sample}\"");
                 self.env.insert(target, SimVal::Text(sample));
             }
+            StmtKind::MapSet {
+                map, key, value, ..
+            } => {
+                let k = self.eval_expr(key).display();
+                let v = self.eval_expr(value);
+                println!("[DRY-RUN] set {map}[\"{k}\"] = {}", v.display());
+                match (self.env.get_mut(map), v) {
+                    (Some(SimVal::TextMap(m)), SimVal::Text(s)) => {
+                        m.insert(k, s);
+                    }
+                    (Some(SimVal::NumMap(m)), SimVal::Number(n)) => {
+                        m.insert(k, n);
+                    }
+                    _ => {}
+                }
+            }
+            StmtKind::MapGet {
+                map,
+                key,
+                target,
+                default_val,
+                guard,
+                ..
+            } => {
+                let k = self.eval_expr(key).display();
+                let found = match self.env.get(map) {
+                    Some(SimVal::TextMap(m)) => m.get(&k).cloned().map(SimVal::Text),
+                    Some(SimVal::NumMap(m)) => m.get(&k).copied().map(SimVal::Number),
+                    _ => None,
+                };
+                if let Some(val) = found {
+                    self.env.insert(target, val);
+                } else if let Some(def_id) = default_val {
+                    let dv = self.eval_expr(def_id);
+                    self.env.insert(target, dv);
+                } else {
+                    return self.exec_guard(guard.as_ref());
+                }
+            }
         }
         SimFlow::Next
     }
@@ -1254,6 +1310,10 @@ impl<'a, 'src> DryRunner<'a, 'src> {
             }
             ExprKind::Num { value, .. } => SimVal::Number(*value),
             ExprKind::Bool(b) => SimVal::Flag(*b),
+            ExprKind::MapInit(mvt) => match mvt {
+                MapValType::Text => SimVal::TextMap(HashMap::new()),
+                MapValType::Number => SimVal::NumMap(HashMap::new()),
+            },
             ExprKind::List(items) => {
                 SimVal::List(items.iter().map(|i| self.eval_expr(*i)).collect())
             }
@@ -1277,15 +1337,21 @@ impl<'a, 'src> DryRunner<'a, 'src> {
             ExprKind::IsEmpty(inner) => match self.eval_expr(*inner) {
                 SimVal::Text(s) => SimVal::Flag(s.is_empty()),
                 SimVal::List(l) => SimVal::Flag(l.is_empty()),
+                SimVal::TextMap(m) => SimVal::Flag(m.is_empty()),
+                SimVal::NumMap(m) => SimVal::Flag(m.is_empty()),
                 _ => SimVal::Flag(false),
             },
             ExprKind::IsNotEmpty(inner) => match self.eval_expr(*inner) {
                 SimVal::Text(s) => SimVal::Flag(!s.is_empty()),
                 SimVal::List(l) => SimVal::Flag(!l.is_empty()),
+                SimVal::TextMap(m) => SimVal::Flag(!m.is_empty()),
+                SimVal::NumMap(m) => SimVal::Flag(!m.is_empty()),
                 _ => SimVal::Flag(false),
             },
             ExprKind::CountOf(inner) => match self.eval_expr(*inner) {
                 SimVal::List(l) => SimVal::Number(l.len() as f64),
+                SimVal::TextMap(m) => SimVal::Number(m.len() as f64),
+                SimVal::NumMap(m) => SimVal::Number(m.len() as f64),
                 _ => SimVal::Number(0.0),
             },
             ExprKind::Exists(inner) => {
@@ -1321,6 +1387,12 @@ impl<'a, 'src> DryRunner<'a, 'src> {
                     }
                     (BinOp::EndsWith, SimVal::Text(a), SimVal::Text(b)) => {
                         SimVal::Flag(a.ends_with(&b))
+                    }
+                    (BinOp::Has, SimVal::TextMap(m), SimVal::Text(k)) => {
+                        SimVal::Flag(m.contains_key(&k))
+                    }
+                    (BinOp::Has, SimVal::NumMap(m), SimVal::Text(k)) => {
+                        SimVal::Flag(m.contains_key(&k))
                     }
                     _ => SimVal::Flag(false),
                 }
