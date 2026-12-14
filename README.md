@@ -1,0 +1,79 @@
+# Chant (`chant-chs`)
+
+**Chant** (`.chs`) is a zero-runtime, minimalist programming language and compiler written in Rust that compiles human-readable scripts into stripped, dependency-free **~14 KB** native Linux C99 binaries.
+
+```chant
+# hello.chs
+app: "Chant"
+ask "Your name:" -> [user] or stop "Name is required"
+if [user] is empty -> stop "Name cannot be empty"
+show "Hello [user] from [app]!"
+```
+
+## Why Chant?
+
+- **~14 KB Native Binaries:** Transpiles validated ASTs directly to portable C99 (`gcc -Os -s` / `cc -Os -s`) with zero runtime bloat.
+- **Zero External Core Dependencies:** `chant_core` uses Rust `std` only — zero-copy lexing (`&'src str`), an 8-byte `Span`, and a flat arena AST.
+- **Safety & Taint Guardrails by Default:** Immutability by default, strict type locking (`TEXT`, `NUMBER`, `LIST`, `FLAG`), mandatory `or` failure handlers, bounded nesting depth, and static taint tracking from `ask`/`read`/`capture`/`arg` into shell sinks.
+- **Transition Path to Rust:** Inspect idiomatic Rust equivalents side-by-side at any time with `chant peek <file.chs> --to rust`.
+
+## Installation
+
+Requires Rust (`cargo`) and a C99 compiler (`gcc` or `cc`).
+
+```bash
+git clone https://github.com/yusrb2/chant-chs.git
+cd chant-chs
+./install.sh
+```
+
+`./install.sh` builds a stripped release binary into `~/.local/bin/chant` and automatically installs `editors/micro/chant.yaml` if `~/.config/micro` is present.
+
+## Quickstart
+
+```bash
+# Scaffold a starter script
+chant new app.chs
+
+# Validate syntax, types, and Mentor Guardrails
+chant check app.chs
+
+# Simulate execution safely (virtual FS, no OS commands run)
+chant run app.chs --dry-run
+
+# Compile to a stripped native Linux binary (~14 KB)
+chant build app.chs -o app
+./app
+
+# Inspect side-by-side Rust equivalent
+chant peek app.chs --to rust
+
+# Format canonically (or verify in CI)
+chant fmt app.chs
+chant fmt --check examples/*.chs
+```
+
+## Mentor Guardrails (`E001`–`E010`)
+
+Chant rejects unsafe patterns at compile time with actionable diagnostics (`Line | Reason | How to fix`):
+
+| Code | Guardrail | What It Prevents |
+| :--- | :--- | :--- |
+| `E001` | Strict Type Lock | Implicit coercion (`TEXT + NUMBER`, mismatched list `add`) |
+| `E002` | Immutability by Default | Mutating non-`mut` variables or lists (`=`, `+=`, `++`, `add`, `remove`) |
+| `E003` | Boolean Conditions | Non-`FLAG` conditions in `if` (`if [count]:`) |
+| `E004` | Mandatory `or` Guard | Unhandled failure on `ask`, `to number`, `read`, `write`, `append`, `capture`, `arg`, `run` |
+| `E005` | Complexity Depth Limit | Indentation deeper than 3 levels (extract a `task` or use `if ... -> stop`) |
+| `E006` | Command Injection Shield | Tainted input (`ask`, `read`, `capture`, `arg`, `args`) flowing into `run` or `capture` |
+| `E007` | Defined Symbols | Referencing undeclared variables or undefined `task` names |
+| `E008` | Unique Declarations | Shadowing/redeclaring variables or tasks in the same scope |
+| `E009` | Loop Control Scope | Bare `stop` (break) or `skip` (continue) outside an `each` loop |
+| `E010` | Top-Level Tasks | Defining `task` inside nested blocks |
+
+Run `chant check examples/guard_demo.chs` to see all diagnostics in action.
+
+## Documentation & Editors
+
+- [Language Cheat Sheet & Guardrails Reference](docs/LANGUAGE.md)
+- [Micro Editor Syntax](editors/micro/chant.yaml)
+- [VS Code / TextMate Grammar](editors/vscode/chant.tmLanguage.json)
