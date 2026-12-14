@@ -1,52 +1,53 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
-use chant_core::ast::{
-    AssignOp, BinOp, ElemType, ExprId, ExprKind, Guard, ReadMode, StmtId, StmtKind, Type, UnaryOp,
-};
+use chant_core::ast::{AssignOp, BinOp, ElemType, ReadMode, Type, UnaryOp};
 use chant_core::checker::CheckedProgram;
-use chant_core::lexer::InterpPart;
+use chant_core::ir::{
+    normalize_zero, IrGuard, IrInstr, IrInterpPart, IrOp, IrProgram, IrTask, IrValue,
+};
+use chant_core::ir_opt::format_chant_num;
 
-struct RustEmitter<'a, 'src> {
-    checked: &'a CheckedProgram<'src>,
+struct RustEmitter {
     out: String,
-    declared: Vec<HashSet<&'src str>>,
+    declared: Vec<HashSet<String>>,
     needs_ask_helper: bool,
+    temp_uses: HashMap<u32, usize>,
+    inlined_exprs: HashMap<u32, String>,
+    inlined_interp: HashMap<u32, Vec<IrInterpPart>>,
 }
 
-/// Generates an idiomatic Rust equivalent of a validated Chant program.
+/// Generates an idiomatic Rust equivalent of a validated Chant program via optimized IR.
 pub fn emit_rust(checked: &CheckedProgram<'_>) -> String {
-    let needs_ask_helper = checked.program.stmts.iter().any(|s| {
-        matches!(
-            s.kind,
-            StmtKind::Ask { .. } | StmtKind::Run { .. }
-        )
-    });
+    let ir = chant_core::compile_to_ir(checked);
+    emit_rust_from_ir(&ir)
+}
 
-    let needs_args = checked.program.exprs.iter().any(|e| matches!(e.kind, ExprKind::Args))
-        || checked
-            .program
-            .stmts
-            .iter()
-            .any(|s| matches!(s.kind, StmtKind::Arg { .. }) || matches!(s.kind, StmtKind::Each { list: "args", .. }));
+/// Generates an idiomatic Rust equivalent directly from a Chant IR program.
+pub fn emit_rust_from_ir(ir: &IrProgram) -> String {
+    let needs_ask_helper = any_instr_matches(ir, &|i| {
+        matches!(i, IrInstr::Ask { .. } | IrInstr::RunShell { .. })
+    });
+    let needs_args = any_val_matches(ir, &|v| matches!(v, IrValue::Args))
+        || any_instr_matches(ir, &|i| matches!(i, IrInstr::Arg { .. }));
+
+    let mut temp_uses = HashMap::new();
+    for task in &ir.tasks {
+        count_uses_block(&task.body, &mut temp_uses);
+    }
+    count_uses_block(&ir.main, &mut temp_uses);
 
     let mut emitter = RustEmitter {
-        checked,
         out: String::with_capacity(1024),
         declared: vec![HashSet::new()],
         needs_ask_helper,
+        temp_uses,
+        inlined_exprs: HashMap::new(),
+        inlined_interp: HashMap::new(),
     };
 
     if emitter.needs_ask_helper {
         emitter.out.push_str("use std::io::{self, Write};\n\n");
-    }
-
-    let root = checked.program.root.clone();
-    let mut task_defs = Vec::new();
-    for &id in &root {
-        if let StmtKind::Task { name, body, .. } = &checked.program.stmt(id).kind {
-            task_defs.push((*name, body.clone()));
-        }
     }
 
     emitter.out.push_str("fn main() {\n");
@@ -55,15 +56,11 @@ pub fn emit_rust(checked: &CheckedProgram<'_>) -> String {
             .out
             .push_str("    let args: Vec<String> = std::env::args().skip(1).collect();\n");
     }
-    emitter.emit_block(&root, 1);
+    emitter.emit_block(&ir.main, 1);
     emitter.out.push_str("}\n");
 
-    for (name, body) in &task_defs {
-        let _ = writeln!(emitter.out, "\nfn {name}() {{");
-        emitter.push_scope();
-        emitter.emit_block(body, 1);
-        emitter.pop_scope();
-        emitter.out.push_str("}\n");
+    for task in &ir.tasks {
+        emitter.emit_task(task);
     }
 
     if emitter.needs_ask_helper {
@@ -114,7 +111,268 @@ pub fn render_side_by_side(chs_source: &str, rust_source: &str) -> String {
     out
 }
 
-impl<'a, 'src> RustEmitter<'a, 'src> {
+fn any_instr_matches(ir: &IrProgram, pred: &dyn Fn(&IrInstr) -> bool) -> bool {
+    fn walk(instrs: &[IrInstr], pred: &dyn Fn(&IrInstr) -> bool) -> bool {
+        for instr in instrs {
+            if pred(instr) {
+                return true;
+            }
+            match instr {
+                IrInstr::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    if walk(then_body, pred) || walk(else_body, pred) {
+                        return true;
+                    }
+                }
+                IrInstr::Each { body, .. } => {
+                    if walk(body, pred) {
+                        return true;
+                    }
+                }
+                IrInstr::Ask {
+                    guard: IrGuard::Block(b),
+                    ..
+                }
+                | IrInstr::ToNumber {
+                    guard: IrGuard::Block(b),
+                    ..
+                }
+                | IrInstr::Read {
+                    guard: IrGuard::Block(b),
+                    ..
+                }
+                | IrInstr::Write {
+                    guard: IrGuard::Block(b),
+                    ..
+                }
+                | IrInstr::Capture {
+                    guard: IrGuard::Block(b),
+                    ..
+                }
+                | IrInstr::RunShell {
+                    guard: IrGuard::Block(b),
+                    ..
+                }
+                | IrInstr::RunExec {
+                    guard: IrGuard::Block(b),
+                    ..
+                }
+                | IrInstr::Env {
+                    guard: IrGuard::Block(b),
+                    ..
+                }
+                | IrInstr::Arg {
+                    guard: IrGuard::Block(b),
+                    ..
+                } => {
+                    if walk(b, pred) {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+    ir.tasks.iter().any(|t| walk(&t.body, pred)) || walk(&ir.main, pred)
+}
+
+fn any_val_matches(ir: &IrProgram, pred: &dyn Fn(&IrValue) -> bool) -> bool {
+    fn walk_op(op: &IrOp, pred: &dyn Fn(&IrValue) -> bool) -> bool {
+        match op {
+            IrOp::Value(v)
+            | IrOp::Unary { val: v, .. }
+            | IrOp::IsEmpty { val: v, .. }
+            | IrOp::IsNotEmpty { val: v, .. }
+            | IrOp::CountOf { val: v, .. }
+            | IrOp::Exists(v)
+            | IrOp::NotExists(v) => pred(v),
+            IrOp::Binary { lhs, rhs, .. } => pred(lhs) || pred(rhs),
+            IrOp::Interpolate { parts } => parts
+                .iter()
+                .any(|p| matches!(p, IrInterpPart::Val { val, .. } if pred(val))),
+            IrOp::MakeList { items, .. } => items.iter().any(pred),
+        }
+    }
+    fn walk_guard(g: &IrGuard, pred: &dyn Fn(&IrValue) -> bool) -> bool {
+        match g {
+            IrGuard::Stop { message } => pred(message),
+            IrGuard::Skip => false,
+            IrGuard::Block(b) => walk(b, pred),
+        }
+    }
+    fn walk(instrs: &[IrInstr], pred: &dyn Fn(&IrValue) -> bool) -> bool {
+        for instr in instrs {
+            let hit = match instr {
+                IrInstr::AssignTemp { op, .. } => walk_op(op, pred),
+                IrInstr::DeclVar { val, .. }
+                | IrInstr::Show { val, .. }
+                | IrInstr::ListAdd { val, .. }
+                | IrInstr::ListRemove { val, .. } => pred(val),
+                IrInstr::AssignVar { val, .. } => val.as_ref().is_some_and(pred),
+                IrInstr::If {
+                    cond,
+                    then_body,
+                    else_body,
+                } => pred(cond) || walk(then_body, pred) || walk(else_body, pred),
+                IrInstr::Each { list, body, .. } => pred(list) || walk(body, pred),
+                IrInstr::Stop { message } => pred(message),
+                IrInstr::Ask { prompt, guard, .. } => pred(prompt) || walk_guard(guard, pred),
+                IrInstr::ToNumber { source, guard, .. } => pred(source) || walk_guard(guard, pred),
+                IrInstr::Read { path, guard, .. }
+                | IrInstr::Capture {
+                    command: path,
+                    guard,
+                    ..
+                } => pred(path) || walk_guard(guard, pred),
+                IrInstr::Write {
+                    content,
+                    path,
+                    guard,
+                    ..
+                } => pred(content) || pred(path) || walk_guard(guard, pred),
+                IrInstr::RunShell { command, guard, .. } => {
+                    pred(command) || walk_guard(guard, pred)
+                }
+                IrInstr::RunExec { args, guard } => pred(args) || walk_guard(guard, pred),
+                IrInstr::Env { name, guard, .. } => pred(name) || walk_guard(guard, pred),
+                IrInstr::Arg { index, guard, .. } => pred(index) || walk_guard(guard, pred),
+                IrInstr::Break | IrInstr::Continue | IrInstr::CallTask { .. } => false,
+            };
+            if hit {
+                return true;
+            }
+        }
+        false
+    }
+    ir.tasks.iter().any(|t| walk(&t.body, pred)) || walk(&ir.main, pred)
+}
+
+fn count_val(v: &IrValue, uses: &mut HashMap<u32, usize>) {
+    if let IrValue::Temp(id) = v {
+        *uses.entry(*id).or_insert(0) += 1;
+    }
+}
+
+fn count_uses_block(instrs: &[IrInstr], uses: &mut HashMap<u32, usize>) {
+    for instr in instrs {
+        match instr {
+            IrInstr::AssignTemp { op, .. } => match op {
+                IrOp::Value(v)
+                | IrOp::Unary { val: v, .. }
+                | IrOp::IsEmpty { val: v, .. }
+                | IrOp::IsNotEmpty { val: v, .. }
+                | IrOp::CountOf { val: v, .. }
+                | IrOp::Exists(v)
+                | IrOp::NotExists(v) => count_val(v, uses),
+                IrOp::Binary { lhs, rhs, .. } => {
+                    count_val(lhs, uses);
+                    count_val(rhs, uses);
+                }
+                IrOp::Interpolate { parts } => {
+                    for p in parts {
+                        if let IrInterpPart::Val { val, .. } = p {
+                            count_val(val, uses);
+                        }
+                    }
+                }
+                IrOp::MakeList { items, .. } => {
+                    for it in items {
+                        count_val(it, uses);
+                    }
+                }
+            },
+            IrInstr::DeclVar { val, .. }
+            | IrInstr::Show { val, .. }
+            | IrInstr::ListAdd { val, .. }
+            | IrInstr::ListRemove { val, .. } => count_val(val, uses),
+            IrInstr::AssignVar { val, .. } => {
+                if let Some(v) = val {
+                    count_val(v, uses);
+                }
+            }
+            IrInstr::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                count_val(cond, uses);
+                count_uses_block(then_body, uses);
+                count_uses_block(else_body, uses);
+            }
+            IrInstr::Each { list, body, .. } => {
+                count_val(list, uses);
+                count_uses_block(body, uses);
+            }
+            IrInstr::Stop { message } => count_val(message, uses),
+            IrInstr::Ask { prompt, guard, .. } => {
+                count_val(prompt, uses);
+                count_uses_guard(guard, uses);
+            }
+            IrInstr::ToNumber { source, guard, .. } => {
+                count_val(source, uses);
+                count_uses_guard(guard, uses);
+            }
+            IrInstr::Read { path, guard, .. }
+            | IrInstr::Capture {
+                command: path,
+                guard,
+                ..
+            } => {
+                count_val(path, uses);
+                count_uses_guard(guard, uses);
+            }
+            IrInstr::Write {
+                content,
+                path,
+                guard,
+                ..
+            } => {
+                count_val(content, uses);
+                count_val(path, uses);
+                count_uses_guard(guard, uses);
+            }
+            IrInstr::RunShell { command, guard, .. } => {
+                count_val(command, uses);
+                count_uses_guard(guard, uses);
+            }
+            IrInstr::RunExec { args, guard } => {
+                count_val(args, uses);
+                count_uses_guard(guard, uses);
+            }
+            IrInstr::Env { name, guard, .. } => {
+                count_val(name, uses);
+                count_uses_guard(guard, uses);
+            }
+            IrInstr::Arg { index, guard, .. } => {
+                count_val(index, uses);
+                count_uses_guard(guard, uses);
+            }
+            IrInstr::Break | IrInstr::Continue | IrInstr::CallTask { .. } => {}
+        }
+    }
+}
+
+fn count_uses_guard(guard: &IrGuard, uses: &mut HashMap<u32, usize>) {
+    match guard {
+        IrGuard::Stop { message } => count_val(message, uses),
+        IrGuard::Skip => {}
+        IrGuard::Block(b) => count_uses_block(b, uses),
+    }
+}
+
+impl RustEmitter {
+    fn emit_task(&mut self, task: &IrTask) {
+        let _ = writeln!(self.out, "\nfn {}() {{", task.name);
+        self.push_scope();
+        self.emit_block(&task.body, 1);
+        self.pop_scope();
+        self.out.push_str("}\n");
+    }
+
     fn push_scope(&mut self) {
         self.declared.push(HashSet::new());
     }
@@ -127,9 +385,9 @@ impl<'a, 'src> RustEmitter<'a, 'src> {
         self.declared.iter().rev().any(|s| s.contains(name))
     }
 
-    fn mark_declared(&mut self, name: &'src str) {
+    fn mark_declared(&mut self, name: &str) {
         if let Some(s) = self.declared.last_mut() {
-            s.insert(name);
+            s.insert(name.to_string());
         }
     }
 
@@ -139,165 +397,258 @@ impl<'a, 'src> RustEmitter<'a, 'src> {
         }
     }
 
-    fn expr_type(&self, id: ExprId) -> Type {
-        self.checked.expr_types[id.0 as usize]
-    }
-
-    fn emit_block(&mut self, stmts: &[StmtId], level: usize) {
-        for &id in stmts {
-            self.emit_stmt(id, level);
+    fn val_to_rust(&mut self, val: &IrValue) -> String {
+        match val {
+            IrValue::ConstNum(n) => {
+                let s = format_chant_num(normalize_zero(*n));
+                if s.contains('.') || s.contains('e') {
+                    s
+                } else {
+                    format!("{s}.0")
+                }
+            }
+            IrValue::ConstText(s) => format!("\"{}\".to_string()", escape_rust_str(s)),
+            IrValue::ConstFlag(b) => b.to_string(),
+            IrValue::Var(name) => name.clone(),
+            IrValue::Args => "args".to_string(),
+            IrValue::Temp(id) => {
+                if let Some(inlined) = self.inlined_exprs.remove(id) {
+                    inlined
+                } else if let Some(parts) = self.inlined_interp.remove(id) {
+                    self.render_interp_format(&parts)
+                } else {
+                    format!("t{id}")
+                }
+            }
         }
     }
 
-    fn emit_stmt(&mut self, stmt_id: StmtId, level: usize) {
-        let stmt = self.checked.program.stmt(stmt_id).clone();
-        match stmt.kind {
-            StmtKind::Decl {
-                mutable,
+    fn val_to_str_arg(&mut self, val: &IrValue) -> String {
+        match val {
+            IrValue::ConstText(s) => format!("\"{}\"", escape_rust_str(s)),
+            IrValue::Var(name) => format!("&{name}"),
+            _ => format!("&{}", self.val_to_rust(val)),
+        }
+    }
+
+    fn render_interp_format(&mut self, parts: &[IrInterpPart]) -> String {
+        let (fmt_str, args) = self.build_interp_args(parts);
+        format!("format!(\"{fmt_str}\", {})", args.join(", "))
+    }
+
+    fn build_interp_args(&mut self, parts: &[IrInterpPart]) -> (String, Vec<String>) {
+        let mut fmt_str = String::new();
+        let mut args = Vec::new();
+        for part in parts {
+            match part {
+                IrInterpPart::Lit(l) => fmt_str.push_str(&escape_rust_fmt(l)),
+                IrInterpPart::Val { val, ty } => {
+                    if matches!(ty, Type::List(_)) {
+                        fmt_str.push_str("{:?}");
+                    } else {
+                        fmt_str.push_str("{}");
+                    }
+                    args.push(self.val_to_rust(val));
+                }
+            }
+        }
+        (fmt_str, args)
+    }
+
+    fn emit_block(&mut self, instrs: &[IrInstr], level: usize) {
+        for instr in instrs {
+            self.emit_instr(instr, level);
+        }
+    }
+
+    fn emit_instr(&mut self, instr: &IrInstr, level: usize) {
+        match instr {
+            IrInstr::AssignTemp { dst, ty, op } => {
+                let single_use = self.temp_uses.get(dst).copied().unwrap_or(0) == 1;
+                if single_use {
+                    if let IrOp::Interpolate { parts } = op {
+                        self.inlined_interp.insert(*dst, parts.clone());
+                        return;
+                    }
+                    let rs = self.render_op(*ty, op);
+                    self.inlined_exprs.insert(*dst, rs);
+                    return;
+                }
+                let rs = self.render_op(*ty, op);
+                self.indent(level);
+                let _ = writeln!(self.out, "let t{dst} = {rs};");
+            }
+
+            IrInstr::DeclVar {
                 name,
-                value,
+                mutable,
+                val,
                 ..
             } => {
                 self.mark_declared(name);
-                let kw = if mutable { "let mut" } else { "let" };
-                let expr_rs = self.emit_expr(value);
+                let kw = if *mutable { "let mut" } else { "let" };
+                let rs = self.val_to_rust(val);
                 self.indent(level);
-                let _ = writeln!(self.out, "{kw} {name} = {expr_rs};");
+                let _ = writeln!(self.out, "{kw} {name} = {rs};");
             }
-            StmtKind::Assign {
-                name, op, value, ..
-            } => {
+
+            IrInstr::AssignVar { name, op, val, .. } => {
                 self.indent(level);
                 match op {
                     AssignOp::Inc => {
                         let _ = writeln!(self.out, "{name} += 1.0;");
                     }
                     AssignOp::AddAssign => {
-                        let rhs = self.emit_expr(value.expect("AddAssign value"));
+                        let rhs = self.val_to_rust(val.as_ref().expect("AddAssign value"));
                         let _ = writeln!(self.out, "{name} += {rhs};");
                     }
                     AssignOp::Set => {
-                        let rhs = self.emit_expr(value.expect("Set value"));
+                        let rhs = self.val_to_rust(val.as_ref().expect("Set value"));
                         let _ = writeln!(self.out, "{name} = {rhs};");
                     }
                 }
             }
-            StmtKind::Ask {
+
+            IrInstr::Ask {
                 prompt,
                 target,
                 guard,
                 ..
             } => {
-                let prompt_rs = self.emit_expr_as_str(prompt);
+                let prompt_rs = self.val_to_str_arg(prompt);
                 self.emit_fallible_bind(
                     target,
                     &format!("ask({prompt_rs})"),
-                    guard.as_ref(),
+                    guard,
                     level,
                     "\"\"",
                 );
             }
-            StmtKind::ToNumber {
+
+            IrInstr::ToNumber {
                 source,
                 target,
                 guard,
                 ..
             } => {
+                let src_rs = self.val_to_rust(source);
                 self.emit_fallible_bind(
                     target,
-                    &format!("{source}.trim().parse::<f64>().ok()"),
-                    guard.as_ref(),
+                    &format!("{src_rs}.trim().parse::<f64>().ok()"),
+                    guard,
                     level,
                     "0.0",
                 );
             }
-            StmtKind::Show { value } => {
-                let rs = self.emit_show_expr(value);
+
+            IrInstr::Show { val, ty } => {
                 self.indent(level);
-                let _ = writeln!(self.out, "{rs}");
-            }
-            StmtKind::Calc { expr, target, .. } => {
-                let rs = self.emit_expr(expr);
-                self.indent(level);
-                if self.is_declared(target) {
-                    let _ = writeln!(self.out, "{target} = {rs};");
+                if let IrValue::Temp(id) = val {
+                    if let Some(parts) = self.inlined_interp.remove(id) {
+                        let (fmt_str, args) = self.build_interp_args(&parts);
+                        let _ = writeln!(self.out, "println!(\"{fmt_str}\", {});", args.join(", "));
+                        return;
+                    }
+                }
+                if let IrValue::ConstText(s) = val {
+                    let _ = writeln!(self.out, "println!(\"{}\");", escape_rust_fmt(s));
+                    return;
+                }
+                let rs = self.val_to_rust(val);
+                if matches!(ty, Type::List(_)) {
+                    let _ = writeln!(self.out, "println!(\"{{:?}}\", {rs});");
                 } else {
-                    self.mark_declared(target);
-                    let _ = writeln!(self.out, "let {target}: f64 = {rs};");
+                    let _ = writeln!(self.out, "println!(\"{{}}\", {rs});");
                 }
             }
-            StmtKind::If {
+
+            IrInstr::If {
                 cond,
                 then_body,
                 else_body,
-                ..
             } => {
-                let cond_rs = self.emit_expr(cond);
+                let cond_rs = self.val_to_rust(cond);
                 self.indent(level);
                 let _ = writeln!(self.out, "if {cond_rs} {{");
                 self.push_scope();
-                self.emit_block(&then_body, level + 1);
+                self.emit_block(then_body, level + 1);
                 self.pop_scope();
-                if let Some(else_stmts) = else_body {
+                if !else_body.is_empty() {
                     self.indent(level);
                     self.out.push_str("} else {\n");
                     self.push_scope();
-                    self.emit_block(&else_stmts, level + 1);
+                    self.emit_block(else_body, level + 1);
                     self.pop_scope();
                 }
                 self.indent(level);
                 self.out.push_str("}\n");
             }
-            StmtKind::Stop { message } => {
-                let msg_rs = self.emit_show_arg(message);
+
+            IrInstr::Stop { message } => {
+                let msg_rs = self.val_to_rust(message);
                 self.indent(level);
-                let _ = writeln!(self.out, "eprintln!(\"Error: {{}}\", {msg_rs}); std::process::exit(1);");
+                let _ = writeln!(
+                    self.out,
+                    "eprintln!(\"Error: {{}}\", {msg_rs}); std::process::exit(1);"
+                );
             }
-            StmtKind::Break => {
+
+            IrInstr::Break => {
                 self.indent(level);
                 self.out.push_str("break;\n");
             }
-            StmtKind::Skip => {
+
+            IrInstr::Continue => {
                 self.indent(level);
                 self.out.push_str("continue;\n");
             }
-            StmtKind::Add { value, list, .. } => {
-                let val_rs = self.emit_expr(value);
+
+            IrInstr::CallTask { name } => {
+                self.indent(level);
+                let _ = writeln!(self.out, "{name}();");
+            }
+
+            IrInstr::ListAdd { list, val, .. } => {
+                let val_rs = self.val_to_rust(val);
                 self.indent(level);
                 let _ = writeln!(self.out, "{list}.push({val_rs});");
             }
-            StmtKind::Remove { value, list, .. } => {
-                let val_rs = self.emit_expr(value);
+
+            IrInstr::ListRemove { list, elem_ty, val } => {
+                let val_rs = self.val_to_rust(val);
                 self.indent(level);
-                if self.expr_type(value) == Type::Text {
+                if *elem_ty == ElemType::Text {
                     let _ = writeln!(self.out, "{list}.retain(|x| x != &{val_rs});");
                 } else {
                     let _ = writeln!(self.out, "{list}.retain(|&x| x != {val_rs});");
                 }
             }
-            StmtKind::Each {
+
+            IrInstr::Each {
                 item, list, body, ..
             } => {
+                let list_rs = self.val_to_rust(list);
                 self.indent(level);
-                let _ = writeln!(self.out, "for {item} in &{list} {{");
+                let _ = writeln!(self.out, "for {item} in &{list_rs} {{");
                 self.push_scope();
                 self.mark_declared(item);
-                self.emit_block(&body, level + 1);
+                self.emit_block(body, level + 1);
                 self.pop_scope();
                 self.indent(level);
                 self.out.push_str("}\n");
             }
-            StmtKind::Run {
+
+            IrInstr::RunShell {
                 command,
                 target,
                 guard,
             } => {
-                let cmd_rs = self.emit_expr_as_str(command);
+                let cmd_rs = self.val_to_str_arg(command);
                 if let Some((t_name, _)) = target {
                     self.emit_fallible_bind(
                         t_name,
                         &format!("std::process::Command::new(\"sh\").arg(\"-c\").arg({cmd_rs}).output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())"),
-                        guard.as_ref(),
+                        guard,
                         level,
                         "String::new()",
                     );
@@ -307,36 +658,53 @@ impl<'a, 'src> RustEmitter<'a, 'src> {
                         self.out,
                         "let _ok = std::process::Command::new(\"sh\").arg(\"-c\").arg({cmd_rs}).status().map(|s| s.success()).unwrap_or(false);"
                     );
-                    self.emit_ok_guard(guard.as_ref(), level);
+                    self.emit_ok_guard(guard, level);
                 }
             }
-            StmtKind::Read {
+
+            IrInstr::RunExec { args, guard } => {
+                let args_rs = self.val_to_rust(args);
+                self.indent(level);
+                let _ = writeln!(self.out, "let _cmd = {args_rs};");
+                self.indent(level);
+                let _ = writeln!(
+                    self.out,
+                    "let _ok = _cmd.first().and_then(|bin| std::process::Command::new(bin).args(&_cmd[1..]).status().ok()).map(|s| s.success()).unwrap_or(false);"
+                );
+                self.emit_ok_guard(guard, level);
+            }
+
+            IrInstr::Read {
                 mode,
                 path,
                 target,
                 guard,
                 ..
             } => {
-                let path_rs = self.emit_expr_as_str(path);
+                let path_rs = self.val_to_str_arg(path);
                 let (opt_expr, fallback) = match mode {
-                    ReadMode::Text => (format!("std::fs::read_to_string({path_rs}).ok()"), "String::new()"),
+                    ReadMode::Text => (
+                        format!("std::fs::read_to_string({path_rs}).ok()"),
+                        "String::new()",
+                    ),
                     ReadMode::Lines => (
                         format!("std::fs::read_to_string({path_rs}).ok().map(|s| s.lines().map(String::from).collect::<Vec<String>>())"),
                         "Vec::<String>::new()",
                     ),
                 };
-                self.emit_fallible_bind(target, &opt_expr, guard.as_ref(), level, fallback);
+                self.emit_fallible_bind(target, &opt_expr, guard, level, fallback);
             }
-            StmtKind::Write {
+
+            IrInstr::Write {
                 content,
                 path,
                 append,
                 guard,
             } => {
-                let path_rs = self.emit_expr_as_str(path);
-                let content_rs = self.emit_expr_as_str(content);
+                let path_rs = self.val_to_str_arg(path);
+                let content_rs = self.val_to_str_arg(content);
                 self.indent(level);
-                if append {
+                if *append {
                     let _ = writeln!(
                         self.out,
                         "let _ok = std::fs::OpenOptions::new().create(true).append(true).open({path_rs}).and_then(|mut f| std::io::Write::write_all(&mut f, ({content_rs}).as_bytes())).is_ok();"
@@ -347,16 +715,17 @@ impl<'a, 'src> RustEmitter<'a, 'src> {
                         "let _ok = std::fs::write({path_rs}, {content_rs}).is_ok();"
                     );
                 }
-                self.emit_ok_guard(guard.as_ref(), level);
+                self.emit_ok_guard(guard, level);
             }
-            StmtKind::Capture {
+
+            IrInstr::Capture {
                 mode,
                 command,
                 target,
                 guard,
                 ..
             } => {
-                let cmd_rs = self.emit_expr_as_str(command);
+                let cmd_rs = self.val_to_str_arg(command);
                 let (opt_expr, fallback) = match mode {
                     ReadMode::Text => (
                         format!("std::process::Command::new(\"sh\").arg(\"-c\").arg({cmd_rs}).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim_end().to_string())"),
@@ -367,58 +736,131 @@ impl<'a, 'src> RustEmitter<'a, 'src> {
                         "Vec::<String>::new()",
                     ),
                 };
-                self.emit_fallible_bind(target, &opt_expr, guard.as_ref(), level, fallback);
+                self.emit_fallible_bind(target, &opt_expr, guard, level, fallback);
             }
-            StmtKind::Arg {
+
+            IrInstr::Arg {
                 index,
                 target,
                 guard,
                 ..
             } => {
-                let idx_rs = self.emit_expr(index);
+                let idx_rs = self.val_to_rust(index);
                 let opt_expr = format!("args.get((({idx_rs} as usize).saturating_sub(1))).cloned()");
-                self.emit_fallible_bind(target, &opt_expr, guard.as_ref(), level, "String::new()");
+                self.emit_fallible_bind(target, &opt_expr, guard, level, "String::new()");
             }
-            StmtKind::Task { .. } => {}
-            StmtKind::Do { name, .. } => {
-                self.indent(level);
-                let _ = writeln!(self.out, "{name}();");
-            }
-            StmtKind::RunExec { args, guard } => {
-                let args_rs = self.emit_expr(args);
-                self.indent(level);
-                let _ = writeln!(self.out, "let _cmd = {args_rs};");
-                self.indent(level);
-                let _ = writeln!(
-                    self.out,
-                    "let _ok = _cmd.first().and_then(|bin| std::process::Command::new(bin).args(&_cmd[1..]).status().ok()).map(|s| s.success()).unwrap_or(false);"
-                );
-                self.emit_ok_guard(guard.as_ref(), level);
-            }
-            StmtKind::Env {
+
+            IrInstr::Env {
                 name,
                 target,
                 guard,
                 ..
             } => {
-                let name_rs = self.emit_expr_as_str(name);
-                let opt_expr = format!("std::env::var({name_rs}).ok().filter(|v| !v.is_empty())");
-                self.emit_fallible_bind(target, &opt_expr, guard.as_ref(), level, "String::new()");
+                let name_rs = self.val_to_str_arg(name);
+                let opt_expr =
+                    format!("std::env::var({name_rs}).ok().filter(|v| !v.is_empty())");
+                self.emit_fallible_bind(target, &opt_expr, guard, level, "String::new()");
             }
         }
     }
 
-    fn emit_ok_guard(&mut self, guard: Option<&Guard>, level: usize) {
+    fn render_op(&mut self, ty: Type, op: &IrOp) -> String {
+        match op {
+            IrOp::Value(v) => self.val_to_rust(v),
+            IrOp::Unary { op: u_op, val } => {
+                let inner = self.val_to_rust(val);
+                match u_op {
+                    UnaryOp::Neg => format!("-{inner}"),
+                    UnaryOp::Not => format!("!{inner}"),
+                    UnaryOp::Trim => format!("{inner}.trim().to_string()"),
+                }
+            }
+            IrOp::Binary { op: b_op, lhs, rhs } => {
+                if matches!(b_op, BinOp::Contains | BinOp::StartsWith | BinOp::EndsWith) {
+                    let l = self.val_to_rust(lhs);
+                    let r = self.val_to_str_arg(rhs);
+                    let method = match b_op {
+                        BinOp::Contains => "contains",
+                        BinOp::StartsWith => "starts_with",
+                        BinOp::EndsWith => "ends_with",
+                        _ => unreachable!(),
+                    };
+                    return format!("{l}.{method}({r})");
+                }
+                let l = self.val_to_rust(lhs);
+                let r = self.val_to_rust(rhs);
+                let sym = match b_op {
+                    BinOp::Add => "+",
+                    BinOp::Sub => "-",
+                    BinOp::Mul => "*",
+                    BinOp::Div => "/",
+                    BinOp::Mod => "%",
+                    BinOp::Eq | BinOp::Is => "==",
+                    BinOp::Ne => "!=",
+                    BinOp::Lt => "<",
+                    BinOp::Le => "<=",
+                    BinOp::Gt => ">",
+                    BinOp::Ge => ">=",
+                    BinOp::And => "&&",
+                    BinOp::Or => "||",
+                    BinOp::Contains | BinOp::StartsWith | BinOp::EndsWith => unreachable!(),
+                };
+                format!("({l} {sym} {r})")
+            }
+            IrOp::Interpolate { parts } => self.render_interp_format(parts),
+            IrOp::MakeList { elem, items } => {
+                if items.is_empty() {
+                    let et = elem.or(match ty {
+                        Type::List(e) => e,
+                        _ => None,
+                    });
+                    if let Some(et) = et {
+                        let ty_str = match et {
+                            ElemType::Text => "String",
+                            ElemType::Number => "f64",
+                            ElemType::Flag => "bool",
+                        };
+                        return format!("Vec::<{ty_str}>::new()");
+                    }
+                    return "Vec::new()".to_string();
+                }
+                let elems: Vec<String> = items.iter().map(|it| self.val_to_rust(it)).collect();
+                format!("vec![{}]", elems.join(", "))
+            }
+            IrOp::IsEmpty { val, .. } => {
+                let inner = self.val_to_rust(val);
+                format!("{inner}.is_empty()")
+            }
+            IrOp::IsNotEmpty { val, .. } => {
+                let inner = self.val_to_rust(val);
+                format!("!{inner}.is_empty()")
+            }
+            IrOp::CountOf { val, .. } => {
+                let inner = self.val_to_rust(val);
+                format!("({inner}.len() as f64)")
+            }
+            IrOp::Exists(val) => {
+                let path_rs = self.val_to_str_arg(val);
+                format!("std::path::Path::new({path_rs}).exists()")
+            }
+            IrOp::NotExists(val) => {
+                let path_rs = self.val_to_str_arg(val);
+                format!("!std::path::Path::new({path_rs}).exists()")
+            }
+        }
+    }
+
+    fn emit_ok_guard(&mut self, guard: &IrGuard, level: usize) {
         match guard {
-            Some(Guard::Stop { message, .. }) => {
-                let msg_rs = self.emit_show_arg(*message);
+            IrGuard::Stop { message } => {
+                let msg_rs = self.val_to_rust(message);
                 self.indent(level);
                 let _ = writeln!(
                     self.out,
                     "if !_ok {{ eprintln!(\"Error: {{}}\", {msg_rs}); std::process::exit(1); }}"
                 );
             }
-            Some(Guard::Block { body, .. }) => {
+            IrGuard::Block(body) => {
                 self.indent(level);
                 self.out.push_str("if !_ok {\n");
                 self.push_scope();
@@ -427,15 +869,15 @@ impl<'a, 'src> RustEmitter<'a, 'src> {
                 self.indent(level);
                 self.out.push_str("}\n");
             }
-            Some(Guard::Skip { .. }) | None => {}
+            IrGuard::Skip => {}
         }
     }
 
     fn emit_fallible_bind(
         &mut self,
-        target: &'src str,
+        target: &str,
         opt_expr: &str,
-        guard: Option<&Guard>,
+        guard: &IrGuard,
         level: usize,
         fallback_default: &str,
     ) {
@@ -445,8 +887,8 @@ impl<'a, 'src> RustEmitter<'a, 'src> {
         }
         let prefix = if already { "" } else { "let " };
         match guard {
-            Some(Guard::Stop { message, .. }) => {
-                let msg_rs = self.emit_show_arg(*message);
+            IrGuard::Stop { message } => {
+                let msg_rs = self.val_to_rust(message);
                 self.indent(level);
                 let _ = writeln!(self.out, "{prefix}{target} = match {opt_expr} {{");
                 self.indent(level + 1);
@@ -459,14 +901,14 @@ impl<'a, 'src> RustEmitter<'a, 'src> {
                 self.indent(level);
                 self.out.push_str("};\n");
             }
-            Some(Guard::Skip { .. }) | None => {
+            IrGuard::Skip => {
                 self.indent(level);
                 let _ = writeln!(
                     self.out,
                     "{prefix}{target} = {opt_expr}.unwrap_or_else(|| {fallback_default}.into());"
                 );
             }
-            Some(Guard::Block { body, .. }) => {
+            IrGuard::Block(body) => {
                 self.indent(level);
                 let _ = writeln!(self.out, "{prefix}{target} = match {opt_expr} {{");
                 self.indent(level + 1);
@@ -485,197 +927,13 @@ impl<'a, 'src> RustEmitter<'a, 'src> {
             }
         }
     }
-
-    fn emit_show_expr(&self, expr_id: ExprId) -> String {
-        let expr = self.checked.program.expr(expr_id);
-        match &expr.kind {
-            ExprKind::Str { raw, parts } => {
-                if parts.iter().any(|p| matches!(p, InterpPart::Var(_, _))) {
-                    let mut fmt_str = String::new();
-                    let mut args = Vec::new();
-                    for part in parts {
-                        match part {
-                            InterpPart::Lit(l) => fmt_str.push_str(&escape_rust_fmt(l)),
-                            InterpPart::Var(v, _) => {
-                                if matches!(self.symbol_type(v), Type::List(_)) {
-                                    fmt_str.push_str("{:?}");
-                                } else {
-                                    fmt_str.push_str("{}");
-                                }
-                                args.push(*v);
-                            }
-                        }
-                    }
-                    format!("println!(\"{fmt_str}\", {});", args.join(", "))
-                } else {
-                    format!("println!(\"{}\");", escape_rust_fmt(raw))
-                }
-            }
-            _ => {
-                let rs = self.emit_expr(expr_id);
-                if matches!(self.expr_type(expr_id), Type::List(_)) {
-                    format!("println!(\"{{:?}}\", {rs});")
-                } else {
-                    format!("println!(\"{{}}\", {rs});")
-                }
-            }
-        }
-    }
-
-    fn emit_show_arg(&self, expr_id: ExprId) -> String {
-        self.emit_expr(expr_id)
-    }
-
-    fn emit_expr_as_str(&self, expr_id: ExprId) -> String {
-        match &self.checked.program.expr(expr_id).kind {
-            ExprKind::Var(name) => format!("&{name}"),
-            ExprKind::Str { raw, parts }
-                if !parts.iter().any(|p| matches!(p, InterpPart::Var(_, _))) =>
-            {
-                format!("\"{}\"", escape_rust_str(raw))
-            }
-            _ => format!("&{}", self.emit_expr(expr_id)),
-        }
-    }
-
-    fn symbol_type(&self, name: &str) -> Type {
-        self.checked
-            .symbols
-            .iter()
-            .rfind(|s| s.name == name)
-            .map(|s| s.ty)
-            .unwrap_or(Type::Text)
-    }
-
-    fn emit_expr(&self, expr_id: ExprId) -> String {
-        let expr = self.checked.program.expr(expr_id);
-        match &expr.kind {
-            ExprKind::Str { raw, parts } => {
-                if parts.iter().any(|p| matches!(p, InterpPart::Var(_, _))) {
-                    let mut fmt_str = String::new();
-                    let mut args = Vec::new();
-                    for part in parts {
-                        match part {
-                            InterpPart::Lit(l) => fmt_str.push_str(&escape_rust_fmt(l)),
-                            InterpPart::Var(v, _) => {
-                                if matches!(self.symbol_type(v), Type::List(_)) {
-                                    fmt_str.push_str("{:?}");
-                                } else {
-                                    fmt_str.push_str("{}");
-                                }
-                                args.push(*v);
-                            }
-                        }
-                    }
-                    format!("format!(\"{fmt_str}\", {})", args.join(", "))
-                } else {
-                    format!("\"{}\".to_string()", escape_rust_str(raw))
-                }
-            }
-            ExprKind::Num { raw, .. } => {
-                if raw.contains('.') {
-                    raw.to_string()
-                } else {
-                    format!("{raw}.0")
-                }
-            }
-            ExprKind::Bool(b) => b.to_string(),
-            ExprKind::List(items) => {
-                if items.is_empty() {
-                    if let Type::List(Some(et)) = self.expr_type(expr_id) {
-                        let ty_str = match et {
-                            ElemType::Text => "String",
-                            ElemType::Number => "f64",
-                            ElemType::Flag => "bool",
-                        };
-                        return format!("Vec::<{ty_str}>::new()");
-                    }
-                    return "Vec::new()".to_string();
-                }
-                let elems: Vec<String> = items.iter().map(|id| self.emit_expr(*id)).collect();
-                format!("vec![{}]", elems.join(", "))
-            }
-            ExprKind::Var(name) => (*name).to_string(),
-            ExprKind::Args => "args".to_string(),
-            ExprKind::Unary { op, expr } => {
-                let inner = self.emit_expr(*expr);
-                match op {
-                    UnaryOp::Neg => format!("-{inner}"),
-                    UnaryOp::Not => format!("!{inner}"),
-                    UnaryOp::Trim => format!("{inner}.trim().to_string()"),
-                }
-            }
-            ExprKind::IsEmpty(inner) => {
-                let inner_rs = self.emit_expr(*inner);
-                format!("{inner_rs}.is_empty()")
-            }
-            ExprKind::IsNotEmpty(inner) => {
-                let inner_rs = self.emit_expr(*inner);
-                format!("!{inner_rs}.is_empty()")
-            }
-            ExprKind::CountOf(inner) => {
-                let inner_rs = self.emit_expr(*inner);
-                format!("({inner_rs}.len() as f64)")
-            }
-            ExprKind::Exists(inner) => {
-                let path_rs = self.emit_expr_as_str(*inner);
-                format!("std::path::Path::new({path_rs}).exists()")
-            }
-            ExprKind::NotExists(inner) => {
-                let path_rs = self.emit_expr_as_str(*inner);
-                format!("!std::path::Path::new({path_rs}).exists()")
-            }
-            ExprKind::Binary { op, lhs, rhs } => {
-                if matches!(op, BinOp::Contains | BinOp::StartsWith | BinOp::EndsWith) {
-                    let l = self.emit_expr(*lhs);
-                    let r = self.emit_expr_as_str(*rhs);
-                    let method = match op {
-                        BinOp::Contains => "contains",
-                        BinOp::StartsWith => "starts_with",
-                        BinOp::EndsWith => "ends_with",
-                        _ => unreachable!(),
-                    };
-                    return format!("{l}.{method}({r})");
-                }
-                let l = self.emit_expr(*lhs);
-                let r = self.emit_expr(*rhs);
-                let sym = match op {
-                    BinOp::Add => "+",
-                    BinOp::Sub => "-",
-                    BinOp::Mul => "*",
-                    BinOp::Div => "/",
-                    BinOp::Mod => "%",
-                    BinOp::Eq | BinOp::Is => "==",
-                    BinOp::Ne => "!=",
-                    BinOp::Lt => "<",
-                    BinOp::Le => "<=",
-                    BinOp::Gt => ">",
-                    BinOp::Ge => ">=",
-                    BinOp::And => "&&",
-                    BinOp::Or => "||",
-                    BinOp::Contains | BinOp::StartsWith | BinOp::EndsWith => unreachable!(),
-                };
-                format!("{l} {sym} {r}")
-            }
-        }
-    }
 }
 
 fn escape_rust_str(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
+    for c in s.chars() {
         match c {
-            '\\' => {
-                if let Some(&next) = chars.peek() {
-                    if matches!(next, '"' | '\\' | 'n' | 't' | 'r') {
-                        out.push('\\');
-                        out.push(chars.next().unwrap());
-                        continue;
-                    }
-                }
-                out.push_str("\\\\");
-            }
+            '\\' => out.push_str("\\\\"),
             '"' => out.push_str("\\\""),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),

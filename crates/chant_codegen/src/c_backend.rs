@@ -1,11 +1,12 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
-use chant_core::ast::{
-    AssignOp, BinOp, ElemType, ExprId, ExprKind, Guard, ReadMode, StmtId, StmtKind, Type, UnaryOp,
-};
+use chant_core::ast::{AssignOp, BinOp, ElemType, ReadMode, Type, UnaryOp};
 use chant_core::checker::CheckedProgram;
-use chant_core::lexer::InterpPart;
+use chant_core::ir::{
+    normalize_zero, IrGuard, IrInstr, IrInterpPart, IrOp, IrProgram, IrTask, IrValue,
+};
+use chant_core::ir_opt::format_chant_num;
 
 #[derive(Default)]
 struct UsageFlags {
@@ -62,123 +63,348 @@ impl UsageFlags {
     }
 }
 
-fn analyze_usage(checked: &CheckedProgram<'_>) -> UsageFlags {
-    let mut u = UsageFlags::default();
+fn mark_list_type(ty: Type, u: &mut UsageFlags) {
+    match ty {
+        Type::List(Some(ElemType::Number)) => u.uses_num_list = true,
+        Type::List(Some(ElemType::Flag)) => u.uses_flag_list = true,
+        Type::List(_) => u.uses_text_list = true,
+        _ => {}
+    }
+}
 
-    let lookup_sym_ty = |name: &str| -> Type {
-        checked
-            .symbols
-            .iter()
-            .rfind(|s| s.name == name)
-            .map(|s| s.ty)
-            .unwrap_or(Type::Text)
-    };
+fn mark_fmt_for_type(ty: Type, u: &mut UsageFlags) {
+    match ty {
+        Type::Number => u.uses_fmt_num = true,
+        Type::List(Some(ElemType::Number)) => {
+            u.uses_fmt_num = true;
+            u.uses_fmt_num_list = true;
+        }
+        Type::List(Some(ElemType::Flag)) => u.uses_fmt_flag_list = true,
+        Type::List(_) => u.uses_fmt_text_list = true,
+        _ => {}
+    }
+}
 
-    for sym in &checked.symbols {
-        match sym.ty {
-            Type::List(Some(ElemType::Number)) => u.uses_num_list = true,
-            Type::List(Some(ElemType::Flag)) => u.uses_flag_list = true,
-            Type::List(_) => u.uses_text_list = true,
-            _ => {}
+fn collect_temp_uses_val(val: &IrValue, counts: &mut HashMap<u32, usize>, exec_only: &mut HashMap<u32, usize>, in_exec: bool) {
+    if let IrValue::Temp(id) = val {
+        *counts.entry(*id).or_insert(0) += 1;
+        if in_exec {
+            *exec_only.entry(*id).or_insert(0) += 1;
+        }
+    }
+}
+
+fn collect_temp_uses_op(op: &IrOp, counts: &mut HashMap<u32, usize>, exec_only: &mut HashMap<u32, usize>) {
+    match op {
+        IrOp::Value(v)
+        | IrOp::Unary { val: v, .. }
+        | IrOp::IsEmpty { val: v, .. }
+        | IrOp::IsNotEmpty { val: v, .. }
+        | IrOp::CountOf { val: v, .. }
+        | IrOp::Exists(v)
+        | IrOp::NotExists(v) => collect_temp_uses_val(v, counts, exec_only, false),
+        IrOp::Binary { lhs, rhs, .. } => {
+            collect_temp_uses_val(lhs, counts, exec_only, false);
+            collect_temp_uses_val(rhs, counts, exec_only, false);
+        }
+        IrOp::Interpolate { parts } => {
+            for p in parts {
+                if let IrInterpPart::Val { val, .. } = p {
+                    collect_temp_uses_val(val, counts, exec_only, false);
+                }
+            }
+        }
+        IrOp::MakeList { items, .. } => {
+            for it in items {
+                collect_temp_uses_val(it, counts, exec_only, false);
+            }
+        }
+    }
+}
+
+fn collect_temp_uses_guard(guard: &IrGuard, counts: &mut HashMap<u32, usize>, exec_only: &mut HashMap<u32, usize>) {
+    match guard {
+        IrGuard::Stop { message } => collect_temp_uses_val(message, counts, exec_only, false),
+        IrGuard::Skip => {}
+        IrGuard::Block(body) => collect_temp_uses_block(body, counts, exec_only),
+    }
+}
+
+fn collect_temp_uses_block(instrs: &[IrInstr], counts: &mut HashMap<u32, usize>, exec_only: &mut HashMap<u32, usize>) {
+    for instr in instrs {
+        match instr {
+            IrInstr::AssignTemp { op, .. } => collect_temp_uses_op(op, counts, exec_only),
+            IrInstr::DeclVar { val, .. }
+            | IrInstr::Show { val, .. }
+            | IrInstr::ListAdd { val, .. }
+            | IrInstr::ListRemove { val, .. } => collect_temp_uses_val(val, counts, exec_only, false),
+            IrInstr::AssignVar { val, .. } => {
+                if let Some(v) = val {
+                    collect_temp_uses_val(v, counts, exec_only, false);
+                }
+            }
+            IrInstr::If { cond, then_body, else_body } => {
+                collect_temp_uses_val(cond, counts, exec_only, false);
+                collect_temp_uses_block(then_body, counts, exec_only);
+                collect_temp_uses_block(else_body, counts, exec_only);
+            }
+            IrInstr::Each { list, body, .. } => {
+                collect_temp_uses_val(list, counts, exec_only, false);
+                collect_temp_uses_block(body, counts, exec_only);
+            }
+            IrInstr::Stop { message } => collect_temp_uses_val(message, counts, exec_only, false),
+            IrInstr::Ask { prompt, guard, .. } => {
+                collect_temp_uses_val(prompt, counts, exec_only, false);
+                collect_temp_uses_guard(guard, counts, exec_only);
+            }
+            IrInstr::ToNumber { source, guard, .. } => {
+                collect_temp_uses_val(source, counts, exec_only, false);
+                collect_temp_uses_guard(guard, counts, exec_only);
+            }
+            IrInstr::Read { path, guard, .. }
+            | IrInstr::Capture { command: path, guard, .. } => {
+                collect_temp_uses_val(path, counts, exec_only, false);
+                collect_temp_uses_guard(guard, counts, exec_only);
+            }
+            IrInstr::Write { content, path, guard, .. } => {
+                collect_temp_uses_val(content, counts, exec_only, false);
+                collect_temp_uses_val(path, counts, exec_only, false);
+                collect_temp_uses_guard(guard, counts, exec_only);
+            }
+            IrInstr::RunShell { command, guard, .. } => {
+                collect_temp_uses_val(command, counts, exec_only, false);
+                collect_temp_uses_guard(guard, counts, exec_only);
+            }
+            IrInstr::RunExec { args, guard } => {
+                collect_temp_uses_val(args, counts, exec_only, true);
+                collect_temp_uses_guard(guard, counts, exec_only);
+            }
+            IrInstr::Env { name, guard, .. } => {
+                collect_temp_uses_val(name, counts, exec_only, false);
+                collect_temp_uses_guard(guard, counts, exec_only);
+            }
+            IrInstr::Arg { index, guard, .. } => {
+                collect_temp_uses_val(index, counts, exec_only, false);
+                collect_temp_uses_guard(guard, counts, exec_only);
+            }
+            IrInstr::Break | IrInstr::Continue | IrInstr::CallTask { .. } => {}
+        }
+    }
+}
+
+fn find_inline_exec_lists(ir: &IrProgram) -> HashSet<u32> {
+    let mut total_uses = HashMap::new();
+    let mut exec_uses = HashMap::new();
+    for task in &ir.tasks {
+        collect_temp_uses_block(&task.body, &mut total_uses, &mut exec_uses);
+    }
+    collect_temp_uses_block(&ir.main, &mut total_uses, &mut exec_uses);
+
+    let mut make_list_temps = HashSet::new();
+    fn scan_make_lists(instrs: &[IrInstr], out: &mut HashSet<u32>) {
+        for instr in instrs {
+            match instr {
+                IrInstr::AssignTemp {
+                    dst,
+                    op: IrOp::MakeList { .. },
+                    ..
+                } => {
+                    out.insert(*dst);
+                }
+                IrInstr::If { then_body, else_body, .. } => {
+                    scan_make_lists(then_body, out);
+                    scan_make_lists(else_body, out);
+                }
+                IrInstr::Each { body, .. } => scan_make_lists(body, out),
+                IrInstr::Ask { guard: IrGuard::Block(b), .. }
+                | IrInstr::ToNumber { guard: IrGuard::Block(b), .. }
+                | IrInstr::Read { guard: IrGuard::Block(b), .. }
+                | IrInstr::Write { guard: IrGuard::Block(b), .. }
+                | IrInstr::Capture { guard: IrGuard::Block(b), .. }
+                | IrInstr::RunShell { guard: IrGuard::Block(b), .. }
+                | IrInstr::RunExec { guard: IrGuard::Block(b), .. }
+                | IrInstr::Env { guard: IrGuard::Block(b), .. }
+                | IrInstr::Arg { guard: IrGuard::Block(b), .. } => scan_make_lists(b, out),
+                _ => {}
+            }
+        }
+    }
+    for task in &ir.tasks {
+        scan_make_lists(&task.body, &mut make_list_temps);
+    }
+    scan_make_lists(&ir.main, &mut make_list_temps);
+
+    make_list_temps
+        .into_iter()
+        .filter(|id| total_uses.get(id) == Some(&1) && exec_uses.get(id) == Some(&1))
+        .collect()
+}
+
+fn find_inline_show_interps(ir: &IrProgram) -> HashSet<u32> {
+    let mut total_uses = HashMap::new();
+    let mut dummy = HashMap::new();
+    let mut show_uses = HashMap::new();
+    let mut interp_temps = HashSet::new();
+
+    fn scan(
+        instrs: &[IrInstr],
+        show_uses: &mut HashMap<u32, usize>,
+        interp_temps: &mut HashSet<u32>,
+    ) {
+        for instr in instrs {
+            match instr {
+                IrInstr::AssignTemp {
+                    dst,
+                    op: IrOp::Interpolate { .. },
+                    ..
+                } => {
+                    interp_temps.insert(*dst);
+                }
+                IrInstr::Show {
+                    val: IrValue::Temp(id),
+                    ..
+                } => {
+                    *show_uses.entry(*id).or_insert(0) += 1;
+                }
+                IrInstr::If { then_body, else_body, .. } => {
+                    scan(then_body, show_uses, interp_temps);
+                    scan(else_body, show_uses, interp_temps);
+                }
+                IrInstr::Each { body, .. } => scan(body, show_uses, interp_temps),
+                IrInstr::Ask { guard: IrGuard::Block(b), .. }
+                | IrInstr::ToNumber { guard: IrGuard::Block(b), .. }
+                | IrInstr::Read { guard: IrGuard::Block(b), .. }
+                | IrInstr::Write { guard: IrGuard::Block(b), .. }
+                | IrInstr::Capture { guard: IrGuard::Block(b), .. }
+                | IrInstr::RunShell { guard: IrGuard::Block(b), .. }
+                | IrInstr::RunExec { guard: IrGuard::Block(b), .. }
+                | IrInstr::Env { guard: IrGuard::Block(b), .. }
+                | IrInstr::Arg { guard: IrGuard::Block(b), .. } => {
+                    scan(b, show_uses, interp_temps);
+                }
+                _ => {}
+            }
         }
     }
 
-    for expr in &checked.program.exprs {
-        match &expr.kind {
-            ExprKind::Args => {
-                u.uses_cli_args = true;
-                u.uses_text_list = true;
-            }
-            ExprKind::Str { parts, .. } => {
-                for part in parts {
-                    if let InterpPart::Var(v, _) = part {
-                        match lookup_sym_ty(v) {
-                            Type::Number => u.uses_fmt_num = true,
-                            Type::List(Some(ElemType::Number)) => {
-                                u.uses_fmt_num = true;
-                                u.uses_fmt_num_list = true;
-                            }
-                            Type::List(Some(ElemType::Flag)) => u.uses_fmt_flag_list = true,
-                            Type::List(_) => u.uses_fmt_text_list = true,
+    for task in &ir.tasks {
+        collect_temp_uses_block(&task.body, &mut total_uses, &mut dummy);
+        scan(&task.body, &mut show_uses, &mut interp_temps);
+    }
+    collect_temp_uses_block(&ir.main, &mut total_uses, &mut dummy);
+    scan(&ir.main, &mut show_uses, &mut interp_temps);
+
+    interp_temps
+        .into_iter()
+        .filter(|id| total_uses.get(id) == Some(&1) && show_uses.get(id) == Some(&1))
+        .collect()
+}
+
+fn check_ir_val_args(v: &IrValue, u: &mut UsageFlags) {
+    if matches!(v, IrValue::Args) {
+        u.uses_cli_args = true;
+        u.uses_text_list = true;
+    }
+}
+
+fn check_ir_guard(g: &IrGuard, inline_exec_lists: &HashSet<u32>, u: &mut UsageFlags) {
+    match g {
+        IrGuard::Stop { message } => check_ir_val_args(message, u),
+        IrGuard::Skip => {}
+        IrGuard::Block(body) => analyze_block_usage(body, inline_exec_lists, u),
+    }
+    if matches!(g, IrGuard::Stop { .. }) {
+        u.uses_stop = true;
+    }
+}
+
+fn analyze_block_usage(instrs: &[IrInstr], inline_exec_lists: &HashSet<u32>, u: &mut UsageFlags) {
+    for instr in instrs {
+        match instr {
+            IrInstr::AssignTemp { dst, ty, op } => {
+                if !matches!(op, IrOp::MakeList { .. } if inline_exec_lists.contains(dst)) {
+                    mark_list_type(*ty, u);
+                }
+                match op {
+                    IrOp::Value(v) => check_ir_val_args(v, u),
+                    IrOp::Unary { op: UnaryOp::Trim, val } => {
+                        u.uses_trim = true;
+                        check_ir_val_args(val, u);
+                    }
+                    IrOp::Unary { val, .. }
+                    | IrOp::IsEmpty { val, .. }
+                    | IrOp::IsNotEmpty { val, .. }
+                    | IrOp::CountOf { val, .. } => check_ir_val_args(val, u),
+                    IrOp::Exists(val) | IrOp::NotExists(val) => {
+                        u.uses_exists = true;
+                        check_ir_val_args(val, u);
+                    }
+                    IrOp::Binary { op, lhs, rhs } => {
+                        check_ir_val_args(lhs, u);
+                        check_ir_val_args(rhs, u);
+                        match op {
+                            BinOp::Contains => u.uses_contains = true,
+                            BinOp::StartsWith => u.uses_starts_with = true,
+                            BinOp::EndsWith => u.uses_ends_with = true,
                             _ => {}
+                        }
+                    }
+                    IrOp::Interpolate { parts } => {
+                        for part in parts {
+                            if let IrInterpPart::Val { val, ty } = part {
+                                check_ir_val_args(val, u);
+                                mark_fmt_for_type(*ty, u);
+                            }
+                        }
+                    }
+                    IrOp::MakeList { elem, items } => {
+                        if !inline_exec_lists.contains(dst) {
+                            mark_list_type(Type::List(*elem), u);
+                        }
+                        for it in items {
+                            check_ir_val_args(it, u);
                         }
                     }
                 }
             }
-            ExprKind::Unary {
-                op: UnaryOp::Trim, ..
-            } => u.uses_trim = true,
-            ExprKind::Binary { op, .. } => match op {
-                BinOp::Contains => u.uses_contains = true,
-                BinOp::StartsWith => u.uses_starts_with = true,
-                BinOp::EndsWith => u.uses_ends_with = true,
-                _ => {}
-            },
-            ExprKind::Exists(_) | ExprKind::NotExists(_) => u.uses_exists = true,
-            _ => {}
-        }
-    }
-
-    let check_guard = |g: &Option<Guard>, u: &mut UsageFlags| {
-        if matches!(g, Some(Guard::Stop { .. })) {
-            u.uses_stop = true;
-        }
-    };
-
-    for stmt in &checked.program.stmts {
-        match &stmt.kind {
-            StmtKind::Ask { guard, .. } => {
+            IrInstr::DeclVar { ty, val, .. } => {
+                mark_list_type(*ty, u);
+                check_ir_val_args(val, u);
+            }
+            IrInstr::AssignVar { val, .. } => {
+                if let Some(v) = val {
+                    check_ir_val_args(v, u);
+                }
+            }
+            IrInstr::If { cond, then_body, else_body } => {
+                check_ir_val_args(cond, u);
+                analyze_block_usage(then_body, inline_exec_lists, u);
+                analyze_block_usage(else_body, inline_exec_lists, u);
+            }
+            IrInstr::Each { list, body, .. } => {
+                check_ir_val_args(list, u);
+                analyze_block_usage(body, inline_exec_lists, u);
+            }
+            IrInstr::Stop { message } => {
+                u.uses_stop = true;
+                check_ir_val_args(message, u);
+            }
+            IrInstr::Show { val, ty } => {
+                check_ir_val_args(val, u);
+                mark_fmt_for_type(*ty, u);
+            }
+            IrInstr::Ask { prompt, guard, .. } => {
                 u.uses_ask = true;
-                check_guard(guard, &mut u);
+                check_ir_val_args(prompt, u);
+                check_ir_guard(guard, inline_exec_lists, u);
             }
-            StmtKind::ToNumber { guard, .. } => {
+            IrInstr::ToNumber { source, guard, .. } => {
                 u.uses_to_number = true;
-                check_guard(guard, &mut u);
+                check_ir_val_args(source, u);
+                check_ir_guard(guard, inline_exec_lists, u);
             }
-            StmtKind::Show { value } => {
-                match checked.expr_types[value.0 as usize] {
-                    Type::Number => u.uses_fmt_num = true,
-                    Type::List(Some(ElemType::Number)) => {
-                        u.uses_fmt_num = true;
-                        u.uses_fmt_num_list = true;
-                    }
-                    Type::List(Some(ElemType::Flag)) => u.uses_fmt_flag_list = true,
-                    Type::List(_) => u.uses_fmt_text_list = true,
-                    _ => {}
-                }
-            }
-            StmtKind::Stop { .. } => u.uses_stop = true,
-            StmtKind::Remove { list, value, .. } => {
-                let elem = match lookup_sym_ty(list) {
-                    Type::List(Some(et)) => et,
-                    _ => ElemType::from_type(checked.expr_types[value.0 as usize])
-                        .unwrap_or(ElemType::Text),
-                };
-                match elem {
-                    ElemType::Text => u.uses_text_list_remove = true,
-                    ElemType::Number => u.uses_num_list_remove = true,
-                    ElemType::Flag => u.uses_flag_list_remove = true,
-                }
-            }
-            StmtKind::Each { list, .. } => {
-                if *list == "args" && !checked.symbols.iter().any(|s| s.name == "args") {
-                    u.uses_cli_args = true;
-                    u.uses_text_list = true;
-                }
-            }
-            StmtKind::Run { guard, .. } => {
-                u.uses_run = true;
-                check_guard(guard, &mut u);
-            }
-            StmtKind::RunExec { args, guard } => {
-                u.uses_exec = true;
-                if !matches!(checked.program.expr(*args).kind, ExprKind::List(_)) {
-                    u.uses_exec_list = true;
-                    u.uses_text_list = true;
-                }
-                check_guard(guard, &mut u);
-            }
-            StmtKind::Read { mode, guard, .. } => {
+            IrInstr::Read { mode, path, guard, .. } => {
+                check_ir_val_args(path, u);
                 match mode {
                     ReadMode::Text => u.uses_read_text = true,
                     ReadMode::Lines => {
@@ -187,13 +413,16 @@ fn analyze_usage(checked: &CheckedProgram<'_>) -> UsageFlags {
                         u.uses_text_list_clear = true;
                     }
                 }
-                check_guard(guard, &mut u);
+                check_ir_guard(guard, inline_exec_lists, u);
             }
-            StmtKind::Write { guard, .. } => {
+            IrInstr::Write { content, path, guard, .. } => {
                 u.uses_write = true;
-                check_guard(guard, &mut u);
+                check_ir_val_args(content, u);
+                check_ir_val_args(path, u);
+                check_ir_guard(guard, inline_exec_lists, u);
             }
-            StmtKind::Capture { mode, guard, .. } => {
+            IrInstr::Capture { mode, command, guard, .. } => {
+                check_ir_val_args(command, u);
                 match mode {
                     ReadMode::Text => {
                         u.uses_capture_text = true;
@@ -205,70 +434,117 @@ fn analyze_usage(checked: &CheckedProgram<'_>) -> UsageFlags {
                         u.uses_text_list_clear = true;
                     }
                 }
-                check_guard(guard, &mut u);
+                check_ir_guard(guard, inline_exec_lists, u);
             }
-            StmtKind::Arg { guard, .. } => {
+            IrInstr::RunShell { command, guard, .. } => {
+                u.uses_run = true;
+                check_ir_val_args(command, u);
+                check_ir_guard(guard, inline_exec_lists, u);
+            }
+            IrInstr::RunExec { args, guard } => {
+                u.uses_exec = true;
+                let is_inline = matches!(args, IrValue::Temp(id) if inline_exec_lists.contains(id));
+                if !is_inline {
+                    u.uses_exec_list = true;
+                    u.uses_text_list = true;
+                    check_ir_val_args(args, u);
+                }
+                check_ir_guard(guard, inline_exec_lists, u);
+            }
+            IrInstr::Env { name, guard, .. } => {
+                u.uses_env = true;
+                check_ir_val_args(name, u);
+                check_ir_guard(guard, inline_exec_lists, u);
+            }
+            IrInstr::Arg { index, guard, .. } => {
                 u.uses_cli_args = true;
                 u.uses_text_list = true;
-                check_guard(guard, &mut u);
+                check_ir_val_args(index, u);
+                check_ir_guard(guard, inline_exec_lists, u);
             }
-            StmtKind::Env { guard, .. } => {
-                u.uses_env = true;
-                check_guard(guard, &mut u);
+            IrInstr::ListAdd { elem_ty, val, .. } => {
+                mark_list_type(Type::List(Some(*elem_ty)), u);
+                check_ir_val_args(val, u);
             }
-            _ => {}
+            IrInstr::ListRemove { elem_ty, val, .. } => {
+                check_ir_val_args(val, u);
+                match elem_ty {
+                    ElemType::Text => {
+                        u.uses_text_list = true;
+                        u.uses_text_list_remove = true;
+                    }
+                    ElemType::Number => {
+                        u.uses_num_list = true;
+                        u.uses_num_list_remove = true;
+                    }
+                    ElemType::Flag => {
+                        u.uses_flag_list = true;
+                        u.uses_flag_list_remove = true;
+                    }
+                }
+            }
+            IrInstr::Break | IrInstr::Continue | IrInstr::CallTask { .. } => {}
         }
     }
+}
 
+fn analyze_usage(ir: &IrProgram, inline_exec_lists: &HashSet<u32>) -> UsageFlags {
+    let mut u = UsageFlags::default();
+    for task in &ir.tasks {
+        analyze_block_usage(&task.body, inline_exec_lists, &mut u);
+    }
+    analyze_block_usage(&ir.main, inline_exec_lists, &mut u);
     if u.needs_xmalloc() {
         u.uses_stop = true;
     }
-
     u
 }
 
-struct CEmitter<'a, 'src> {
-    checked: &'a CheckedProgram<'src>,
+struct CEmitter {
     usage: UsageFlags,
+    inline_exec_lists: HashSet<u32>,
+    inline_show_interp: HashSet<u32>,
+    deferred_make_lists: HashMap<u32, Vec<IrValue>>,
+    deferred_interp: HashMap<u32, Vec<IrInterpPart>>,
     out: String,
-    declared_vars: Vec<HashSet<&'src str>>,
-    var_types: Vec<(&'src str, Type)>,
+    declared_vars: Vec<HashMap<String, (String, Type)>>,
+    temp_types: HashMap<u32, Type>,
     tmp_counter: usize,
 }
 
-/// Emits minimal dependency-free C99 source from a validated Chant program (with dead-helper elimination).
+/// Compiles a validated Chant AST via optimized IR into minimal dependency-free C99 source.
 pub fn emit_c(checked: &CheckedProgram<'_>) -> String {
-    let usage = analyze_usage(checked);
+    let ir = chant_core::compile_to_ir(checked);
+    emit_c_from_ir(&ir)
+}
+
+/// Emits minimal dependency-free C99 source directly from a Chant IR program.
+pub fn emit_c_from_ir(ir: &IrProgram) -> String {
+    let inline_exec_lists = find_inline_exec_lists(ir);
+    let inline_show_interp = find_inline_show_interps(ir);
+    let usage = analyze_usage(ir, &inline_exec_lists);
     let mut emitter = CEmitter {
-        checked,
         usage,
+        inline_exec_lists,
+        inline_show_interp,
+        deferred_make_lists: HashMap::new(),
+        deferred_interp: HashMap::new(),
         out: String::with_capacity(2048),
-        declared_vars: vec![HashSet::new()],
-        var_types: Vec::new(),
+        declared_vars: vec![HashMap::new()],
+        temp_types: HashMap::new(),
         tmp_counter: 0,
     };
 
     emitter.emit_prelude();
 
-    let root = checked.program.root.clone();
-    let mut task_defs = Vec::new();
-    for &id in &root {
-        if let StmtKind::Task { name, body, .. } = &checked.program.stmt(id).kind {
-            task_defs.push((*name, body.clone()));
-        }
+    for task in &ir.tasks {
+        let _ = writeln!(emitter.out, "static void chant_task_{}(void);", task.name);
     }
-    for (name, _) in &task_defs {
-        let _ = writeln!(emitter.out, "static void chant_task_{name}(void);");
-    }
-    if !task_defs.is_empty() {
+    if !ir.tasks.is_empty() {
         emitter.out.push('\n');
     }
-    for (name, body) in &task_defs {
-        let _ = writeln!(emitter.out, "static void chant_task_{name}(void) {{");
-        emitter.push_scope();
-        emitter.emit_block(body, 1);
-        emitter.pop_scope();
-        emitter.out.push_str("}\n\n");
+    for task in &ir.tasks {
+        emitter.emit_task(task);
     }
 
     if emitter.usage.uses_cli_args {
@@ -285,38 +561,64 @@ pub fn emit_c(checked: &CheckedProgram<'_>) -> String {
         emitter.out.push_str("int main(void) {\n");
     }
 
-    emitter.emit_block(&root, 1);
+    emitter.emit_block(&ir.main, 1);
     emitter.out.push_str("    return 0;\n}\n");
     emitter.out
 }
 
-impl<'a, 'src> CEmitter<'a, 'src> {
+impl CEmitter {
+    fn emit_task(&mut self, task: &IrTask) {
+        let _ = writeln!(self.out, "static void chant_task_{}(void) {{", task.name);
+        self.push_scope();
+        self.emit_block(&task.body, 1);
+        self.pop_scope();
+        self.out.push_str("}\n\n");
+    }
+
     fn push_scope(&mut self) {
-        self.declared_vars.push(HashSet::new());
+        self.declared_vars.push(HashMap::new());
     }
 
     fn pop_scope(&mut self) {
-        if let Some(scope) = self.declared_vars.pop() {
-            for name in scope {
-                if let Some(pos) = self.var_types.iter().rposition(|(n, _)| *n == name) {
-                    self.var_types.remove(pos);
-                }
+        self.declared_vars.pop();
+    }
+
+    fn lookup_var(&self, name: &str) -> Option<(String, Type)> {
+        for scope in self.declared_vars.iter().rev() {
+            if let Some(entry) = scope.get(name) {
+                return Some(entry.clone());
             }
         }
+        None
     }
 
-    fn is_declared(&self, name: &str) -> bool {
-        self.declared_vars
-            .iter()
-            .rev()
-            .any(|scope| scope.contains(name))
+    fn lookup_c_var(&self, name: &str) -> String {
+        self.lookup_var(name)
+            .map(|(c, _)| c)
+            .unwrap_or_else(|| format!("v_{name}"))
     }
 
-    fn mark_declared(&mut self, name: &'src str, ty: Type) {
+    fn lookup_var_type(&self, name: &str) -> Type {
+        self.lookup_var(name).map(|(_, ty)| ty).unwrap_or(Type::Text)
+    }
+
+    /// Registers a variable in the current C scope, disambiguating if shadowed in the same C block.
+    fn declare_c_var(&mut self, name: &str, ty: Type) -> String {
+        let already_in_top = self
+            .declared_vars
+            .last()
+            .is_some_and(|s| s.contains_key(name));
+        let c_ident = if already_in_top {
+            let n = self.tmp_counter;
+            self.tmp_counter += 1;
+            format!("v_{name}_{n}")
+        } else {
+            format!("v_{name}")
+        };
         if let Some(scope) = self.declared_vars.last_mut() {
-            scope.insert(name);
+            scope.insert(name.to_string(), (c_ident.clone(), ty));
         }
-        self.var_types.push((name, ty));
+        c_ident
     }
 
     fn next_tmp(&mut self, prefix: &str) -> String {
@@ -331,32 +633,26 @@ impl<'a, 'src> CEmitter<'a, 'src> {
         }
     }
 
-    fn expr_type(&self, id: ExprId) -> Type {
-        self.checked.expr_types[id.0 as usize]
+    fn val_type(&self, val: &IrValue) -> Type {
+        match val {
+            IrValue::ConstNum(_) => Type::Number,
+            IrValue::ConstText(_) => Type::Text,
+            IrValue::ConstFlag(_) => Type::Flag,
+            IrValue::Args => Type::List(Some(ElemType::Text)),
+            IrValue::Temp(id) => self.temp_types.get(id).copied().unwrap_or(Type::Text),
+            IrValue::Var(name) => self.lookup_var_type(name),
+        }
     }
 
-    fn lookup_var_type(&self, name: &str) -> Type {
-        if let Some((_, ty)) = self.var_types.iter().rfind(|(n, _)| *n == name) {
-            return *ty;
+    fn val_to_c(&self, val: &IrValue) -> String {
+        match val {
+            IrValue::ConstNum(n) => format_c_num(*n),
+            IrValue::ConstText(s) => format!("\"{}\"", escape_c_str(s)),
+            IrValue::ConstFlag(b) => (if *b { "true" } else { "false" }).to_string(),
+            IrValue::Temp(id) => format!("_t{id}"),
+            IrValue::Var(name) => self.lookup_c_var(name),
+            IrValue::Args => "chant_cli_args".to_string(),
         }
-        self.checked
-            .symbols
-            .iter()
-            .rfind(|s| s.name == name)
-            .map(|s| s.ty)
-            .unwrap_or(Type::Text)
-    }
-
-    fn resolved_decl_list_elem(&self, name: &str, expr_ty: Type) -> ElemType {
-        if let Type::List(Some(et)) = expr_ty {
-            return et;
-        }
-        if let Some(sym) = self.checked.symbols.iter().find(|s| s.name == name) {
-            if let Type::List(Some(et)) = sym.ty {
-                return et;
-            }
-        }
-        ElemType::Text
     }
 
     fn emit_prelude(&mut self) {
@@ -1020,294 +1316,185 @@ static void chant_flag_list_add(ChantFlagList l, bool v) {
         }
     }
 
-    fn emit_block(&mut self, stmts: &[StmtId], level: usize) {
-        for &stmt_id in stmts {
-            self.emit_stmt(stmt_id, level);
+    fn emit_block(&mut self, instrs: &[IrInstr], level: usize) {
+        for instr in instrs {
+            self.emit_instr(instr, level);
         }
     }
 
-    fn emit_stmt(&mut self, stmt_id: StmtId, level: usize) {
-        let stmt = self.checked.program.stmt(stmt_id).clone();
-        match stmt.kind {
-            StmtKind::Decl { name, value, .. } => {
-                let ty = self.expr_type(value);
+    fn emit_instr(&mut self, instr: &IrInstr, level: usize) {
+        match instr {
+            IrInstr::AssignTemp { dst, ty, op } => {
+                self.temp_types.insert(*dst, *ty);
+                self.emit_assign_temp(*dst, *ty, op, level);
+            }
+
+            IrInstr::DeclVar { name, ty, val, .. } => {
+                let c_name = self.declare_c_var(name, *ty);
+                let val_c = self.val_to_c(val);
                 match ty {
                     Type::Text => {
-                        self.mark_declared(name, Type::Text);
-                        let tmp = self.emit_text_to_c_expr(value, level);
                         self.indent(level);
-                        let _ = writeln!(self.out, "CHANT_UNUSED char v_{name}[1024] = \"\";");
+                        let _ = writeln!(self.out, "CHANT_UNUSED char {c_name}[1024] = \"\";");
                         self.indent(level);
                         let _ = writeln!(
                             self.out,
-                            "snprintf(v_{name}, sizeof(v_{name}), \"%s\", {tmp});"
+                            "snprintf({c_name}, sizeof({c_name}), \"%s\", {val_c});"
                         );
                     }
                     Type::Number => {
-                        self.mark_declared(name, Type::Number);
-                        let c_expr = self.emit_scalar_expr(value, level);
                         self.indent(level);
-                        let _ = writeln!(self.out, "CHANT_UNUSED double v_{name} = {c_expr};");
+                        let _ = writeln!(self.out, "CHANT_UNUSED double {c_name} = {val_c};");
                     }
                     Type::Flag => {
-                        self.mark_declared(name, Type::Flag);
-                        let c_expr = self.emit_scalar_expr(value, level);
                         self.indent(level);
-                        let _ = writeln!(self.out, "CHANT_UNUSED bool v_{name} = {c_expr};");
+                        let _ = writeln!(self.out, "CHANT_UNUSED bool {c_name} = {val_c};");
                     }
-                    Type::List(_) => {
-                        let elem = self.resolved_decl_list_elem(name, ty);
-                        self.mark_declared(name, Type::List(Some(elem)));
-                        let list_var = format!("v_{name}");
-                        self.emit_list_decl(value, &list_var, elem, level);
+                    Type::List(elem_opt) => {
+                        let elem = elem_opt.unwrap_or(ElemType::Text);
+                        let c_ty = c_list_type(elem);
+                        self.indent(level);
+                        let _ = writeln!(self.out, "CHANT_UNUSED {c_ty} {c_name} = {val_c};");
                     }
                 }
             }
 
-            StmtKind::Assign {
-                name, op, value, ..
-            } => match op {
-                AssignOp::Inc => {
-                    self.indent(level);
-                    let _ = writeln!(self.out, "v_{name} += 1.0;");
-                }
-                AssignOp::AddAssign => {
-                    let val = value.expect("AddAssign has value");
-                    let c_expr = self.emit_scalar_expr(val, level);
-                    self.indent(level);
-                    let _ = writeln!(self.out, "v_{name} += {c_expr};");
-                }
-                AssignOp::Set => {
-                    let val = value.expect("Set has value");
-                    match self.expr_type(val) {
-                        Type::Text => {
-                            let tmp = self.emit_text_to_c_expr(val, level);
-                            self.indent(level);
-                            let _ = writeln!(
-                                self.out,
-                                "snprintf(v_{name}, sizeof(v_{name}), \"%s\", {tmp});"
-                            );
-                        }
-                        Type::Number | Type::Flag => {
-                            let c_expr = self.emit_scalar_expr(val, level);
-                            self.indent(level);
-                            let _ = writeln!(self.out, "v_{name} = {c_expr};");
-                        }
-                        Type::List(_) => {
-                            let elem = self.resolved_decl_list_elem(name, self.lookup_var_type(name));
-                            let tmp_list = self.next_tmp(name);
-                            self.emit_list_decl(val, &tmp_list, elem, level);
-                            self.indent(level);
-                            let _ = writeln!(self.out, "v_{name} = {tmp_list};");
+            IrInstr::AssignVar { name, ty, op, val } => {
+                let c_name = self.lookup_c_var(name);
+                match op {
+                    AssignOp::Inc => {
+                        self.indent(level);
+                        let _ = writeln!(self.out, "{c_name} += 1.0;");
+                    }
+                    AssignOp::AddAssign => {
+                        let val_c = self.val_to_c(val.as_ref().expect("AddAssign value"));
+                        self.indent(level);
+                        let _ = writeln!(self.out, "{c_name} += {val_c};");
+                    }
+                    AssignOp::Set => {
+                        let val_c = self.val_to_c(val.as_ref().expect("Set value"));
+                        self.indent(level);
+                        match ty {
+                            Type::Text => {
+                                let _ = writeln!(
+                                    self.out,
+                                    "snprintf({c_name}, sizeof({c_name}), \"%s\", {val_c});"
+                                );
+                            }
+                            _ => {
+                                let _ = writeln!(self.out, "{c_name} = {val_c};");
+                            }
                         }
                     }
                 }
-            },
+            }
 
-            StmtKind::Ask {
+            IrInstr::Ask {
                 prompt,
                 target,
                 guard,
                 ..
             } => {
-                let prompt_c = self.emit_text_to_c_expr(prompt, level);
-                if !self.is_declared(target) {
-                    self.mark_declared(target, Type::Text);
-                    self.indent(level);
-                    let _ = writeln!(self.out, "char v_{target}[1024] = \"\";");
-                }
+                let prompt_c = self.val_to_c(prompt);
+                let c_target = self.ensure_target_var(target, Type::Text, 1024, level);
                 let ok_var = self.next_tmp("ok");
                 self.indent(level);
                 let _ = writeln!(
                     self.out,
-                    "int {ok_var} = chant_ask({prompt_c}, v_{target}, sizeof(v_{target}));"
+                    "int {ok_var} = chant_ask({prompt_c}, {c_target}, sizeof({c_target}));"
                 );
-                if let Some(g) = guard {
-                    self.emit_guard(&ok_var, &g, level);
-                }
+                self.emit_guard(&ok_var, guard, level);
             }
 
-            StmtKind::ToNumber {
+            IrInstr::ToNumber {
                 source,
                 target,
                 guard,
                 ..
             } => {
-                if !self.is_declared(target) {
-                    self.mark_declared(target, Type::Number);
-                    self.indent(level);
-                    let _ = writeln!(self.out, "double v_{target} = 0.0;");
-                }
+                let src_c = self.val_to_c(source);
+                let c_target = self.ensure_target_var(target, Type::Number, 0, level);
                 let ok_var = self.next_tmp("ok");
                 self.indent(level);
                 let _ = writeln!(
                     self.out,
-                    "int {ok_var} = chant_to_number(v_{source}, &v_{target});"
+                    "int {ok_var} = chant_to_number({src_c}, &{c_target});"
                 );
-                if let Some(g) = guard {
-                    self.emit_guard(&ok_var, &g, level);
-                }
+                self.emit_guard(&ok_var, guard, level);
             }
 
-            StmtKind::Show { value } => match self.expr_type(value) {
-                Type::Text => {
-                    let expr = self.checked.program.expr(value).clone();
-                    if let ExprKind::Str { raw, parts } = expr.kind {
-                        if parts.iter().any(|p| matches!(p, InterpPart::Var(_, _))) {
-                            let (fmt_str, args) = self.build_interp_fmt(&parts);
-                            self.indent(level);
+            IrInstr::Show { val, ty } => {
+                if let IrValue::Temp(id) = val {
+                    if let Some(parts) = self.deferred_interp.remove(id) {
+                        let (fmt_str, args) = self.build_interp_fmt(&parts);
+                        self.indent(level);
+                        if args.is_empty() {
+                            let _ = writeln!(self.out, "printf(\"{fmt_str}\\n\");");
+                        } else {
                             let _ = writeln!(
                                 self.out,
                                 "printf(\"{fmt_str}\\n\", {});",
                                 args.join(", ")
                             );
-                        } else {
-                            self.indent(level);
-                            let _ = writeln!(self.out, "printf(\"%s\\n\", \"{}\");", escape_c_str(raw));
                         }
-                    } else {
-                        let c_expr = self.emit_text_to_c_expr(value, level);
-                        self.indent(level);
-                        let _ = writeln!(self.out, "printf(\"%s\\n\", {c_expr});");
+                        return;
                     }
                 }
-                Type::Number => {
-                    let c_expr = self.emit_scalar_expr(value, level);
-                    self.indent(level);
-                    let _ = writeln!(self.out, "printf(\"%s\\n\", chant_fmt_num({c_expr}));");
-                }
-                Type::Flag => {
-                    let c_expr = self.emit_scalar_expr(value, level);
-                    self.indent(level);
-                    let _ = writeln!(
-                        self.out,
-                        "printf(\"%s\\n\", ({c_expr}) ? \"true\" : \"false\");"
-                    );
-                }
-                Type::List(elem_opt) => {
-                    let elem = self.resolve_expr_list_elem(value, elem_opt);
-                    let list_c = self.emit_list_expr_or_tmp(value, elem, level);
-                    let fmt_fn = match elem {
-                        ElemType::Text => "chant_fmt_text_list",
-                        ElemType::Number => "chant_fmt_num_list",
-                        ElemType::Flag => "chant_fmt_flag_list",
-                    };
-                    self.indent(level);
-                    let _ = writeln!(self.out, "printf(\"%s\\n\", {fmt_fn}({list_c}));");
-                }
-            },
-
-            StmtKind::Calc { expr, target, .. } => {
-                let c_expr = self.emit_scalar_expr(expr, level);
-                if !self.is_declared(target) {
-                    self.mark_declared(target, Type::Number);
-                    self.indent(level);
-                    let _ = writeln!(self.out, "double v_{target} = {c_expr};");
-                } else {
-                    self.indent(level);
-                    let _ = writeln!(self.out, "v_{target} = {c_expr};");
+                let val_c = self.val_to_c(val);
+                self.indent(level);
+                match ty {
+                    Type::Text => {
+                        let _ = writeln!(self.out, "printf(\"%s\\n\", {val_c});");
+                    }
+                    Type::Number => {
+                        let _ = writeln!(self.out, "printf(\"%s\\n\", chant_fmt_num({val_c}));");
+                    }
+                    Type::Flag => {
+                        let _ = writeln!(
+                            self.out,
+                            "printf(\"%s\\n\", ({val_c}) ? \"true\" : \"false\");"
+                        );
+                    }
+                    Type::List(elem_opt) => {
+                        let fmt_fn = match elem_opt {
+                            Some(ElemType::Number) => "chant_fmt_num_list",
+                            Some(ElemType::Flag) => "chant_fmt_flag_list",
+                            _ => "chant_fmt_text_list",
+                        };
+                        let _ = writeln!(self.out, "printf(\"%s\\n\", {fmt_fn}({val_c}));");
+                    }
                 }
             }
 
-            StmtKind::If {
+            IrInstr::If {
                 cond,
                 then_body,
                 else_body,
-                ..
             } => {
-                let cond_c = self.emit_scalar_expr(cond, level);
+                let cond_c = self.val_to_c(cond);
                 self.indent(level);
                 let _ = writeln!(self.out, "if ({cond_c}) {{");
                 self.push_scope();
-                self.emit_block(&then_body, level + 1);
+                self.emit_block(then_body, level + 1);
                 self.pop_scope();
-                if let Some(else_stmts) = else_body {
+                if !else_body.is_empty() {
                     self.indent(level);
                     self.out.push_str("} else {\n");
                     self.push_scope();
-                    self.emit_block(&else_stmts, level + 1);
+                    self.emit_block(else_body, level + 1);
                     self.pop_scope();
                 }
                 self.indent(level);
                 self.out.push_str("}\n");
             }
 
-            StmtKind::Stop { message } => {
-                let msg_c = self.emit_text_to_c_expr(message, level);
-                self.indent(level);
-                let _ = writeln!(self.out, "chant_stop({msg_c});");
-            }
-
-            StmtKind::Break => {
-                self.indent(level);
-                self.out.push_str("break;\n");
-            }
-
-            StmtKind::Skip => {
-                self.indent(level);
-                self.out.push_str("continue;\n");
-            }
-
-            StmtKind::Add { value, list, .. } => {
-                let elem = match self.lookup_var_type(list) {
-                    Type::List(Some(et)) => et,
-                    _ => ElemType::from_type(self.expr_type(value)).unwrap_or(ElemType::Text),
-                };
-                match elem {
-                    ElemType::Text => {
-                        let val_c = self.emit_text_to_c_expr(value, level);
-                        self.indent(level);
-                        let _ = writeln!(self.out, "chant_text_list_add(v_{list}, {val_c});");
-                    }
-                    ElemType::Number => {
-                        let val_c = self.emit_scalar_expr(value, level);
-                        self.indent(level);
-                        let _ = writeln!(self.out, "chant_num_list_add(v_{list}, {val_c});");
-                    }
-                    ElemType::Flag => {
-                        let val_c = self.emit_scalar_expr(value, level);
-                        self.indent(level);
-                        let _ = writeln!(self.out, "chant_flag_list_add(v_{list}, {val_c});");
-                    }
-                }
-            }
-
-            StmtKind::Remove { value, list, .. } => {
-                let elem = match self.lookup_var_type(list) {
-                    Type::List(Some(et)) => et,
-                    _ => ElemType::from_type(self.expr_type(value)).unwrap_or(ElemType::Text),
-                };
-                match elem {
-                    ElemType::Text => {
-                        let val_c = self.emit_text_to_c_expr(value, level);
-                        self.indent(level);
-                        let _ = writeln!(self.out, "chant_text_list_remove(v_{list}, {val_c});");
-                    }
-                    ElemType::Number => {
-                        let val_c = self.emit_scalar_expr(value, level);
-                        self.indent(level);
-                        let _ = writeln!(self.out, "chant_num_list_remove(v_{list}, {val_c});");
-                    }
-                    ElemType::Flag => {
-                        let val_c = self.emit_scalar_expr(value, level);
-                        self.indent(level);
-                        let _ = writeln!(self.out, "chant_flag_list_remove(v_{list}, {val_c});");
-                    }
-                }
-            }
-
-            StmtKind::Each {
-                item, list, body, ..
+            IrInstr::Each {
+                item,
+                item_ty,
+                list,
+                body,
             } => {
-                let (list_c, elem) = if list == "args" && !self.is_declared("args") {
-                    ("chant_cli_args".to_string(), ElemType::Text)
-                } else {
-                    let elem = match self.lookup_var_type(list) {
-                        Type::List(Some(et)) => et,
-                        _ => ElemType::Text,
-                    };
-                    (format!("v_{list}"), elem)
-                };
+                let list_c = self.val_to_c(list);
                 let idx_var = self.next_tmp("i");
                 self.indent(level);
                 let _ = writeln!(
@@ -1315,188 +1502,378 @@ static void chant_flag_list_add(ChantFlagList l, bool v) {
                     "for (size_t {idx_var} = 0; {idx_var} < {list_c}->len; {idx_var}++) {{"
                 );
                 self.push_scope();
-                self.mark_declared(item, elem.to_type());
-                match elem {
-                    ElemType::Text => {
-                        self.indent(level + 1);
-                        let _ = writeln!(
-                            self.out,
-                            "CHANT_UNUSED const char *v_{item} = {list_c}->items[{idx_var}];"
-                        );
-                    }
-                    ElemType::Number => {
-                        self.indent(level + 1);
-                        let _ = writeln!(
-                            self.out,
-                            "CHANT_UNUSED double v_{item} = {list_c}->items[{idx_var}];"
-                        );
-                    }
-                    ElemType::Flag => {
-                        self.indent(level + 1);
-                        let _ = writeln!(
-                            self.out,
-                            "CHANT_UNUSED bool v_{item} = {list_c}->items[{idx_var}];"
-                        );
-                    }
-                }
-                self.emit_block(&body, level + 1);
+                let item_c = self.declare_c_var(item, item_ty.to_type());
+                let c_ty = match item_ty {
+                    ElemType::Text => "const char *",
+                    ElemType::Number => "double ",
+                    ElemType::Flag => "bool ",
+                };
+                self.indent(level + 1);
+                let _ = writeln!(
+                    self.out,
+                    "CHANT_UNUSED {c_ty}{item_c} = {list_c}->items[{idx_var}];"
+                );
+                self.emit_block(body, level + 1);
                 self.pop_scope();
                 self.indent(level);
                 self.out.push_str("}\n");
             }
 
-            StmtKind::Run {
+            IrInstr::Stop { message } => {
+                let msg_c = self.val_to_c(message);
+                self.indent(level);
+                let _ = writeln!(self.out, "chant_stop({msg_c});");
+            }
+
+            IrInstr::Break => {
+                self.indent(level);
+                self.out.push_str("break;\n");
+            }
+
+            IrInstr::Continue => {
+                self.indent(level);
+                self.out.push_str("continue;\n");
+            }
+
+            IrInstr::CallTask { name } => {
+                self.indent(level);
+                let _ = writeln!(self.out, "chant_task_{name}();");
+            }
+
+            IrInstr::ListAdd { list, elem_ty, val } => {
+                let list_c = self.lookup_c_var(list);
+                let val_c = self.val_to_c(val);
+                let add_fn = match elem_ty {
+                    ElemType::Text => "chant_text_list_add",
+                    ElemType::Number => "chant_num_list_add",
+                    ElemType::Flag => "chant_flag_list_add",
+                };
+                self.indent(level);
+                let _ = writeln!(self.out, "{add_fn}({list_c}, {val_c});");
+            }
+
+            IrInstr::ListRemove { list, elem_ty, val } => {
+                let list_c = self.lookup_c_var(list);
+                let val_c = self.val_to_c(val);
+                let rem_fn = match elem_ty {
+                    ElemType::Text => "chant_text_list_remove",
+                    ElemType::Number => "chant_num_list_remove",
+                    ElemType::Flag => "chant_flag_list_remove",
+                };
+                self.indent(level);
+                let _ = writeln!(self.out, "{rem_fn}({list_c}, {val_c});");
+            }
+
+            IrInstr::RunShell {
                 command,
                 target,
                 guard,
             } => {
-                let cmd_c = self.emit_text_to_c_expr(command, level);
+                let cmd_c = self.val_to_c(command);
                 let ok_var = self.next_tmp("ok");
                 if let Some((t_name, _)) = target {
-                    if !self.is_declared(t_name) {
-                        self.mark_declared(t_name, Type::Text);
-                        self.indent(level);
-                        let _ = writeln!(self.out, "CHANT_UNUSED char v_{t_name}[1024] = \"\";");
-                    }
+                    let t_c = self.ensure_target_var(t_name, Type::Text, 1024, level);
                     self.indent(level);
                     let _ = writeln!(
                         self.out,
-                        "int {ok_var} = chant_run({cmd_c}, v_{t_name}, sizeof(v_{t_name}));"
+                        "int {ok_var} = chant_run({cmd_c}, {t_c}, sizeof({t_c}));"
                     );
                 } else {
                     self.indent(level);
                     let _ = writeln!(self.out, "int {ok_var} = chant_run({cmd_c}, NULL, 0);");
                 }
-                if let Some(g) = guard {
-                    self.emit_guard(&ok_var, &g, level);
-                }
+                self.emit_guard(&ok_var, guard, level);
             }
 
-            StmtKind::RunExec { args, guard } => {
+            IrInstr::RunExec { args, guard } => {
                 let ok_var = self.next_tmp("ok");
-                if let ExprKind::List(items) = &self.checked.program.expr(args).kind.clone() {
-                    let mut c_elems = Vec::with_capacity(items.len() + 1);
-                    for &item_id in items {
-                        let s_c = self.emit_text_to_c_expr(item_id, level);
-                        c_elems.push(format!("(char *)({s_c})"));
+                if let IrValue::Temp(id) = args {
+                    if let Some(items) = self.deferred_make_lists.remove(id) {
+                        let mut c_elems: Vec<String> = items
+                            .iter()
+                            .map(|it| format!("(char *)({})", self.val_to_c(it)))
+                            .collect();
+                        c_elems.push("NULL".to_string());
+                        let argv_var = self.next_tmp("argv");
+                        self.indent(level);
+                        let _ = writeln!(
+                            self.out,
+                            "char *{argv_var}[] = {{ {} }};",
+                            c_elems.join(", ")
+                        );
+                        self.indent(level);
+                        let _ = writeln!(self.out, "int {ok_var} = chant_exec({argv_var});");
+                        self.emit_guard(&ok_var, guard, level);
+                        return;
                     }
-                    c_elems.push("NULL".to_string());
-                    let argv_var = self.next_tmp("argv");
-                    self.indent(level);
-                    let _ = writeln!(
-                        self.out,
-                        "char *{argv_var}[] = {{ {} }};",
-                        c_elems.join(", ")
-                    );
-                    self.indent(level);
-                    let _ = writeln!(self.out, "int {ok_var} = chant_exec({argv_var});");
-                } else {
-                    let list_c = self.emit_list_expr(args);
-                    self.indent(level);
-                    let _ = writeln!(self.out, "int {ok_var} = chant_exec_list({list_c});");
                 }
-                if let Some(g) = guard {
-                    self.emit_guard(&ok_var, &g, level);
-                }
+                let list_c = self.val_to_c(args);
+                self.indent(level);
+                let _ = writeln!(self.out, "int {ok_var} = chant_exec_list({list_c});");
+                self.emit_guard(&ok_var, guard, level);
             }
 
-            StmtKind::Read {
+            IrInstr::Read {
                 mode,
                 path,
                 target,
                 guard,
                 ..
             } => {
-                let path_c = self.emit_text_to_c_expr(path, level);
-                self.emit_io_or_capture(mode, true, &path_c, target, guard.as_ref(), level);
+                let path_c = self.val_to_c(path);
+                self.emit_io_or_capture(*mode, true, &path_c, target, guard, level);
             }
 
-            StmtKind::Write {
+            IrInstr::Write {
                 content,
                 path,
                 append,
                 guard,
             } => {
-                let content_c = self.emit_text_to_c_expr(content, level);
-                let path_c = self.emit_text_to_c_expr(path, level);
+                let content_c = self.val_to_c(content);
+                let path_c = self.val_to_c(path);
                 let ok_var = self.next_tmp("ok");
-                let append_flag = if append { 1 } else { 0 };
+                let append_flag = if *append { 1 } else { 0 };
                 self.indent(level);
                 let _ = writeln!(
                     self.out,
                     "int {ok_var} = chant_write_file({path_c}, {content_c}, {append_flag});"
                 );
-                if let Some(g) = guard {
-                    self.emit_guard(&ok_var, &g, level);
-                }
+                self.emit_guard(&ok_var, guard, level);
             }
 
-            StmtKind::Capture {
+            IrInstr::Capture {
                 mode,
                 command,
                 target,
                 guard,
                 ..
             } => {
-                let cmd_c = self.emit_text_to_c_expr(command, level);
-                self.emit_io_or_capture(mode, false, &cmd_c, target, guard.as_ref(), level);
+                let cmd_c = self.val_to_c(command);
+                self.emit_io_or_capture(*mode, false, &cmd_c, target, guard, level);
             }
 
-            StmtKind::Arg {
+            IrInstr::Arg {
                 index,
                 target,
                 guard,
                 ..
             } => {
-                let idx_c = self.emit_scalar_expr(index, level);
-                if !self.is_declared(target) {
-                    self.mark_declared(target, Type::Text);
-                    self.indent(level);
-                    let _ = writeln!(self.out, "CHANT_UNUSED char v_{target}[1024] = \"\";");
-                }
+                let idx_c = self.val_to_c(index);
+                let c_target = self.ensure_target_var(target, Type::Text, 1024, level);
                 let ok_var = self.next_tmp("ok");
                 self.indent(level);
                 let _ = writeln!(
                     self.out,
-                    "int {ok_var} = chant_arg({idx_c}, v_{target}, sizeof(v_{target}));"
+                    "int {ok_var} = chant_arg({idx_c}, {c_target}, sizeof({c_target}));"
                 );
-                if let Some(g) = guard {
-                    self.emit_guard(&ok_var, &g, level);
-                }
+                self.emit_guard(&ok_var, guard, level);
             }
 
-            StmtKind::Env {
+            IrInstr::Env {
                 name,
                 target,
                 guard,
                 ..
             } => {
-                let name_c = self.emit_text_to_c_expr(name, level);
-                if !self.is_declared(target) {
-                    self.mark_declared(target, Type::Text);
-                    self.indent(level);
-                    let _ = writeln!(self.out, "CHANT_UNUSED char v_{target}[1024] = \"\";");
-                }
+                let name_c = self.val_to_c(name);
+                let c_target = self.ensure_target_var(target, Type::Text, 1024, level);
                 let ok_var = self.next_tmp("ok");
                 self.indent(level);
                 let _ = writeln!(
                     self.out,
-                    "int {ok_var} = chant_env({name_c}, v_{target}, sizeof(v_{target}));"
+                    "int {ok_var} = chant_env({name_c}, {c_target}, sizeof({c_target}));"
                 );
-                if let Some(g) = guard {
-                    self.emit_guard(&ok_var, &g, level);
-                }
-            }
-
-            StmtKind::Task { .. } => {
-                // Emitted at file scope before `main`.
-            }
-
-            StmtKind::Do { name, .. } => {
-                self.indent(level);
-                let _ = writeln!(self.out, "chant_task_{name}();");
+                self.emit_guard(&ok_var, guard, level);
             }
         }
+    }
+
+    fn ensure_target_var(&mut self, target: &str, ty: Type, buf_len: usize, level: usize) -> String {
+        if let Some((existing, _)) = self.lookup_var(target) {
+            return existing;
+        }
+        let c_name = self.declare_c_var(target, ty);
+        self.indent(level);
+        match ty {
+            Type::Text => {
+                let _ = writeln!(self.out, "CHANT_UNUSED char {c_name}[{buf_len}] = \"\";");
+            }
+            Type::Number => {
+                let _ = writeln!(self.out, "CHANT_UNUSED double {c_name} = 0.0;");
+            }
+            Type::Flag => {
+                let _ = writeln!(self.out, "CHANT_UNUSED bool {c_name} = false;");
+            }
+            Type::List(_) => {
+                let _ = writeln!(
+                    self.out,
+                    "CHANT_UNUSED ChantTextList {c_name} = chant_text_list_new();"
+                );
+            }
+        }
+        c_name
+    }
+
+    fn emit_assign_temp(&mut self, dst: u32, ty: Type, op: &IrOp, level: usize) {
+        if let IrOp::MakeList { elem, items } = op {
+            if self.inline_exec_lists.contains(&dst) {
+                self.deferred_make_lists.insert(dst, items.clone());
+                return;
+            }
+            let et = elem.unwrap_or(ElemType::Text);
+            let c_ty = c_list_type(et);
+            let new_fn = match et {
+                ElemType::Text => "chant_text_list_new",
+                ElemType::Number => "chant_num_list_new",
+                ElemType::Flag => "chant_flag_list_new",
+            };
+            let add_fn = match et {
+                ElemType::Text => "chant_text_list_add",
+                ElemType::Number => "chant_num_list_add",
+                ElemType::Flag => "chant_flag_list_add",
+            };
+            self.indent(level);
+            let _ = writeln!(self.out, "CHANT_UNUSED {c_ty} _t{dst} = {new_fn}();");
+            for item in items {
+                let it_c = self.val_to_c(item);
+                self.indent(level);
+                let _ = writeln!(self.out, "{add_fn}(_t{dst}, {it_c});");
+            }
+            return;
+        }
+
+        if let IrOp::Interpolate { parts } = op {
+            if self.inline_show_interp.contains(&dst) {
+                self.deferred_interp.insert(dst, parts.clone());
+                return;
+            }
+            let (fmt_str, args) = self.build_interp_fmt(parts);
+            self.indent(level);
+            if args.is_empty() {
+                let _ = writeln!(
+                    self.out,
+                    "CHANT_UNUSED char _t{dst}[8192]; snprintf(_t{dst}, sizeof(_t{dst}), \"{fmt_str}\");"
+                );
+            } else {
+                let _ = writeln!(
+                    self.out,
+                    "CHANT_UNUSED char _t{dst}[8192]; snprintf(_t{dst}, sizeof(_t{dst}), \"{fmt_str}\", {});",
+                    args.join(", ")
+                );
+            }
+            return;
+        }
+
+        let expr_c = match op {
+            IrOp::Value(v) => self.val_to_c(v),
+            IrOp::Unary { op: u_op, val } => {
+                let v_c = self.val_to_c(val);
+                match u_op {
+                    UnaryOp::Neg => format!("(-({v_c}))"),
+                    UnaryOp::Not => format!("(!({v_c}))"),
+                    UnaryOp::Trim => format!("chant_trim({v_c})"),
+                }
+            }
+            IrOp::Binary { op: b_op, lhs, rhs } => self.emit_binary_c(*b_op, lhs, rhs),
+            IrOp::IsEmpty { val, ty: inner_ty } => {
+                let v_c = self.val_to_c(val);
+                match inner_ty {
+                    Type::Text => format!("({v_c}[0] == '\\0')"),
+                    Type::List(_) => format!("({v_c}->len == 0)"),
+                    _ => "false".to_string(),
+                }
+            }
+            IrOp::IsNotEmpty { val, ty: inner_ty } => {
+                let v_c = self.val_to_c(val);
+                match inner_ty {
+                    Type::Text => format!("({v_c}[0] != '\\0')"),
+                    Type::List(_) => format!("({v_c}->len > 0)"),
+                    _ => "false".to_string(),
+                }
+            }
+            IrOp::CountOf { val, .. } => {
+                let v_c = self.val_to_c(val);
+                format!("((double)({v_c}->len))")
+            }
+            IrOp::Exists(val) => {
+                let v_c = self.val_to_c(val);
+                format!("(access({v_c}, F_OK) == 0)")
+            }
+            IrOp::NotExists(val) => {
+                let v_c = self.val_to_c(val);
+                format!("(access({v_c}, F_OK) != 0)")
+            }
+            IrOp::Interpolate { .. } | IrOp::MakeList { .. } => unreachable!(),
+        };
+
+        let c_ty = match ty {
+            Type::Text => "const char *",
+            Type::Number => "double ",
+            Type::Flag => "bool ",
+            Type::List(et) => match et.unwrap_or(ElemType::Text) {
+                ElemType::Text => "ChantTextList ",
+                ElemType::Number => "ChantNumList ",
+                ElemType::Flag => "ChantFlagList ",
+            },
+        };
+        self.indent(level);
+        let _ = writeln!(self.out, "CHANT_UNUSED {c_ty}_t{dst} = {expr_c};");
+    }
+
+    fn emit_binary_c(&self, op: BinOp, lhs: &IrValue, rhs: &IrValue) -> String {
+        let l_c = self.val_to_c(lhs);
+        let r_c = self.val_to_c(rhs);
+        match op {
+            BinOp::Contains => format!("chant_contains({l_c}, {r_c})"),
+            BinOp::StartsWith => format!("chant_starts_with({l_c}, {r_c})"),
+            BinOp::EndsWith => format!("chant_ends_with({l_c}, {r_c})"),
+            BinOp::Eq | BinOp::Ne | BinOp::Is if self.val_type(lhs) == Type::Text => {
+                let cmp = if op == BinOp::Ne { "!= 0" } else { "== 0" };
+                format!("(strcmp({l_c}, {r_c}) {cmp})")
+            }
+            BinOp::Add => format!("({l_c} + {r_c})"),
+            BinOp::Sub => format!("({l_c} - {r_c})"),
+            BinOp::Mul => format!("({l_c} * {r_c})"),
+            BinOp::Div => format!("({l_c} / {r_c})"),
+            BinOp::Mod => format!("((double)((long long){l_c} % (long long){r_c}))"),
+            BinOp::Eq | BinOp::Is => format!("({l_c} == {r_c})"),
+            BinOp::Ne => format!("({l_c} != {r_c})"),
+            BinOp::Lt => format!("({l_c} < {r_c})"),
+            BinOp::Le => format!("({l_c} <= {r_c})"),
+            BinOp::Gt => format!("({l_c} > {r_c})"),
+            BinOp::Ge => format!("({l_c} >= {r_c})"),
+            BinOp::And => format!("({l_c} && {r_c})"),
+            BinOp::Or => format!("({l_c} || {r_c})"),
+        }
+    }
+
+    fn build_interp_fmt(&self, parts: &[IrInterpPart]) -> (String, Vec<String>) {
+        let mut fmt_str = String::new();
+        let mut args = Vec::new();
+        for part in parts {
+            match part {
+                IrInterpPart::Lit(lit) => fmt_str.push_str(&escape_c_fmt(lit)),
+                IrInterpPart::Val { val, ty } => {
+                    fmt_str.push_str("%s");
+                    let val_c = self.val_to_c(val);
+                    match ty {
+                        Type::Text => args.push(val_c),
+                        Type::Number => args.push(format!("chant_fmt_num({val_c})")),
+                        Type::Flag => args.push(format!("({val_c} ? \"true\" : \"false\")")),
+                        Type::List(elem_opt) => {
+                            let fmt_fn = match elem_opt {
+                                Some(ElemType::Number) => "chant_fmt_num_list",
+                                Some(ElemType::Flag) => "chant_fmt_flag_list",
+                                _ => "chant_fmt_text_list",
+                            };
+                            args.push(format!("{fmt_fn}({val_c})"));
+                        }
+                    }
+                }
+            }
+        }
+        (fmt_str, args)
     }
 
     fn emit_io_or_capture(
@@ -1504,18 +1881,14 @@ static void chant_flag_list_add(ChantFlagList l, bool v) {
         mode: ReadMode,
         is_file: bool,
         src_c: &str,
-        target: &'src str,
-        guard: Option<&Guard>,
+        target: &str,
+        guard: &IrGuard,
         level: usize,
     ) {
         let ok_var = self.next_tmp("ok");
         match mode {
             ReadMode::Text => {
-                if !self.is_declared(target) {
-                    self.mark_declared(target, Type::Text);
-                    self.indent(level);
-                    let _ = writeln!(self.out, "CHANT_UNUSED char v_{target}[4096] = \"\";");
-                }
+                let c_target = self.ensure_target_var(target, Type::Text, 4096, level);
                 let fn_name = if is_file {
                     "chant_read_text"
                 } else {
@@ -1524,48 +1897,36 @@ static void chant_flag_list_add(ChantFlagList l, bool v) {
                 self.indent(level);
                 let _ = writeln!(
                     self.out,
-                    "int {ok_var} = {fn_name}({src_c}, v_{target}, sizeof(v_{target}));"
+                    "int {ok_var} = {fn_name}({src_c}, {c_target}, sizeof({c_target}));"
                 );
             }
             ReadMode::Lines => {
-                if !self.is_declared(target) {
-                    self.mark_declared(target, Type::List(Some(ElemType::Text)));
-                    self.indent(level);
-                    let _ = writeln!(
-                        self.out,
-                        "CHANT_UNUSED ChantTextList v_{target} = chant_text_list_new();"
-                    );
-                }
+                let c_target =
+                    self.ensure_target_var(target, Type::List(Some(ElemType::Text)), 0, level);
                 let fn_name = if is_file {
                     "chant_read_lines"
                 } else {
                     "chant_capture_lines"
                 };
                 self.indent(level);
-                let _ = writeln!(self.out, "int {ok_var} = {fn_name}({src_c}, v_{target});");
+                let _ = writeln!(self.out, "int {ok_var} = {fn_name}({src_c}, {c_target});");
             }
         }
-        if let Some(g) = guard {
-            self.emit_guard(&ok_var, g, level);
-        }
+        self.emit_guard(&ok_var, guard, level);
     }
 
-    fn emit_guard(&mut self, ok_var: &str, guard: &Guard, level: usize) {
+    fn emit_guard(&mut self, ok_var: &str, guard: &IrGuard, level: usize) {
         match guard {
-            Guard::Stop { message, .. } => {
+            IrGuard::Stop { message } => {
+                let msg_c = self.val_to_c(message);
                 self.indent(level);
-                let _ = writeln!(self.out, "if (!{ok_var}) {{");
-                let msg_c = self.emit_text_to_c_expr(*message, level + 1);
-                self.indent(level + 1);
-                let _ = writeln!(self.out, "chant_stop({msg_c});");
-                self.indent(level);
-                self.out.push_str("}\n");
+                let _ = writeln!(self.out, "if (!{ok_var}) {{ chant_stop({msg_c}); }}");
             }
-            Guard::Skip { .. } => {
+            IrGuard::Skip => {
                 self.indent(level);
                 let _ = writeln!(self.out, "(void){ok_var}; /* or skip */");
             }
-            Guard::Block { body, .. } => {
+            IrGuard::Block(body) => {
                 self.indent(level);
                 let _ = writeln!(self.out, "if (!{ok_var}) {{");
                 self.push_scope();
@@ -1576,242 +1937,38 @@ static void chant_flag_list_add(ChantFlagList l, bool v) {
             }
         }
     }
+}
 
-    fn resolve_expr_list_elem(&self, expr_id: ExprId, elem_opt: Option<ElemType>) -> ElemType {
-        if let Some(et) = elem_opt {
-            return et;
-        }
-        if let ExprKind::Var(name) = self.checked.program.expr(expr_id).kind {
-            if let Type::List(Some(et)) = self.lookup_var_type(name) {
-                return et;
-            }
-        }
-        ElemType::Text
+fn c_list_type(elem: ElemType) -> &'static str {
+    match elem {
+        ElemType::Text => "ChantTextList",
+        ElemType::Number => "ChantNumList",
+        ElemType::Flag => "ChantFlagList",
     }
+}
 
-    fn emit_list_decl(
-        &mut self,
-        expr_id: ExprId,
-        c_var: &str,
-        elem: ElemType,
-        level: usize,
-    ) {
-        let (c_ty, new_fn, add_fn) = match elem {
-            ElemType::Text => ("ChantTextList", "chant_text_list_new", "chant_text_list_add"),
-            ElemType::Number => ("ChantNumList", "chant_num_list_new", "chant_num_list_add"),
-            ElemType::Flag => ("ChantFlagList", "chant_flag_list_new", "chant_flag_list_add"),
-        };
-
-        let expr = self.checked.program.expr(expr_id).clone();
-        match expr.kind {
-            ExprKind::Var(other) => {
-                self.indent(level);
-                let _ = writeln!(self.out, "CHANT_UNUSED {c_ty} {c_var} = v_{other};");
-            }
-            ExprKind::List(items) => {
-                self.indent(level);
-                let _ = writeln!(self.out, "CHANT_UNUSED {c_ty} {c_var} = {new_fn}();");
-                for item_id in items {
-                    let val_c = match elem {
-                        ElemType::Text => self.emit_text_to_c_expr(item_id, level),
-                        ElemType::Number | ElemType::Flag => self.emit_scalar_expr(item_id, level),
-                    };
-                    self.indent(level);
-                    let _ = writeln!(self.out, "{add_fn}({c_var}, {val_c});");
-                }
-            }
-            _ => {
-                self.indent(level);
-                let _ = writeln!(self.out, "CHANT_UNUSED {c_ty} {c_var} = {new_fn}();");
-            }
-        }
+fn format_c_num(v: f64) -> String {
+    let n = normalize_zero(v);
+    if !n.is_finite() {
+        return "0.0".to_string();
     }
-
-    fn emit_list_expr_or_tmp(
-        &mut self,
-        expr_id: ExprId,
-        elem: ElemType,
-        level: usize,
-    ) -> String {
-        match self.checked.program.expr(expr_id).kind {
-            ExprKind::Var(name) => format!("v_{name}"),
-            ExprKind::Args => "chant_cli_args".to_string(),
-            _ => {
-                let tmp = self.next_tmp("list");
-                self.emit_list_decl(expr_id, &tmp, elem, level);
-                tmp
-            }
-        }
-    }
-
-    fn emit_list_expr(&self, expr_id: ExprId) -> String {
-        match &self.checked.program.expr(expr_id).kind {
-            ExprKind::Var(name) => format!("v_{name}"),
-            ExprKind::Args => "chant_cli_args".to_string(),
-            _ => "NULL".to_string(),
-        }
-    }
-
-    fn emit_text_to_c_expr(&mut self, expr_id: ExprId, level: usize) -> String {
-        let expr = self.checked.program.expr(expr_id).clone();
-        match expr.kind {
-            ExprKind::Var(name) => format!("v_{name}"),
-            ExprKind::Unary {
-                op: UnaryOp::Trim,
-                expr: inner,
-            } => {
-                let inner_c = self.emit_text_to_c_expr(inner, level);
-                format!("chant_trim({inner_c})")
-            }
-            ExprKind::Str { raw, parts } => {
-                let has_vars = parts.iter().any(|p| matches!(p, InterpPart::Var(_, _)));
-                if !has_vars {
-                    return format!("\"{}\"", escape_c_str(raw));
-                }
-                let buf = self.next_tmp("str");
-                let (fmt_str, args) = self.build_interp_fmt(&parts);
-                self.indent(level);
-                let _ = writeln!(
-                    self.out,
-                    "char {buf}[4096]; snprintf({buf}, sizeof({buf}), \"{fmt_str}\", {});",
-                    args.join(", ")
-                );
-                buf
-            }
-            _ => "\"\"".to_string(),
-        }
-    }
-
-    fn build_interp_fmt(&self, parts: &[InterpPart<'src>]) -> (String, Vec<String>) {
-        let mut fmt_str = String::new();
-        let mut args = Vec::new();
-        for part in parts {
-            match part {
-                InterpPart::Lit(lit) => {
-                    fmt_str.push_str(&escape_c_fmt(lit));
-                }
-                InterpPart::Var(var_name, _) => {
-                    fmt_str.push_str("%s");
-                    let var_ty = self.lookup_var_type(var_name);
-                    match var_ty {
-                        Type::Text => args.push(format!("v_{var_name}")),
-                        Type::Number => args.push(format!("chant_fmt_num(v_{var_name})")),
-                        Type::Flag => {
-                            args.push(format!("(v_{var_name} ? \"true\" : \"false\")"))
-                        }
-                        Type::List(elem_opt) => {
-                            let fmt_fn = match elem_opt {
-                                Some(ElemType::Number) => "chant_fmt_num_list",
-                                Some(ElemType::Flag) => "chant_fmt_flag_list",
-                                _ => "chant_fmt_text_list",
-                            };
-                            args.push(format!("{fmt_fn}(v_{var_name})"));
-                        }
-                    }
-                }
-            }
-        }
-        (fmt_str, args)
-    }
-
-    fn emit_scalar_expr(&mut self, expr_id: ExprId, level: usize) -> String {
-        let expr = self.checked.program.expr(expr_id).clone();
-        match expr.kind {
-            ExprKind::Num { raw, .. } => {
-                if raw.contains('.') {
-                    raw.to_string()
-                } else {
-                    format!("{raw}.0")
-                }
-            }
-            ExprKind::Bool(b) => (if b { "true" } else { "false" }).to_string(),
-            ExprKind::Var(name) => format!("v_{name}"),
-            ExprKind::Args => "chant_cli_args".to_string(),
-            ExprKind::Str { .. } => self.emit_text_to_c_expr(expr_id, level),
-            ExprKind::Unary { op, expr: inner } => match op {
-                UnaryOp::Trim => self.emit_text_to_c_expr(expr_id, level),
-                UnaryOp::Neg => format!("(-({}))", self.emit_scalar_expr(inner, level)),
-                UnaryOp::Not => format!("(!({}))", self.emit_scalar_expr(inner, level)),
-            },
-            ExprKind::IsEmpty(inner) => match self.expr_type(inner) {
-                Type::Text => format!("({}[0] == '\\0')", self.emit_text_to_c_expr(inner, level)),
-                Type::List(_) => format!("({}->len == 0)", self.emit_list_expr(inner)),
-                _ => "false".to_string(),
-            },
-            ExprKind::IsNotEmpty(inner) => match self.expr_type(inner) {
-                Type::Text => format!("({}[0] != '\\0')", self.emit_text_to_c_expr(inner, level)),
-                Type::List(_) => format!("({}->len > 0)", self.emit_list_expr(inner)),
-                _ => "false".to_string(),
-            },
-            ExprKind::CountOf(inner) => {
-                format!("((double)({}->len))", self.emit_list_expr(inner))
-            }
-            ExprKind::Exists(inner) => {
-                let p_c = self.emit_text_to_c_expr(inner, level);
-                format!("(access({p_c}, F_OK) == 0)")
-            }
-            ExprKind::NotExists(inner) => {
-                let p_c = self.emit_text_to_c_expr(inner, level);
-                format!("(access({p_c}, F_OK) != 0)")
-            }
-            ExprKind::Binary { op, lhs, rhs } => {
-                let lty = self.expr_type(lhs);
-                if matches!(op, BinOp::Contains | BinOp::StartsWith | BinOp::EndsWith) {
-                    let l_c = self.emit_text_to_c_expr(lhs, level);
-                    let r_c = self.emit_text_to_c_expr(rhs, level);
-                    let fn_name = match op {
-                        BinOp::Contains => "chant_contains",
-                        BinOp::StartsWith => "chant_starts_with",
-                        BinOp::EndsWith => "chant_ends_with",
-                        _ => unreachable!(),
-                    };
-                    return format!("{fn_name}({l_c}, {r_c})");
-                }
-                if matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Is) && lty == Type::Text {
-                    let l_c = self.emit_text_to_c_expr(lhs, level);
-                    let r_c = self.emit_text_to_c_expr(rhs, level);
-                    let cmp = if op == BinOp::Ne { "!= 0" } else { "== 0" };
-                    return format!("(strcmp({l_c}, {r_c}) {cmp})");
-                }
-                let l_c = self.emit_scalar_expr(lhs, level);
-                let r_c = self.emit_scalar_expr(rhs, level);
-                match op {
-                    BinOp::Add => format!("({l_c} + {r_c})"),
-                    BinOp::Sub => format!("({l_c} - {r_c})"),
-                    BinOp::Mul => format!("({l_c} * {r_c})"),
-                    BinOp::Div => format!("({l_c} / {r_c})"),
-                    BinOp::Mod => format!("((double)((long long){l_c} % (long long){r_c}))"),
-                    BinOp::Eq | BinOp::Is => format!("({l_c} == {r_c})"),
-                    BinOp::Ne => format!("({l_c} != {r_c})"),
-                    BinOp::Lt => format!("({l_c} < {r_c})"),
-                    BinOp::Le => format!("({l_c} <= {r_c})"),
-                    BinOp::Gt => format!("({l_c} > {r_c})"),
-                    BinOp::Ge => format!("({l_c} >= {r_c})"),
-                    BinOp::And => format!("({l_c} && {r_c})"),
-                    BinOp::Or => format!("({l_c} || {r_c})"),
-                    BinOp::Contains | BinOp::StartsWith | BinOp::EndsWith => unreachable!(),
-                }
-            }
-            ExprKind::List(_) => "0".to_string(),
+    if n.fract() == 0.0 && n.abs() < 1e15 {
+        format!("{:.1}", n)
+    } else {
+        let s = format_chant_num(n);
+        if s.contains('.') || s.contains('e') {
+            s
+        } else {
+            format!("{s}.0")
         }
     }
 }
 
 fn escape_c_str(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
+    for c in s.chars() {
         match c {
-            '\\' => {
-                if let Some(&next) = chars.peek() {
-                    if matches!(next, '"' | '\\' | 'n' | 't' | 'r') {
-                        out.push('\\');
-                        out.push(chars.next().unwrap());
-                        continue;
-                    }
-                }
-                out.push_str("\\\\");
-            }
+            '\\' => out.push_str("\\\\"),
             '"' => out.push_str("\\\""),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
