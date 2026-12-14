@@ -62,7 +62,7 @@ fn print_usage() {
          \tcheck <file.chs>                       Validate syntax, types, and Mentor Guardrails\n\
          \tbuild <file.chs> [--static] [-o <out>] Compile to stripped native C99 binary (~14 KB)\n\
          \trun <file.chs> [--dry-run|--no-cache]  Run cached binary (or simulate safely)\n\
-         \tpeek <file.chs> --to rust              Show side-by-side idiomatic Rust equivalent\n\
+         \tpeek <file.chs> --to rust|ir [--raw]   Show side-by-side Rust or lowered/optimized IR\n\
          \tfmt [--check] <file.chs>...            Format .chs files to canonical 4-space style\n\
          \twatch <file.chs> [--run]               Re-check (or run) automatically on save\n\
          \tlsp                                    Start zero-dependency JSON-RPC LSP on stdio\n\n\
@@ -668,17 +668,22 @@ fn run_watch_action(path: &str, auto_run: bool, verbose: bool) {
 fn cmd_peek(args: &[String]) -> i32 {
     let mut file_path: Option<&str> = None;
     let mut target_lang: Option<&str> = None;
+    let mut raw_ir = false;
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--to" => {
                 if i + 1 >= args.len() {
-                    eprintln!("Expected language after `--to`.");
+                    eprintln!("Expected target (`rust` or `ir`) after `--to`.");
                     return 1;
                 }
                 target_lang = Some(&args[i + 1]);
                 i += 2;
+            }
+            "--raw" => {
+                raw_ir = true;
+                i += 1;
             }
             a if a.starts_with('-') => {
                 eprintln!("Unknown flag `{a}` for `peek`.");
@@ -696,22 +701,40 @@ fn cmd_peek(args: &[String]) -> i32 {
     }
 
     let Some(path) = file_path else {
-        eprintln!("Usage: chant peek <file.chs> --to rust");
+        eprintln!("Usage: chant peek <file.chs> --to rust|ir [--raw]");
         return 1;
     };
 
-    if target_lang != Some("rust") {
-        eprintln!("Usage: chant peek <file.chs> --to rust (only `rust` target is supported in V0.1)");
-        return 1;
+    match target_lang {
+        Some("rust") => {
+            if raw_ir {
+                eprintln!("`--raw` is only supported with `--to ir`.");
+                return 1;
+            }
+            let Ok((source, checked)) = read_and_check(path) else {
+                return 1;
+            };
+            let rust_src = rust_peek::emit_rust(&checked);
+            print!("{}", rust_peek::render_side_by_side(&source, &rust_src));
+            0
+        }
+        Some("ir") => {
+            let Ok((_, checked)) = read_and_check(path) else {
+                return 1;
+            };
+            let ir = if raw_ir {
+                chant_core::ir::lower_to_ir(&checked)
+            } else {
+                chant_core::compile_to_ir(&checked)
+            };
+            print!("{}", chant_core::ir::format_ir(&ir, raw_ir));
+            0
+        }
+        _ => {
+            eprintln!("Usage: chant peek <file.chs> --to rust|ir [--raw]");
+            1
+        }
     }
-
-    let Ok((source, checked)) = read_and_check(path) else {
-        return 1;
-    };
-
-    let rust_src = rust_peek::emit_rust(&checked);
-    print!("{}", rust_peek::render_side_by_side(&source, &rust_src));
-    0
 }
 
 fn cmd_fmt(args: &[String]) -> i32 {
