@@ -29,7 +29,7 @@ jobs:
 
       - name: Check & build valid examples under 32 KB budget
         run: |
-          for file in examples/hello.chs examples/list_ops.chs examples/file_and_capture.chs examples/log_filter.chs examples/safe_exec.chs; do
+          for file in examples/hello.chs examples/list_ops.chs examples/file_and_capture.chs examples/log_filter.chs examples/safe_exec.chs examples/ir_opt_demo.chs; do
             echo "==> Checking and building $file"
             ./target/release/chant check "$file"
             out="/tmp/chant_ci_$(basename "$file" .chs)"

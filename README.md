@@ -12,10 +12,10 @@ show "Hello [user] from [app]!"
 
 ## Why Chant?
 
-- **~14 KB Native Binaries:** Transpiles validated ASTs directly to portable C99 (`gcc -Os -s` / `cc -Os -s`) with zero runtime bloat.
-- **Zero External Core Dependencies:** `chant_core` uses Rust `std` only — zero-copy lexing (`&'src str`), an 8-byte `Span`, and a flat arena AST.
+- **~14 KB Native Binaries:** Lowers validated ASTs to Typed Chant IR (`chant_ir`), applies constant folding, constant propagation, and dead code elimination, then emits minimal portable C99 (`gcc -Os -s`).
+- **Zero External Core Dependencies:** `chant_core` uses Rust `std` only — zero-copy lexing (`&'src str`), an 8-byte `Span`, a flat arena AST, and an explicit typed IR (`ir` + `ir_opt`).
 - **Safety & Taint Guardrails by Default:** Immutability by default, strict type locking (`TEXT`, `NUMBER`, `LIST`, `FLAG`), mandatory `or` failure handlers, bounded nesting depth, static taint tracking from `ask`/`read`/`capture`/`arg`/`env` into shell sinks, and shell-free `run exec [...]` via `execvp`.
-- **Transition Path to Rust:** Inspect idiomatic Rust equivalents side-by-side at any time with `chant peek <file.chs> --to rust`.
+- **Inspect Every Stage:** Compare idiomatic Rust side-by-side (`chant peek <file.chs> --to rust`) or inspect raw vs. optimized IR (`chant peek <file.chs> --to ir [--raw]`).
 
 ## Installation
 
@@ -57,8 +57,10 @@ chant watch app.chs --run
 # Start zero-dependency JSON-RPC LSP on stdio
 chant lsp
 
-# Inspect side-by-side Rust equivalent
+# Inspect side-by-side Rust equivalent or typed IR (raw vs optimized)
 chant peek app.chs --to rust
+chant peek app.chs --to ir --raw
+chant peek app.chs --to ir
 
 # Format canonically (or verify in CI)
 chant fmt app.chs

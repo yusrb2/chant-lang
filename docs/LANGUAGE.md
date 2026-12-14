@@ -225,3 +225,25 @@ run exec ["ls", [dir]] or stop "Failed"
 - **Portable Static Binaries:** `chant build <file.chs> --static [-o <out>]` probes `musl-gcc`, `zig cc -target <arch>-linux-musl`, or `gcc -static` with `-Os -ffunction-sections -fdata-sections -Wl,--gc-sections -s`.
 - **Live Watch:** `chant watch <file.chs> [--run]` polls file `mtime` every `150ms` to auto-check or auto-run on save.
 - **Zero-Dependency LSP:** `chant lsp` serves `initialize`, `didOpen`, `didChange`, and `publishDiagnostics` (`E001`–`E010`) over JSON-RPC stdio (see [Neovim](editors/neovim/chant.lua) and [Helix](editors/helix/languages.toml)).
+
+---
+
+## 13. Compiler Pipeline & Typed IR (`V0.9`)
+
+Chant compiles scripts through a clean, zero-dependency multi-stage pipeline:
+
+```text
+Source (.chs) -> Zero-Copy Lexer -> Flat AST -> Strict Checker (E001-E010)
+              -> Typed IR (chant_ir) -> Optimizer (Fold / Prop / DCE) -> C99 -> Native Binary
+```
+
+### Optimization Passes (`crates/chant_core/src/ir_opt.rs`)
+1. **Constant Folding & Algebraic Simplification:** Evaluates constant arithmetic (`+`, `-`, `*`, `/`, `%` guarding division by zero), comparisons, boolean logic, constant string interpolations/predicates, literal list `count of`/`is empty`, and algebraic identities (`x + 0`, `x * 1`, `x * 0`, `flag and true`, `flag or false`).
+2. **Immutable Constant Propagation:** Substitutes non-`mut` constant bindings safely across scopes without crossing mutation boundaries.
+3. **Dead Code Elimination (DCE):** Prunes unreachable constant `if` branches and eliminates unused pure immutable bindings/temporaries via backward liveness analysis while preserving all I/O and mutable side effects.
+
+### IR Inspector CLI
+```bash
+chant peek examples/ir_opt_demo.chs --to ir --raw   # Before optimization
+chant peek examples/ir_opt_demo.chs --to ir         # After optimization
+```
