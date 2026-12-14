@@ -10,12 +10,19 @@ use chant_core::ast::{
 };
 use chant_core::checker::CheckedProgram;
 use chant_core::compile_frontend;
-use chant_core::lexer::InterpPart;
+use chant_core::lexer::{self, InterpPart};
+use chant_core::parser;
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
         print_usage();
+        return;
+    }
+    if matches!(args[0].as_str(), "-V" | "--version" | "version") {
+        println!("chant {VERSION}");
         return;
     }
 
@@ -25,6 +32,7 @@ fn main() {
         "build" => cmd_build(&args[1..]),
         "run" => cmd_run(&args[1..]),
         "peek" => cmd_peek(&args[1..]),
+        "fmt" => cmd_fmt(&args[1..]),
         other => {
             eprintln!("Unknown subcommand `{other}`.\n");
             print_usage();
@@ -39,13 +47,19 @@ fn main() {
 
 fn print_usage() {
     println!(
-        "Chant Compiler & CLI (V0.3)\n\n\
+        "chant {VERSION} — Minimalist zero-runtime compiler for safe native Linux binaries\n\n\
          USAGE:\n\
-         \tchant new <file.chs>               Create a new starter Chant script\n\
-         \tchant check <file.chs>             Validate syntax, types, and guardrails\n\
-         \tchant build <file.chs> [-o <out>]  Compile to stripped native Linux binary\n\
-         \tchant run <file.chs> [--dry-run]   Build & execute, or simulate safely\n\
-         \tchant peek <file.chs> --to rust    Show side-by-side Rust equivalent\n"
+         \tchant <COMMAND> [OPTIONS]\n\n\
+         COMMANDS:\n\
+         \tnew <file.chs>                   Scaffold a starter Chant script\n\
+         \tcheck <file.chs>                 Validate syntax, types, and Mentor Guardrails\n\
+         \tbuild <file.chs> [-o <out>]      Compile to stripped native C99 binary (~14 KB)\n\
+         \trun <file.chs> [--dry-run]       Build & execute, or simulate safely\n\
+         \tpeek <file.chs> --to rust        Show side-by-side idiomatic Rust equivalent\n\
+         \tfmt [--check] <file.chs>...      Format .chs files to canonical 4-space style\n\n\
+         OPTIONS:\n\
+         \t-h, --help                       Print help information\n\
+         \t-V, --version                    Print version information\n"
     );
 }
 
@@ -359,6 +373,148 @@ fn cmd_peek(args: &[String]) -> i32 {
     let rust_src = rust_peek::emit_rust(&checked);
     print!("{}", rust_peek::render_side_by_side(&source, &rust_src));
     0
+}
+
+fn cmd_fmt(args: &[String]) -> i32 {
+    let mut check_only = false;
+    let mut files: Vec<&str> = Vec::new();
+
+    for arg in args {
+        match arg.as_str() {
+            "--check" => check_only = true,
+            a if a.starts_with('-') => {
+                eprintln!("Unknown flag `{a}` for `fmt`.");
+                return 1;
+            }
+            a => files.push(a),
+        }
+    }
+
+    if files.is_empty() {
+        eprintln!("Usage: chant fmt [--check] <file.chs>...");
+        return 1;
+    }
+
+    let mut needs_format = false;
+    let mut had_error = false;
+
+    for path in files {
+        let source = match fs::read_to_string(path) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("Failed to read `{path}`: {e}");
+                had_error = true;
+                continue;
+            }
+        };
+
+        if let Err(diags) = validate_syntax(&source) {
+            for d in &diags {
+                eprintln!("{}", d.render(&source, path));
+            }
+            eprintln!("Refusing to format `{path}` due to syntax error(s).");
+            had_error = true;
+            continue;
+        }
+
+        let formatted = format_chant_source(&source);
+        if let Err(diags) = validate_syntax(&formatted) {
+            for d in &diags {
+                eprintln!("{}", d.render(&formatted, path));
+            }
+            eprintln!("Internal formatter error on `{path}`; original file untouched.");
+            had_error = true;
+            continue;
+        }
+
+        if source != formatted {
+            if check_only {
+                println!("Needs formatting: {path}");
+                needs_format = true;
+            } else if let Err(e) = fs::write(path, &formatted) {
+                eprintln!("Failed to write `{path}`: {e}");
+                had_error = true;
+            } else {
+                println!("Formatted {path}");
+            }
+        }
+    }
+
+    if had_error || (check_only && needs_format) {
+        1
+    } else {
+        0
+    }
+}
+
+fn validate_syntax(source: &str) -> Result<(), Vec<chant_core::diagnostics::Diagnostic>> {
+    let tokens = lexer::tokenize(source)?;
+    let _program = parser::parse(&tokens)?;
+    Ok(())
+}
+
+fn format_chant_source(src: &str) -> String {
+    let normalized = src.replace("\r\n", "\n").replace('\r', "\n");
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut indent_stack: Vec<usize> = vec![0];
+    let mut prev_blank = true;
+
+    for raw_line in normalized.split('\n') {
+        let trimmed_end = raw_line.trim_end_matches([' ', '\t']);
+        if trimmed_end.trim().is_empty() {
+            if !prev_blank {
+                out_lines.push(String::new());
+                prev_blank = true;
+            }
+            continue;
+        }
+
+        prev_blank = false;
+        let leading_spaces = trimmed_end.chars().take_while(|&c| c == ' ').count();
+        let body = trimmed_end[leading_spaces..].trim_start_matches('\t');
+
+        let level = if body.starts_with('#') {
+            if let Some(pos) = indent_stack.iter().rposition(|&w| w <= leading_spaces) {
+                let top = indent_stack[pos];
+                if leading_spaces > top {
+                    pos + 1
+                } else {
+                    pos
+                }
+            } else {
+                0
+            }
+        } else {
+            let current_top = *indent_stack.last().unwrap_or(&0);
+            if leading_spaces > current_top {
+                indent_stack.push(leading_spaces);
+            } else if leading_spaces < current_top {
+                while indent_stack.len() > 1 && *indent_stack.last().unwrap() > leading_spaces {
+                    indent_stack.pop();
+                }
+            }
+            indent_stack.len() - 1
+        };
+
+        let mut line = String::with_capacity(level * 4 + body.len());
+        for _ in 0..level {
+            line.push_str("    ");
+        }
+        line.push_str(body);
+        out_lines.push(line);
+    }
+
+    while out_lines.last().map(|l| l.is_empty()).unwrap_or(false) {
+        out_lines.pop();
+    }
+
+    if out_lines.is_empty() {
+        String::new()
+    } else {
+        let mut res = out_lines.join("\n");
+        res.push('\n');
+        res
+    }
 }
 
 // --- Safe AST Dry-Run Simulator ---
@@ -807,5 +963,27 @@ fn push_unescaped_lit(out: &mut String, raw: &str) {
         } else {
             out.push(c);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_indentation_whitespace_and_blank_lines_canonically() {
+        let messy = "\n\nok: true   \r\n\r\n\r\nif [ok] is true:\r\n  show \"hi\"   \r\n  if [ok] is true:\r\n    show \"nested\"\r\n\r\n\r\n";
+        let expected = "\
+ok: true
+
+if [ok] is true:
+    show \"hi\"
+    if [ok] is true:
+        show \"nested\"
+";
+        let formatted = format_chant_source(messy);
+        assert_eq!(formatted, expected);
+        assert_eq!(format_chant_source(&formatted), expected, "formatter must be idempotent");
+        assert!(validate_syntax(&formatted).is_ok());
     }
 }
