@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::fmt::Write;
 
 use chant_core::ast::{
-    AssignOp, BinOp, ElemType, ExprId, ExprKind, Guard, StmtId, StmtKind, Type, UnaryOp,
+    AssignOp, BinOp, ElemType, ExprId, ExprKind, Guard, ReadMode, StmtId, StmtKind, Type, UnaryOp,
 };
 use chant_core::checker::CheckedProgram;
 use chant_core::lexer::InterpPart;
@@ -245,6 +245,13 @@ CHANT_UNUSED static void chant_text_list_remove(ChantTextList l, const char *s) 
     l->len = write;
 }
 
+CHANT_UNUSED static void chant_text_list_clear(ChantTextList l) {
+    for (size_t i = 0; i < l->len; i++) {
+        free(l->items[i]);
+    }
+    l->len = 0;
+}
+
 CHANT_UNUSED static ChantNumList chant_num_list_new(void) {
     ChantNumList l = (ChantNumList)chant_xmalloc(sizeof(ChantNumListData));
     l->items = NULL;
@@ -339,9 +346,89 @@ CHANT_UNUSED static int chant_run(const char *cmd, char *out, size_t cap) {
     while (total + 1 < cap && fgets(out + total, (int)(cap - total), fp)) {
         total += strlen(out + total);
     }
+    int ch;
+    if (total + 1 >= cap) {
+        while ((ch = fgetc(fp)) != EOF) {}
+    }
     while (total > 0 && (out[total - 1] == '\n' || out[total - 1] == '\r')) {
         out[--total] = '\0';
     }
+    return pclose(fp) == 0;
+}
+
+CHANT_UNUSED static void chant_read_stream_lines(FILE *fp, ChantTextList out) {
+    size_t cap = 256;
+    size_t len = 0;
+    char *line = (char *)chant_xmalloc(cap);
+    int ch;
+    while ((ch = fgetc(fp)) != EOF) {
+        if (ch == '\n') {
+            if (len > 0 && line[len - 1] == '\r') len--;
+            line[len] = '\0';
+            chant_text_list_add(out, line);
+            len = 0;
+        } else {
+            if (len + 1 >= cap) {
+                cap *= 2;
+                line = (char *)chant_xrealloc(line, cap);
+            }
+            line[len++] = (char)ch;
+        }
+    }
+    if (len > 0) {
+        if (line[len - 1] == '\r') len--;
+        line[len] = '\0';
+        chant_text_list_add(out, line);
+    }
+    free(line);
+}
+
+CHANT_UNUSED static int chant_read_text(const char *path, char *buf, size_t cap) {
+    if (!path || !buf || cap == 0) return 0;
+    FILE *fp = fopen(path, "rb");
+    if (!fp) {
+        buf[0] = '\0';
+        return 0;
+    }
+    size_t n = fread(buf, 1, cap - 1, fp);
+    buf[n] = '\0';
+    int ok = !ferror(fp);
+    if (fclose(fp) != 0) ok = 0;
+    return ok;
+}
+
+CHANT_UNUSED static int chant_read_lines(const char *path, ChantTextList out) {
+    if (!path || !out) return 0;
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return 0;
+    chant_text_list_clear(out);
+    chant_read_stream_lines(fp, out);
+    int ok = !ferror(fp);
+    if (fclose(fp) != 0) ok = 0;
+    return ok;
+}
+
+CHANT_UNUSED static int chant_write_file(const char *path, const char *content, int append) {
+    if (!path || !content) return 0;
+    FILE *fp = fopen(path, append ? "ab" : "wb");
+    if (!fp) return 0;
+    size_t len = strlen(content);
+    size_t wrote = len > 0 ? fwrite(content, 1, len, fp) : 0;
+    int ok = (wrote == len) && !ferror(fp);
+    if (fclose(fp) != 0) ok = 0;
+    return ok;
+}
+
+CHANT_UNUSED static int chant_capture_text(const char *cmd, char *out, size_t cap) {
+    return chant_run(cmd, out, cap);
+}
+
+CHANT_UNUSED static int chant_capture_lines(const char *cmd, ChantTextList out) {
+    if (!cmd || !out) return 0;
+    FILE *fp = popen(cmd, "r");
+    if (!fp) return 0;
+    chant_text_list_clear(out);
+    chant_read_stream_lines(fp, out);
     return pclose(fp) == 0;
 }
 
@@ -736,7 +823,7 @@ CHANT_UNUSED static const char *chant_fmt_flag_list(ChantFlagList list) {
                     if !self.is_declared(t_name) {
                         self.mark_declared(t_name, Type::Text);
                         self.indent(level);
-                        let _ = writeln!(self.out, "char v_{t_name}[1024] = \"\";");
+                        let _ = writeln!(self.out, "CHANT_UNUSED char v_{t_name}[1024] = \"\";");
                     }
                     self.indent(level);
                     let _ = writeln!(
@@ -751,6 +838,99 @@ CHANT_UNUSED static const char *chant_fmt_flag_list(ChantFlagList list) {
                     self.emit_guard(&ok_var, &g, level);
                 }
             }
+
+            StmtKind::Read {
+                mode,
+                path,
+                target,
+                guard,
+                ..
+            } => {
+                let path_c = self.emit_text_to_c_expr(path, level);
+                self.emit_io_or_capture(mode, true, &path_c, target, guard.as_ref(), level);
+            }
+
+            StmtKind::Write {
+                content,
+                path,
+                append,
+                guard,
+            } => {
+                let content_c = self.emit_text_to_c_expr(content, level);
+                let path_c = self.emit_text_to_c_expr(path, level);
+                let ok_var = self.next_tmp("ok");
+                let append_flag = if append { 1 } else { 0 };
+                self.indent(level);
+                let _ = writeln!(
+                    self.out,
+                    "int {ok_var} = chant_write_file({path_c}, {content_c}, {append_flag});"
+                );
+                if let Some(g) = guard {
+                    self.emit_guard(&ok_var, &g, level);
+                }
+            }
+
+            StmtKind::Capture {
+                mode,
+                command,
+                target,
+                guard,
+                ..
+            } => {
+                let cmd_c = self.emit_text_to_c_expr(command, level);
+                self.emit_io_or_capture(mode, false, &cmd_c, target, guard.as_ref(), level);
+            }
+        }
+    }
+
+    fn emit_io_or_capture(
+        &mut self,
+        mode: ReadMode,
+        is_file: bool,
+        src_c: &str,
+        target: &'src str,
+        guard: Option<&Guard>,
+        level: usize,
+    ) {
+        let ok_var = self.next_tmp("ok");
+        match mode {
+            ReadMode::Text => {
+                if !self.is_declared(target) {
+                    self.mark_declared(target, Type::Text);
+                    self.indent(level);
+                    let _ = writeln!(self.out, "CHANT_UNUSED char v_{target}[4096] = \"\";");
+                }
+                let fn_name = if is_file {
+                    "chant_read_text"
+                } else {
+                    "chant_capture_text"
+                };
+                self.indent(level);
+                let _ = writeln!(
+                    self.out,
+                    "int {ok_var} = {fn_name}({src_c}, v_{target}, sizeof(v_{target}));"
+                );
+            }
+            ReadMode::Lines => {
+                if !self.is_declared(target) {
+                    self.mark_declared(target, Type::List(Some(ElemType::Text)));
+                    self.indent(level);
+                    let _ = writeln!(
+                        self.out,
+                        "CHANT_UNUSED ChantTextList v_{target} = chant_text_list_new();"
+                    );
+                }
+                let fn_name = if is_file {
+                    "chant_read_lines"
+                } else {
+                    "chant_capture_lines"
+                };
+                self.indent(level);
+                let _ = writeln!(self.out, "int {ok_var} = {fn_name}({src_c}, v_{target});");
+            }
+        }
+        if let Some(g) = guard {
+            self.emit_guard(&ok_var, g, level);
         }
     }
 

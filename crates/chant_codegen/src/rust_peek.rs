@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::fmt::Write;
 
 use chant_core::ast::{
-    AssignOp, BinOp, ElemType, ExprId, ExprKind, Guard, StmtId, StmtKind, Type, UnaryOp,
+    AssignOp, BinOp, ElemType, ExprId, ExprKind, Guard, ReadMode, StmtId, StmtKind, Type, UnaryOp,
 };
 use chant_core::checker::CheckedProgram;
 use chant_core::lexer::InterpPart;
@@ -280,16 +280,91 @@ impl<'a, 'src> RustEmitter<'a, 'src> {
                         self.out,
                         "let _ok = std::process::Command::new(\"sh\").arg(\"-c\").arg({cmd_rs}).status().map(|s| s.success()).unwrap_or(false);"
                     );
-                    if let Some(Guard::Stop { message, .. }) = guard {
-                        let msg_rs = self.emit_show_arg(message);
-                        self.indent(level);
-                        let _ = writeln!(
-                            self.out,
-                            "if !_ok {{ eprintln!(\"Error: {{}}\", {msg_rs}); std::process::exit(1); }}"
-                        );
-                    }
+                    self.emit_ok_guard(guard.as_ref(), level);
                 }
             }
+            StmtKind::Read {
+                mode,
+                path,
+                target,
+                guard,
+                ..
+            } => {
+                let path_rs = self.emit_expr_as_str(path);
+                let (opt_expr, fallback) = match mode {
+                    ReadMode::Text => (format!("std::fs::read_to_string({path_rs}).ok()"), "String::new()"),
+                    ReadMode::Lines => (
+                        format!("std::fs::read_to_string({path_rs}).ok().map(|s| s.lines().map(String::from).collect::<Vec<String>>())"),
+                        "Vec::<String>::new()",
+                    ),
+                };
+                self.emit_fallible_bind(target, &opt_expr, guard.as_ref(), level, fallback);
+            }
+            StmtKind::Write {
+                content,
+                path,
+                append,
+                guard,
+            } => {
+                let path_rs = self.emit_expr_as_str(path);
+                let content_rs = self.emit_expr_as_str(content);
+                self.indent(level);
+                if append {
+                    let _ = writeln!(
+                        self.out,
+                        "let _ok = std::fs::OpenOptions::new().create(true).append(true).open({path_rs}).and_then(|mut f| std::io::Write::write_all(&mut f, ({content_rs}).as_bytes())).is_ok();"
+                    );
+                } else {
+                    let _ = writeln!(
+                        self.out,
+                        "let _ok = std::fs::write({path_rs}, {content_rs}).is_ok();"
+                    );
+                }
+                self.emit_ok_guard(guard.as_ref(), level);
+            }
+            StmtKind::Capture {
+                mode,
+                command,
+                target,
+                guard,
+                ..
+            } => {
+                let cmd_rs = self.emit_expr_as_str(command);
+                let (opt_expr, fallback) = match mode {
+                    ReadMode::Text => (
+                        format!("std::process::Command::new(\"sh\").arg(\"-c\").arg({cmd_rs}).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim_end().to_string())"),
+                        "String::new()",
+                    ),
+                    ReadMode::Lines => (
+                        format!("std::process::Command::new(\"sh\").arg(\"-c\").arg({cmd_rs}).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).lines().map(String::from).collect::<Vec<String>>())"),
+                        "Vec::<String>::new()",
+                    ),
+                };
+                self.emit_fallible_bind(target, &opt_expr, guard.as_ref(), level, fallback);
+            }
+        }
+    }
+
+    fn emit_ok_guard(&mut self, guard: Option<&Guard>, level: usize) {
+        match guard {
+            Some(Guard::Stop { message, .. }) => {
+                let msg_rs = self.emit_show_arg(*message);
+                self.indent(level);
+                let _ = writeln!(
+                    self.out,
+                    "if !_ok {{ eprintln!(\"Error: {{}}\", {msg_rs}); std::process::exit(1); }}"
+                );
+            }
+            Some(Guard::Block { body, .. }) => {
+                self.indent(level);
+                self.out.push_str("if !_ok {\n");
+                self.push_scope();
+                self.emit_block(body, level + 1);
+                self.pop_scope();
+                self.indent(level);
+                self.out.push_str("}\n");
+            }
+            Some(Guard::Skip { .. }) | None => {}
         }
     }
 
