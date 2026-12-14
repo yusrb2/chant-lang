@@ -577,3 +577,179 @@ fn e2e_tool_safe_backup() {
     let copied = dest_dir.join(tricky_name);
     assert_eq!(fs::read_to_string(&copied).expect("read backed-up file"), "snapshot=ok\n");
 }
+
+#[test]
+fn e2e_map_and_extract_log_aggregation() {
+    let tmp = TempDirGuard::new("map_extract");
+    let log_file = tmp.path.join("traffic.log");
+    fs::write(
+        &log_file,
+        "2026-12-14 INFO IP=10.0.0.1 status=200\n\
+         2026-12-14 WARN IP=10.0.0.2 status=429\n\
+         malformed line without kv fields\n\
+         2026-12-14 ERROR IP=10.0.0.1 status=500\n\
+         2026-12-14 INFO IP=10.0.0.1 status=200\n",
+    )
+    .expect("write traffic.log");
+
+    let chs_file = tmp.path.join("agg.chs");
+    let out_bin = tmp.path.join("agg_bin");
+    fs::write(
+        &chs_file,
+        "arg 1 into [log_path] or stop \"missing path\"
+read lines from [log_path] into [rows] or stop \"read error\"
+mut ip_counts = map of NUMBER
+mut meta = map of TEXT
+set meta[\"source\"] = \"traffic\"
+each row in [rows]:
+    extract \"IP={ip} status={code}\" from [row] into [fields] or:
+        skip
+    get fields[\"ip\"] or \"unknown\" into [ip]
+    get ip_counts[[ip]] or 0 into [cur]
+    calc [cur] + 1 -> [next_n]
+    set ip_counts[[ip]] = [next_n]
+get ip_counts[\"10.0.0.1\"] or 0 into [n1]
+get ip_counts[\"10.0.0.2\"] or 0 into [n2]
+calc count of [ip_counts] -> [uniq]
+get meta[\"source\"] into [src_tag] or stop \"missing tag\"
+mut has_one: false
+if [ip_counts] has \"10.0.0.1\":
+    has_one = true
+show \"src=[src_tag] uniq=[uniq] has1=[has_one] ip1=[n1] ip2=[n2]\"
+each k in [ip_counts]:
+    get ip_counts[[k]] or 0 into [c]
+    show \"host=[k] hits=[c]\"\n",
+    )
+    .expect("write agg.chs");
+
+    let build = Command::new(CHANT_BIN)
+        .args(["build", &chs_file.to_string_lossy(), "-o", &out_bin.to_string_lossy()])
+        .output()
+        .expect("build agg.chs");
+    assert!(
+        build.status.success(),
+        "build agg.chs failed: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let size = fs::metadata(&out_bin).expect("stat agg_bin").len();
+    assert!(
+        size < 26 * 1024,
+        "binary size ({size} bytes) exceeded 26 KB limit"
+    );
+
+    let run = Command::new(&out_bin)
+        .arg(&log_file)
+        .output()
+        .expect("run agg_bin");
+    assert!(run.status.success(), "agg_bin exited non-zero");
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(stdout.contains("src=traffic uniq=2 has1=true ip1=3 ip2=1"));
+    assert!(stdout.contains("host=10.0.0.1 hits=3"));
+    assert!(stdout.contains("host=10.0.0.2 hits=1"));
+}
+
+#[test]
+fn e2e_map_and_extract_asan_ubsan() {
+    let tmp = TempDirGuard::new("asan_map_extract");
+    let mut chs = String::from(
+        "mut num_map = map of NUMBER\n\
+         mut txt_map = map of TEXT\n",
+    );
+    // Insert 32 keys to trigger open-addressing hash table resizing inside ChantArena.
+    for i in 0..32 {
+        chs.push_str(&format!("set num_map[\"k{i}\"] = {i}\n"));
+        chs.push_str(&format!("set txt_map[\"k{i}\"] = \"val-{i}\"\n"));
+    }
+    chs.push_str(
+        "line: \"host=db-01 port=5432\"\n\
+         extract \"host={host} port={port}\" from [line] into [kv] or stop \"no match\"\n\
+         get kv[\"host\"] into [h] or stop \"missing host\"\n\
+         get num_map[\"k31\"] or -1 into [n31]\n\
+         show \"[h]:[n31]\"\n",
+    );
+
+    let checked = chant_core::compile_frontend(&chs).expect("frontend ok");
+    let c_src = chant_codegen::c_backend::emit_c(&checked);
+    let c_path = tmp.path.join("map_asan.c");
+    let bin_path = tmp.path.join("map_asan_bin");
+    fs::write(&c_path, &c_src).expect("write map_asan.c");
+
+    let cc = Command::new("gcc")
+        .args([
+            "-std=c99",
+            "-O1",
+            "-g",
+            "-fsanitize=address,undefined",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+        ])
+        .arg(&c_path)
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .expect("compile map_asan.c");
+    assert!(
+        cc.status.success(),
+        "gcc asan failed: {}",
+        String::from_utf8_lossy(&cc.stderr)
+    );
+
+    let run = Command::new(&bin_path)
+        .env("ASAN_OPTIONS", "detect_leaks=1:halt_on_error=1")
+        .env("UBSAN_OPTIONS", "print_stacktrace=1:halt_on_error=1")
+        .output()
+        .expect("run map_asan_bin");
+    assert!(
+        run.status.success(),
+        "map_asan_bin failed: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert!(run.stderr.is_empty(), "unexpected ASan/UBSan stderr: {}", String::from_utf8_lossy(&run.stderr));
+    assert!(String::from_utf8_lossy(&run.stdout).contains("db-01:31"));
+}
+
+#[test]
+fn e2e_cli_eval_oneliner_and_dry_run() {
+    let tmp = TempDirGuard::new("eval_cache");
+    let cache_dir = tmp.path.join("cache");
+    let snippet = "mut m = map of NUMBER; set m[\"ok\"] = 7; get m[\"ok\"] or 0 into [n]; show \"val=[n];raw\"";
+
+    let first = Command::new(CHANT_BIN)
+        .env("XDG_CACHE_HOME", &cache_dir)
+        .args(["-e", snippet, "--verbose"])
+        .output()
+        .expect("run chant -e miss");
+    assert!(
+        first.status.success(),
+        "chant -e first failed: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert!(String::from_utf8_lossy(&first.stdout).contains("val=7;raw"));
+    assert!(String::from_utf8_lossy(&first.stderr).contains("cache miss"));
+
+    let second = Command::new(CHANT_BIN)
+        .env("XDG_CACHE_HOME", &cache_dir)
+        .args(["--eval", snippet, "--verbose"])
+        .output()
+        .expect("run chant --eval hit");
+    assert!(second.status.success());
+    assert!(String::from_utf8_lossy(&second.stdout).contains("val=7;raw"));
+    assert!(String::from_utf8_lossy(&second.stderr).contains("cache hit"));
+
+    let dry = Command::new(CHANT_BIN)
+        .args([
+            "-e",
+            "each a in args: show \"arg=[a]\"",
+            "--dry-run",
+            "--",
+            "alpha",
+            "beta",
+        ])
+        .output()
+        .expect("run chant -e --dry-run");
+    assert!(dry.status.success());
+    let dry_out = String::from_utf8_lossy(&dry.stdout);
+    assert!(dry_out.contains("arg=alpha"));
+    assert!(dry_out.contains("arg=beta"));
+}
