@@ -430,4 +430,52 @@ task helper:
             s.name == "matches" && s.ty == ast::Type::List(Some(ast::ElemType::Text)) && s.tainted
         }));
     }
+
+    #[test]
+    fn enforces_run_exec_env_and_exists_rules() {
+        // `run exec` explicitly permits tainted inputs (`ask`, `arg`, `env`)
+        let safe_exec = "\
+arg 1 into [file] or stop \"Missing\"
+env \"CHANT_MODE\" into [mode] or skip
+if [file] exists:
+    run exec [\"echo\", [file], [mode]] or stop \"Exec failed\"
+if [file] does not exist:
+    show \"Missing path\"
+";
+        assert!(compile_frontend(safe_exec).is_ok());
+
+        // `env` output is tainted for shell `run`
+        let env_taint = "\
+env \"USER_CMD\" into [cmd] or stop \"Unset\"
+run \"echo [cmd]\" or stop \"Failed\"
+";
+        assert!(compile_frontend(env_taint)
+            .unwrap_err()
+            .iter()
+            .any(|d| d.code == "E006"));
+
+        // Missing `or` guards on `run exec` and `env` trigger E004
+        assert!(compile_frontend("run exec [\"true\"]\n")
+            .unwrap_err()
+            .iter()
+            .any(|d| d.code == "E004"));
+        assert!(compile_frontend("env \"HOME\" into [h]\n")
+            .unwrap_err()
+            .iter()
+            .any(|d| d.code == "E004"));
+
+        // `run exec` rejects empty list & non-TEXT list; `exists` rejects NUMBER
+        assert!(compile_frontend("run exec [] or stop \"fail\"\n")
+            .unwrap_err()
+            .iter()
+            .any(|d| d.code == "E001"));
+        assert!(compile_frontend("run exec [1, 2] or stop \"fail\"\n")
+            .unwrap_err()
+            .iter()
+            .any(|d| d.code == "E001"));
+        assert!(compile_frontend("n: 10\nif [n] exists:\n    show \"x\"\n")
+            .unwrap_err()
+            .iter()
+            .any(|d| d.code == "E001"));
+    }
 }

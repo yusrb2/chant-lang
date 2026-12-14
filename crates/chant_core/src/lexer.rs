@@ -190,7 +190,7 @@ fn keyword_or_ident<'src>(word: &'src str) -> TokenKind<'src> {
 
 /// Tokenizes Chant source code into zero-copy tokens with indentation tracking.
 pub fn tokenize<'src>(source: &'src str) -> Result<Vec<Token<'src>>, Vec<Diagnostic>> {
-    let mut tokens = Vec::new();
+    let mut tokens = Vec::with_capacity((source.len() / 5).max(16));
     let mut diags = Vec::new();
     let mut indent_stack: Vec<usize> = vec![0];
 

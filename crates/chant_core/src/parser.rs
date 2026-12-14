@@ -18,7 +18,7 @@ pub fn parse<'src>(tokens: &[Token<'src>]) -> Result<Program<'src>, Vec<Diagnost
     let mut p = Parser {
         tokens,
         pos: 0,
-        program: Program::new(),
+        program: Program::with_capacity(tokens.len() / 2, tokens.len() / 4),
         diags: Vec::new(),
     };
 
@@ -321,6 +321,14 @@ impl<'a, 'src> Parser<'a, 'src> {
                 ) =>
             {
                 self.parse_do()
+            }
+            TokenKind::Ident("env")
+                if !matches!(
+                    self.peek(1).kind,
+                    TokenKind::Colon | TokenKind::Eq | TokenKind::PlusEq | TokenKind::PlusPlus
+                ) =>
+            {
+                self.parse_env()
             }
             TokenKind::Ident(_) => self.parse_ident_stmt(),
             TokenKind::Ask => self.parse_ask(),
@@ -749,6 +757,31 @@ impl<'a, 'src> Parser<'a, 'src> {
 
     fn parse_run(&mut self) -> Option<StmtId> {
         let run_tok = self.advance();
+        if matches!(self.current().kind, TokenKind::Ident("exec")) {
+            self.advance();
+            let args = self.parse_expr(false)?;
+            let mut end_span = self.program.expr(args).span;
+            let guard = match self.parse_optional_guard()? {
+                Ok(g) => g,
+                Err(()) => return None,
+            };
+            if let Some(
+                Guard::Stop { span, .. } | Guard::Skip { span } | Guard::Block { span, .. },
+            ) = &guard
+            {
+                end_span = *span;
+            }
+            if !matches!(guard, Some(Guard::Block { .. }))
+                && !self.expect_line_end("`run exec` statement")
+            {
+                return None;
+            }
+            return Some(self.program.alloc_stmt(Stmt {
+                kind: StmtKind::RunExec { args, guard },
+                span: run_tok.span.merge(end_span),
+            }));
+        }
+
         let command = self.parse_expr(false)?;
         let mut end_span = self.program.expr(command).span;
         let target = if self.at(TokenKind::Arrow) {
@@ -778,6 +811,48 @@ impl<'a, 'src> Parser<'a, 'src> {
                 guard,
             },
             span: run_tok.span.merge(end_span),
+        }))
+    }
+
+    fn parse_env(&mut self) -> Option<StmtId> {
+        let env_tok = self.advance();
+        let name = self.parse_expr(false)?;
+        if !matches!(self.current().kind, TokenKind::Ident("into")) {
+            let t = self.current();
+            self.diags.push(Diagnostic::error(
+                "P035",
+                "Expected `into` in `env` Statement",
+                "Environment variable syntax is `env <name> into [target] or ...`.",
+                "Write `env \"HOME\" into [home_dir] or stop \"HOME is unset\"`.",
+                t.span,
+            ));
+            return None;
+        }
+        self.advance();
+
+        let (target, target_span) = self.expect_var_target("`env` target")?;
+        let guard = match self.parse_optional_guard()? {
+            Ok(g) => g,
+            Err(()) => return None,
+        };
+        let end_span = match &guard {
+            Some(Guard::Stop { span, .. } | Guard::Skip { span } | Guard::Block { span, .. }) => {
+                *span
+            }
+            None => target_span,
+        };
+        if !matches!(guard, Some(Guard::Block { .. })) && !self.expect_line_end("`env` statement")
+        {
+            return None;
+        }
+        Some(self.program.alloc_stmt(Stmt {
+            kind: StmtKind::Env {
+                name,
+                target,
+                target_span,
+                guard,
+            },
+            span: env_tok.span.merge(end_span),
         }))
     }
 
@@ -1258,6 +1333,29 @@ impl<'a, 'src> Parser<'a, 'src> {
                     let span = self.program.expr(lhs).span.merge(self.program.expr(rhs).span);
                     lhs = self.program.alloc_expr(Expr {
                         kind: ExprKind::Binary { op, lhs, rhs },
+                        span,
+                    });
+                    continue;
+                }
+                TokenKind::Ident("exists") => {
+                    let exists_tok = self.advance();
+                    let span = self.program.expr(lhs).span.merge(exists_tok.span);
+                    lhs = self.program.alloc_expr(Expr {
+                        kind: ExprKind::Exists(lhs),
+                        span,
+                    });
+                    continue;
+                }
+                TokenKind::Ident("does")
+                    if self.peek(1).kind == TokenKind::Not
+                        && matches!(self.peek(2).kind, TokenKind::Ident("exist")) =>
+                {
+                    self.advance();
+                    self.advance();
+                    let exist_tok = self.advance();
+                    let span = self.program.expr(lhs).span.merge(exist_tok.span);
+                    lhs = self.program.alloc_expr(Expr {
+                        kind: ExprKind::NotExists(lhs),
                         span,
                     });
                     continue;
