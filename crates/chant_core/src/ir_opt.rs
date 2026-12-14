@@ -1,0 +1,1274 @@
+use std::collections::{HashMap, HashSet};
+
+use crate::ast::{AssignOp, BinOp, UnaryOp};
+use crate::ir::{
+    normalize_zero, IrGuard, IrInstr, IrInterpPart, IrOp, IrProgram, IrTask, IrValue,
+};
+
+#[derive(Debug, Clone, PartialEq)]
+enum ConstInfo {
+    Num(f64),
+    Text(String),
+    Flag(bool),
+    ListLen(usize),
+}
+
+impl ConstInfo {
+    fn to_scalar_value(&self) -> Option<IrValue> {
+        match self {
+            ConstInfo::Num(n) => Some(IrValue::ConstNum(*n)),
+            ConstInfo::Text(s) => Some(IrValue::ConstText(s.clone())),
+            ConstInfo::Flag(b) => Some(IrValue::ConstFlag(*b)),
+            ConstInfo::ListLen(_) => None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct OptStats {
+    folded: usize,
+    eliminated: usize,
+}
+
+/// Runs iterative constant folding, algebraic simplification, immutable constant
+/// propagation, and dead code elimination over a typed Chant IR program.
+pub fn optimize_ir(program: &mut IrProgram) {
+    for _ in 0..8 {
+        let mut stats = OptStats::default();
+
+        for task in &mut program.tasks {
+            optimize_task(task, &mut stats);
+        }
+        optimize_main(&mut program.main, &mut stats);
+
+        program.folded_constants += stats.folded;
+        program.eliminated_instrs += stats.eliminated;
+
+        if stats.folded == 0 && stats.eliminated == 0 {
+            break;
+        }
+    }
+}
+
+fn optimize_task(task: &mut IrTask, stats: &mut OptStats) {
+    let mut const_temps = HashMap::new();
+    let mut const_vars = HashMap::new();
+    let mut not_origins = HashMap::new();
+    let mut folded_body = Vec::with_capacity(task.body.len());
+    fold_block(
+        std::mem::take(&mut task.body),
+        &mut const_temps,
+        &mut const_vars,
+        &mut not_origins,
+        &mut folded_body,
+        stats,
+    );
+    let mut live_temps = HashSet::new();
+    let mut live_vars = HashSet::new();
+    task.body = dce_block(folded_body, &mut live_temps, &mut live_vars, &mut stats.eliminated);
+}
+
+fn optimize_main(main: &mut Vec<IrInstr>, stats: &mut OptStats) {
+    let mut const_temps = HashMap::new();
+    let mut const_vars = HashMap::new();
+    let mut not_origins = HashMap::new();
+    let mut folded_main = Vec::with_capacity(main.len());
+    fold_block(
+        std::mem::take(main),
+        &mut const_temps,
+        &mut const_vars,
+        &mut not_origins,
+        &mut folded_main,
+        stats,
+    );
+    let mut live_temps = HashSet::new();
+    let mut live_vars = HashSet::new();
+    *main = dce_block(
+        folded_main,
+        &mut live_temps,
+        &mut live_vars,
+        &mut stats.eliminated,
+    );
+}
+
+fn resolve_val(
+    val: &IrValue,
+    const_temps: &HashMap<u32, ConstInfo>,
+    const_vars: &HashMap<String, ConstInfo>,
+    stats: &mut OptStats,
+) -> IrValue {
+    match val {
+        IrValue::Temp(id) => {
+            if let Some(sv) = const_temps.get(id).and_then(ConstInfo::to_scalar_value) {
+                sv
+            } else {
+                val.clone()
+            }
+        }
+        IrValue::Var(name) => {
+            if let Some(sv) = const_vars.get(name).and_then(ConstInfo::to_scalar_value) {
+                stats.folded += 1;
+                sv
+            } else {
+                val.clone()
+            }
+        }
+        _ => val.clone(),
+    }
+}
+
+fn lookup_list_len(
+    val: &IrValue,
+    const_temps: &HashMap<u32, ConstInfo>,
+    const_vars: &HashMap<String, ConstInfo>,
+) -> Option<usize> {
+    match val {
+        IrValue::Temp(id) => match const_temps.get(id) {
+            Some(ConstInfo::ListLen(len)) => Some(*len),
+            _ => None,
+        },
+        IrValue::Var(name) => match const_vars.get(name) {
+            Some(ConstInfo::ListLen(len)) => Some(*len),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn fold_block(
+    instrs: Vec<IrInstr>,
+    const_temps: &mut HashMap<u32, ConstInfo>,
+    const_vars: &mut HashMap<String, ConstInfo>,
+    not_origins: &mut HashMap<u32, IrValue>,
+    out: &mut Vec<IrInstr>,
+    stats: &mut OptStats,
+) {
+    for instr in instrs {
+        match instr {
+            IrInstr::AssignTemp { dst, ty, op } => {
+                let (folded_op, did_fold) = fold_op(op, const_temps, const_vars, not_origins, stats);
+                if did_fold {
+                    stats.folded += 1;
+                }
+                match &folded_op {
+                    IrOp::Value(IrValue::ConstNum(n)) => {
+                        const_temps.insert(dst, ConstInfo::Num(*n));
+                    }
+                    IrOp::Value(IrValue::ConstText(s)) => {
+                        const_temps.insert(dst, ConstInfo::Text(s.clone()));
+                    }
+                    IrOp::Value(IrValue::ConstFlag(b)) => {
+                        const_temps.insert(dst, ConstInfo::Flag(*b));
+                    }
+                    IrOp::MakeList { items, .. } => {
+                        const_temps.insert(dst, ConstInfo::ListLen(items.len()));
+                    }
+                    IrOp::Unary {
+                        op: UnaryOp::Not,
+                        val,
+                    } => {
+                        not_origins.insert(dst, val.clone());
+                    }
+                    _ => {
+                        const_temps.remove(&dst);
+                    }
+                }
+                out.push(IrInstr::AssignTemp {
+                    dst,
+                    ty,
+                    op: folded_op,
+                });
+            }
+
+            IrInstr::DeclVar {
+                name,
+                ty,
+                mutable,
+                val,
+            } => {
+                let val = resolve_val(&val, const_temps, const_vars, stats);
+                if !mutable {
+                    match &val {
+                        IrValue::ConstNum(n) => {
+                            const_vars.insert(name.clone(), ConstInfo::Num(*n));
+                        }
+                        IrValue::ConstText(s) => {
+                            const_vars.insert(name.clone(), ConstInfo::Text(s.clone()));
+                        }
+                        IrValue::ConstFlag(b) => {
+                            const_vars.insert(name.clone(), ConstInfo::Flag(*b));
+                        }
+                        IrValue::Temp(id) => {
+                            if let Some(info) = const_temps.get(id) {
+                                const_vars.insert(name.clone(), info.clone());
+                            } else {
+                                const_vars.remove(&name);
+                            }
+                        }
+                        _ => {
+                            const_vars.remove(&name);
+                        }
+                    }
+                } else {
+                    const_vars.remove(&name);
+                }
+                out.push(IrInstr::DeclVar {
+                    name,
+                    ty,
+                    mutable,
+                    val,
+                });
+            }
+
+            IrInstr::AssignVar { name, ty, op, val } => {
+                let val = val.map(|v| resolve_val(&v, const_temps, const_vars, stats));
+                const_vars.remove(&name);
+                out.push(IrInstr::AssignVar { name, ty, op, val });
+            }
+
+            IrInstr::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                let cond = resolve_val(&cond, const_temps, const_vars, stats);
+                match cond {
+                    IrValue::ConstFlag(true) => {
+                        stats.eliminated += 1 + count_instrs(&else_body);
+                        let mut child_temps = const_temps.clone();
+                        let mut child_vars = const_vars.clone();
+                        let mut child_nots = not_origins.clone();
+                        fold_block(
+                            then_body,
+                            &mut child_temps,
+                            &mut child_vars,
+                            &mut child_nots,
+                            out,
+                            stats,
+                        );
+                    }
+                    IrValue::ConstFlag(false) => {
+                        stats.eliminated += 1 + count_instrs(&then_body);
+                        let mut child_temps = const_temps.clone();
+                        let mut child_vars = const_vars.clone();
+                        let mut child_nots = not_origins.clone();
+                        fold_block(
+                            else_body,
+                            &mut child_temps,
+                            &mut child_vars,
+                            &mut child_nots,
+                            out,
+                            stats,
+                        );
+                    }
+                    other => {
+                        let mut then_folded = Vec::with_capacity(then_body.len());
+                        fold_block(
+                            then_body,
+                            &mut const_temps.clone(),
+                            &mut const_vars.clone(),
+                            &mut not_origins.clone(),
+                            &mut then_folded,
+                            stats,
+                        );
+                        let mut else_folded = Vec::with_capacity(else_body.len());
+                        fold_block(
+                            else_body,
+                            &mut const_temps.clone(),
+                            &mut const_vars.clone(),
+                            &mut not_origins.clone(),
+                            &mut else_folded,
+                            stats,
+                        );
+                        out.push(IrInstr::If {
+                            cond: other,
+                            then_body: then_folded,
+                            else_body: else_folded,
+                        });
+                    }
+                }
+            }
+
+            IrInstr::Each {
+                item,
+                item_ty,
+                list,
+                body,
+            } => {
+                // Only invalidate mutable loop state; immutable outer vars remain constant.
+                let mut child_vars = const_vars.clone();
+                child_vars.remove(&item);
+                let mut child_body = Vec::with_capacity(body.len());
+                fold_block(
+                    body,
+                    &mut const_temps.clone(),
+                    &mut child_vars,
+                    &mut not_origins.clone(),
+                    &mut child_body,
+                    stats,
+                );
+                out.push(IrInstr::Each {
+                    item,
+                    item_ty,
+                    list,
+                    body: child_body,
+                });
+            }
+
+            IrInstr::Show { val, ty } => {
+                let val = resolve_val(&val, const_temps, const_vars, stats);
+                out.push(IrInstr::Show { val, ty });
+            }
+
+            IrInstr::Stop { message } => {
+                let message = resolve_val(&message, const_temps, const_vars, stats);
+                out.push(IrInstr::Stop { message });
+            }
+
+            IrInstr::Ask {
+                prompt,
+                target,
+                target_is_decl,
+                guard,
+            } => {
+                let prompt = resolve_val(&prompt, const_temps, const_vars, stats);
+                let guard = fold_guard(guard, const_temps, const_vars, not_origins, stats);
+                const_vars.remove(&target);
+                out.push(IrInstr::Ask {
+                    prompt,
+                    target,
+                    target_is_decl,
+                    guard,
+                });
+            }
+
+            IrInstr::ToNumber {
+                source,
+                target,
+                target_is_decl,
+                guard,
+            } => {
+                let source = resolve_val(&source, const_temps, const_vars, stats);
+                let guard = fold_guard(guard, const_temps, const_vars, not_origins, stats);
+                const_vars.remove(&target);
+                out.push(IrInstr::ToNumber {
+                    source,
+                    target,
+                    target_is_decl,
+                    guard,
+                });
+            }
+
+            IrInstr::Read {
+                mode,
+                path,
+                target,
+                target_is_decl,
+                guard,
+            } => {
+                let path = resolve_val(&path, const_temps, const_vars, stats);
+                let guard = fold_guard(guard, const_temps, const_vars, not_origins, stats);
+                const_vars.remove(&target);
+                out.push(IrInstr::Read {
+                    mode,
+                    path,
+                    target,
+                    target_is_decl,
+                    guard,
+                });
+            }
+
+            IrInstr::Write {
+                content,
+                path,
+                append,
+                guard,
+            } => {
+                let content = resolve_val(&content, const_temps, const_vars, stats);
+                let path = resolve_val(&path, const_temps, const_vars, stats);
+                let guard = fold_guard(guard, const_temps, const_vars, not_origins, stats);
+                out.push(IrInstr::Write {
+                    content,
+                    path,
+                    append,
+                    guard,
+                });
+            }
+
+            IrInstr::Capture {
+                mode,
+                command,
+                target,
+                target_is_decl,
+                guard,
+            } => {
+                let command = resolve_val(&command, const_temps, const_vars, stats);
+                let guard = fold_guard(guard, const_temps, const_vars, not_origins, stats);
+                const_vars.remove(&target);
+                out.push(IrInstr::Capture {
+                    mode,
+                    command,
+                    target,
+                    target_is_decl,
+                    guard,
+                });
+            }
+
+            IrInstr::RunShell {
+                command,
+                target,
+                guard,
+            } => {
+                let command = resolve_val(&command, const_temps, const_vars, stats);
+                let guard = fold_guard(guard, const_temps, const_vars, not_origins, stats);
+                if let Some((ref name, _)) = target {
+                    const_vars.remove(name);
+                }
+                out.push(IrInstr::RunShell {
+                    command,
+                    target,
+                    guard,
+                });
+            }
+
+            IrInstr::RunExec { args, guard } => {
+                let guard = fold_guard(guard, const_temps, const_vars, not_origins, stats);
+                out.push(IrInstr::RunExec { args, guard });
+            }
+
+            IrInstr::Env {
+                name,
+                target,
+                target_is_decl,
+                guard,
+            } => {
+                let name = resolve_val(&name, const_temps, const_vars, stats);
+                let guard = fold_guard(guard, const_temps, const_vars, not_origins, stats);
+                const_vars.remove(&target);
+                out.push(IrInstr::Env {
+                    name,
+                    target,
+                    target_is_decl,
+                    guard,
+                });
+            }
+
+            IrInstr::Arg {
+                index,
+                target,
+                target_is_decl,
+                guard,
+            } => {
+                let index = resolve_val(&index, const_temps, const_vars, stats);
+                let guard = fold_guard(guard, const_temps, const_vars, not_origins, stats);
+                const_vars.remove(&target);
+                out.push(IrInstr::Arg {
+                    index,
+                    target,
+                    target_is_decl,
+                    guard,
+                });
+            }
+
+            IrInstr::ListAdd { list, elem_ty, val } => {
+                let val = resolve_val(&val, const_temps, const_vars, stats);
+                const_vars.remove(&list);
+                out.push(IrInstr::ListAdd { list, elem_ty, val });
+            }
+
+            IrInstr::ListRemove { list, elem_ty, val } => {
+                let val = resolve_val(&val, const_temps, const_vars, stats);
+                const_vars.remove(&list);
+                out.push(IrInstr::ListRemove { list, elem_ty, val });
+            }
+
+            other @ (IrInstr::Break | IrInstr::Continue | IrInstr::CallTask { .. }) => {
+                out.push(other);
+            }
+        }
+    }
+}
+
+fn fold_guard(
+    guard: IrGuard,
+    const_temps: &HashMap<u32, ConstInfo>,
+    const_vars: &HashMap<String, ConstInfo>,
+    not_origins: &HashMap<u32, IrValue>,
+    stats: &mut OptStats,
+) -> IrGuard {
+    match guard {
+        IrGuard::Stop { message } => IrGuard::Stop {
+            message: resolve_val(&message, const_temps, const_vars, stats),
+        },
+        IrGuard::Skip => IrGuard::Skip,
+        IrGuard::Block(body) => {
+            let mut out = Vec::with_capacity(body.len());
+            fold_block(
+                body,
+                &mut const_temps.clone(),
+                &mut const_vars.clone(),
+                &mut not_origins.clone(),
+                &mut out,
+                stats,
+            );
+            IrGuard::Block(out)
+        }
+    }
+}
+
+fn fold_op(
+    op: IrOp,
+    const_temps: &HashMap<u32, ConstInfo>,
+    const_vars: &HashMap<String, ConstInfo>,
+    not_origins: &HashMap<u32, IrValue>,
+    stats: &mut OptStats,
+) -> (IrOp, bool) {
+    match op {
+        IrOp::Value(v) => (
+            IrOp::Value(resolve_val(&v, const_temps, const_vars, stats)),
+            false,
+        ),
+
+        IrOp::Unary { op, val } => {
+            let v = resolve_val(&val, const_temps, const_vars, stats);
+            match (op, &v) {
+                (UnaryOp::Neg, IrValue::ConstNum(n)) => {
+                    (IrOp::Value(IrValue::ConstNum(normalize_zero(-*n))), true)
+                }
+                (UnaryOp::Not, IrValue::ConstFlag(b)) => (IrOp::Value(IrValue::ConstFlag(!*b)), true),
+                (UnaryOp::Not, IrValue::Temp(id)) => {
+                    if let Some(inner) = not_origins.get(id) {
+                        (IrOp::Value(inner.clone()), true)
+                    } else {
+                        (IrOp::Unary { op, val: v }, false)
+                    }
+                }
+                (UnaryOp::Trim, IrValue::ConstText(s)) => {
+                    (IrOp::Value(IrValue::ConstText(s.trim().to_string())), true)
+                }
+                _ => (IrOp::Unary { op, val: v }, false),
+            }
+        }
+
+        IrOp::Binary { op, lhs, rhs } => {
+            let l = resolve_val(&lhs, const_temps, const_vars, stats);
+            let r = resolve_val(&rhs, const_temps, const_vars, stats);
+
+            if let Some(folded) = eval_const_binary(op, &l, &r) {
+                return (IrOp::Value(folded), true);
+            }
+
+            if let Some(simplified) = simplify_identity(op, &l, &r) {
+                return (IrOp::Value(simplified), true);
+            }
+
+            (
+                IrOp::Binary {
+                    op,
+                    lhs: l,
+                    rhs: r,
+                },
+                false,
+            )
+        }
+
+        IrOp::Interpolate { parts } => {
+            let mut merged: Vec<IrInterpPart> = Vec::with_capacity(parts.len());
+            let mut changed = false;
+
+            for part in parts {
+                match part {
+                    IrInterpPart::Lit(s) => push_lit(&mut merged, s),
+                    IrInterpPart::Val { val, ty } => {
+                        let resolved = resolve_val(&val, const_temps, const_vars, stats);
+                        match resolved {
+                            IrValue::ConstText(s) => {
+                                changed = true;
+                                push_lit(&mut merged, s);
+                            }
+                            IrValue::ConstNum(n) => {
+                                changed = true;
+                                push_lit(&mut merged, format_chant_num(n));
+                            }
+                            IrValue::ConstFlag(b) => {
+                                changed = true;
+                                push_lit(&mut merged, if b { "true" } else { "false" }.to_string());
+                            }
+                            other => merged.push(IrInterpPart::Val { val: other, ty }),
+                        }
+                    }
+                }
+            }
+
+            if merged.is_empty() {
+                return (IrOp::Value(IrValue::ConstText(String::new())), true);
+            }
+            if merged.len() == 1 {
+                if let IrInterpPart::Lit(s) = &merged[0] {
+                    return (IrOp::Value(IrValue::ConstText(s.clone())), true);
+                }
+            }
+
+            (IrOp::Interpolate { parts: merged }, changed)
+        }
+
+        IrOp::MakeList { elem, items } => {
+            let new_items: Vec<IrValue> = items
+                .iter()
+                .map(|it| resolve_val(it, const_temps, const_vars, stats))
+                .collect();
+            (
+                IrOp::MakeList {
+                    elem,
+                    items: new_items,
+                },
+                false,
+            )
+        }
+
+        IrOp::IsEmpty { val, ty } => {
+            let v = resolve_val(&val, const_temps, const_vars, stats);
+            if let IrValue::ConstText(s) = &v {
+                return (IrOp::Value(IrValue::ConstFlag(s.is_empty())), true);
+            }
+            if let Some(len) = lookup_list_len(&v, const_temps, const_vars) {
+                return (IrOp::Value(IrValue::ConstFlag(len == 0)), true);
+            }
+            (IrOp::IsEmpty { val: v, ty }, false)
+        }
+
+        IrOp::IsNotEmpty { val, ty } => {
+            let v = resolve_val(&val, const_temps, const_vars, stats);
+            if let IrValue::ConstText(s) = &v {
+                return (IrOp::Value(IrValue::ConstFlag(!s.is_empty())), true);
+            }
+            if let Some(len) = lookup_list_len(&v, const_temps, const_vars) {
+                return (IrOp::Value(IrValue::ConstFlag(len > 0)), true);
+            }
+            (IrOp::IsNotEmpty { val: v, ty }, false)
+        }
+
+        IrOp::CountOf { val, elem } => {
+            let v = resolve_val(&val, const_temps, const_vars, stats);
+            if let Some(len) = lookup_list_len(&v, const_temps, const_vars) {
+                return (IrOp::Value(IrValue::ConstNum(len as f64)), true);
+            }
+            (IrOp::CountOf { val: v, elem }, false)
+        }
+
+        IrOp::Exists(val) => (
+            IrOp::Exists(resolve_val(&val, const_temps, const_vars, stats)),
+            false,
+        ),
+
+        IrOp::NotExists(val) => (
+            IrOp::NotExists(resolve_val(&val, const_temps, const_vars, stats)),
+            false,
+        ),
+    }
+}
+
+fn push_lit(parts: &mut Vec<IrInterpPart>, s: String) {
+    if let Some(IrInterpPart::Lit(prev)) = parts.last_mut() {
+        prev.push_str(&s);
+    } else if !s.is_empty() {
+        parts.push(IrInterpPart::Lit(s));
+    }
+}
+
+fn eval_const_binary(op: BinOp, lhs: &IrValue, rhs: &IrValue) -> Option<IrValue> {
+    match (lhs, rhs) {
+        (IrValue::ConstNum(a), IrValue::ConstNum(b)) => match op {
+            BinOp::Add => {
+                let res = a + b;
+                res.is_finite().then(|| IrValue::ConstNum(normalize_zero(res)))
+            }
+            BinOp::Sub => {
+                let res = a - b;
+                res.is_finite().then(|| IrValue::ConstNum(normalize_zero(res)))
+            }
+            BinOp::Mul => {
+                let res = a * b;
+                res.is_finite().then(|| IrValue::ConstNum(normalize_zero(res)))
+            }
+            BinOp::Div => {
+                if *b == 0.0 {
+                    None
+                } else {
+                    let res = a / b;
+                    res.is_finite().then(|| IrValue::ConstNum(normalize_zero(res)))
+                }
+            }
+            BinOp::Mod => {
+                // Match C backend integer truncation semantics only on whole numbers with non-zero divisor.
+                if a.fract() == 0.0 && b.fract() == 0.0 && *b != 0.0 {
+                    let bi = *b as i64;
+                    if bi != 0 {
+                        let ai = *a as i64;
+                        return Some(IrValue::ConstNum(normalize_zero((ai % bi) as f64)));
+                    }
+                }
+                None
+            }
+            BinOp::Eq | BinOp::Is => Some(IrValue::ConstFlag(a == b)),
+            BinOp::Ne => Some(IrValue::ConstFlag(a != b)),
+            BinOp::Lt => Some(IrValue::ConstFlag(a < b)),
+            BinOp::Le => Some(IrValue::ConstFlag(a <= b)),
+            BinOp::Gt => Some(IrValue::ConstFlag(a > b)),
+            BinOp::Ge => Some(IrValue::ConstFlag(a >= b)),
+            _ => None,
+        },
+
+        (IrValue::ConstText(a), IrValue::ConstText(b)) => match op {
+            BinOp::Eq | BinOp::Is => Some(IrValue::ConstFlag(a == b)),
+            BinOp::Ne => Some(IrValue::ConstFlag(a != b)),
+            BinOp::Contains => Some(IrValue::ConstFlag(a.contains(b.as_str()))),
+            BinOp::StartsWith => Some(IrValue::ConstFlag(a.starts_with(b.as_str()))),
+            BinOp::EndsWith => Some(IrValue::ConstFlag(a.ends_with(b.as_str()))),
+            _ => None,
+        },
+
+        (IrValue::ConstFlag(a), IrValue::ConstFlag(b)) => match op {
+            BinOp::Eq | BinOp::Is => Some(IrValue::ConstFlag(a == b)),
+            BinOp::Ne => Some(IrValue::ConstFlag(a != b)),
+            BinOp::And => Some(IrValue::ConstFlag(*a && *b)),
+            BinOp::Or => Some(IrValue::ConstFlag(*a || *b)),
+            _ => None,
+        },
+
+        _ => None,
+    }
+}
+
+fn simplify_identity(op: BinOp, lhs: &IrValue, rhs: &IrValue) -> Option<IrValue> {
+    match op {
+        BinOp::Add => {
+            if matches!(rhs, IrValue::ConstNum(n) if *n == 0.0) {
+                Some(lhs.clone())
+            } else if matches!(lhs, IrValue::ConstNum(n) if *n == 0.0) {
+                Some(rhs.clone())
+            } else {
+                None
+            }
+        }
+        BinOp::Sub => {
+            if matches!(rhs, IrValue::ConstNum(n) if *n == 0.0) {
+                Some(lhs.clone())
+            } else {
+                None
+            }
+        }
+        BinOp::Mul => {
+            if matches!(rhs, IrValue::ConstNum(n) if *n == 1.0) {
+                Some(lhs.clone())
+            } else if matches!(lhs, IrValue::ConstNum(n) if *n == 1.0) {
+                Some(rhs.clone())
+            } else if matches!(rhs, IrValue::ConstNum(n) if *n == 0.0)
+                || matches!(lhs, IrValue::ConstNum(n) if *n == 0.0)
+            {
+                Some(IrValue::ConstNum(0.0))
+            } else {
+                None
+            }
+        }
+        BinOp::Div => {
+            if matches!(rhs, IrValue::ConstNum(n) if *n == 1.0) {
+                Some(lhs.clone())
+            } else {
+                None
+            }
+        }
+        BinOp::And => match (lhs, rhs) {
+            (_, IrValue::ConstFlag(true)) => Some(lhs.clone()),
+            (IrValue::ConstFlag(true), _) => Some(rhs.clone()),
+            (_, IrValue::ConstFlag(false)) | (IrValue::ConstFlag(false), _) => {
+                Some(IrValue::ConstFlag(false))
+            }
+            _ => None,
+        },
+        BinOp::Or => match (lhs, rhs) {
+            (_, IrValue::ConstFlag(false)) => Some(lhs.clone()),
+            (IrValue::ConstFlag(false), _) => Some(rhs.clone()),
+            (_, IrValue::ConstFlag(true)) | (IrValue::ConstFlag(true), _) => {
+                Some(IrValue::ConstFlag(true))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Formats numbers consistently with C's `snprintf("%.15g", v)` when folding string interpolation.
+pub fn format_chant_num(n: f64) -> String {
+    let v = normalize_zero(n);
+    if !v.is_finite() {
+        return v.to_string();
+    }
+    if v == 0.0 {
+        return "0".to_string();
+    }
+    // Parse scientific notation with 15 significant digits (`.14e`) so rounding matches `%.15g`.
+    let sci = format!("{v:.14e}");
+    let (sign, rest) = if let Some(s) = sci.strip_prefix('-') {
+        ("-", s)
+    } else {
+        ("", sci.as_str())
+    };
+    let (mant, exp_str) = rest.split_once('e').expect("scientific format");
+    let exp: i32 = exp_str.parse().expect("valid exponent");
+
+    let mut digits = String::with_capacity(15);
+    for ch in mant.chars() {
+        if ch != '.' {
+            digits.push(ch);
+        }
+    }
+    while digits.ends_with('0') && digits.len() > 1 {
+        digits.pop();
+    }
+
+    if exp < -4 || exp >= 15 {
+        let mut out = String::with_capacity(24);
+        out.push_str(sign);
+        out.push(digits.as_bytes()[0] as char);
+        if digits.len() > 1 {
+            out.push('.');
+            out.push_str(&digits[1..]);
+        }
+        out.push('e');
+        if exp >= 0 {
+            out.push('+');
+        }
+        out.push_str(&format!("{exp:02}"));
+        return out;
+    }
+
+    let mut out = String::with_capacity(24);
+    out.push_str(sign);
+    if exp < 0 {
+        out.push_str("0.");
+        for _ in 0..(-exp - 1) {
+            out.push('0');
+        }
+        out.push_str(&digits);
+    } else {
+        let int_digits = (exp as usize) + 1;
+        if int_digits >= digits.len() {
+            out.push_str(&digits);
+            for _ in 0..(int_digits - digits.len()) {
+                out.push('0');
+            }
+        } else {
+            out.push_str(&digits[..int_digits]);
+            out.push('.');
+            out.push_str(&digits[int_digits..]);
+        }
+    }
+    out
+}
+
+fn count_instrs(instrs: &[IrInstr]) -> usize {
+    let mut count = 0usize;
+    for instr in instrs {
+        count += 1;
+        match instr {
+            IrInstr::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                count += count_instrs(then_body) + count_instrs(else_body);
+            }
+            IrInstr::Each { body, .. } => {
+                count += count_instrs(body);
+            }
+            _ => {}
+        }
+    }
+    count
+}
+
+fn mark_val_live(
+    val: &IrValue,
+    live_temps: &mut HashSet<u32>,
+    live_vars: &mut HashSet<String>,
+) {
+    match val {
+        IrValue::Temp(id) => {
+            live_temps.insert(*id);
+        }
+        IrValue::Var(name) => {
+            live_vars.insert(name.clone());
+        }
+        IrValue::ConstNum(_) | IrValue::ConstText(_) | IrValue::ConstFlag(_) | IrValue::Args => {}
+    }
+}
+
+fn mark_op_live(op: &IrOp, live_temps: &mut HashSet<u32>, live_vars: &mut HashSet<String>) {
+    match op {
+        IrOp::Value(v)
+        | IrOp::Unary { val: v, .. }
+        | IrOp::IsEmpty { val: v, .. }
+        | IrOp::IsNotEmpty { val: v, .. }
+        | IrOp::CountOf { val: v, .. }
+        | IrOp::Exists(v)
+        | IrOp::NotExists(v) => mark_val_live(v, live_temps, live_vars),
+        IrOp::Binary { lhs, rhs, .. } => {
+            mark_val_live(lhs, live_temps, live_vars);
+            mark_val_live(rhs, live_temps, live_vars);
+        }
+        IrOp::Interpolate { parts } => {
+            for part in parts {
+                if let IrInterpPart::Val { val, .. } = part {
+                    mark_val_live(val, live_temps, live_vars);
+                }
+            }
+        }
+        IrOp::MakeList { items, .. } => {
+            for item in items {
+                mark_val_live(item, live_temps, live_vars);
+            }
+        }
+    }
+}
+
+fn dce_guard(
+    guard: IrGuard,
+    live_temps: &mut HashSet<u32>,
+    live_vars: &mut HashSet<String>,
+    eliminated: &mut usize,
+) -> IrGuard {
+    match guard {
+        IrGuard::Stop { message } => {
+            mark_val_live(&message, live_temps, live_vars);
+            IrGuard::Stop { message }
+        }
+        IrGuard::Skip => IrGuard::Skip,
+        IrGuard::Block(body) => {
+            let mut g_temps = live_temps.clone();
+            let mut g_vars = live_vars.clone();
+            let new_body = dce_block(body, &mut g_temps, &mut g_vars, eliminated);
+            live_temps.extend(g_temps);
+            live_vars.extend(g_vars);
+            IrGuard::Block(new_body)
+        }
+    }
+}
+
+fn dce_block(
+    instrs: Vec<IrInstr>,
+    live_temps: &mut HashSet<u32>,
+    live_vars: &mut HashSet<String>,
+    eliminated: &mut usize,
+) -> Vec<IrInstr> {
+    let mut kept_rev = Vec::with_capacity(instrs.len());
+
+    for instr in instrs.into_iter().rev() {
+        match instr {
+            IrInstr::AssignTemp { dst, ty, op } => {
+                if !live_temps.contains(&dst) {
+                    *eliminated += 1;
+                    continue;
+                }
+                live_temps.remove(&dst);
+                mark_op_live(&op, live_temps, live_vars);
+                kept_rev.push(IrInstr::AssignTemp { dst, ty, op });
+            }
+
+            IrInstr::DeclVar {
+                name,
+                ty,
+                mutable,
+                val,
+            } => {
+                // Keep all mutable bindings intact; only strip dead pure immutable bindings.
+                if !mutable && !live_vars.contains(&name) {
+                    *eliminated += 1;
+                    continue;
+                }
+                live_vars.remove(&name);
+                mark_val_live(&val, live_temps, live_vars);
+                kept_rev.push(IrInstr::DeclVar {
+                    name,
+                    ty,
+                    mutable,
+                    val,
+                });
+            }
+
+            IrInstr::AssignVar { name, ty, op, val } => {
+                if matches!(op, AssignOp::AddAssign | AssignOp::Inc) {
+                    live_vars.insert(name.clone());
+                } else {
+                    live_vars.remove(&name);
+                }
+                if let Some(ref v) = val {
+                    mark_val_live(v, live_temps, live_vars);
+                }
+                kept_rev.push(IrInstr::AssignVar { name, ty, op, val });
+            }
+
+            IrInstr::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                let mut then_temps = live_temps.clone();
+                let mut then_vars = live_vars.clone();
+                let then_dce = dce_block(then_body, &mut then_temps, &mut then_vars, eliminated);
+
+                let mut else_temps = live_temps.clone();
+                let mut else_vars = live_vars.clone();
+                let else_dce = dce_block(else_body, &mut else_temps, &mut else_vars, eliminated);
+
+                if then_dce.is_empty() && else_dce.is_empty() {
+                    *eliminated += 1;
+                    continue;
+                }
+
+                live_temps.clear();
+                live_temps.extend(then_temps);
+                live_temps.extend(else_temps);
+                live_vars.clear();
+                live_vars.extend(then_vars);
+                live_vars.extend(else_vars);
+                mark_val_live(&cond, live_temps, live_vars);
+
+                kept_rev.push(IrInstr::If {
+                    cond,
+                    then_body: then_dce,
+                    else_body: else_dce,
+                });
+            }
+
+            IrInstr::Each {
+                item,
+                item_ty,
+                list,
+                body,
+            } => {
+                // Compute loop live-out fixed point across iterations before pruning `body`.
+                let mut loop_out_temps = live_temps.clone();
+                let mut loop_out_vars = live_vars.clone();
+                for _ in 0..8 {
+                    let mut iter_temps = loop_out_temps.clone();
+                    let mut iter_vars = loop_out_vars.clone();
+                    let mut dummy_elim = 0usize;
+                    let _ = dce_block(body.clone(), &mut iter_temps, &mut iter_vars, &mut dummy_elim);
+                    iter_vars.remove(&item);
+                    mark_val_live(&list, &mut iter_temps, &mut iter_vars);
+
+                    let prev_t_len = loop_out_temps.len();
+                    let prev_v_len = loop_out_vars.len();
+                    loop_out_temps.extend(iter_temps);
+                    loop_out_vars.extend(iter_vars);
+                    if loop_out_temps.len() == prev_t_len && loop_out_vars.len() == prev_v_len {
+                        break;
+                    }
+                }
+
+                let body_dce = dce_block(body, &mut loop_out_temps, &mut loop_out_vars, eliminated);
+                live_temps.extend(loop_out_temps);
+                live_vars.extend(loop_out_vars);
+                live_vars.remove(&item);
+                mark_val_live(&list, live_temps, live_vars);
+
+                kept_rev.push(IrInstr::Each {
+                    item,
+                    item_ty,
+                    list,
+                    body: body_dce,
+                });
+            }
+
+            IrInstr::Show { val, ty } => {
+                mark_val_live(&val, live_temps, live_vars);
+                kept_rev.push(IrInstr::Show { val, ty });
+            }
+
+            IrInstr::Stop { message } => {
+                mark_val_live(&message, live_temps, live_vars);
+                kept_rev.push(IrInstr::Stop { message });
+            }
+
+            IrInstr::Ask {
+                prompt,
+                target,
+                target_is_decl,
+                guard,
+            } => {
+                let guard = dce_guard(guard, live_temps, live_vars, eliminated);
+                if target_is_decl {
+                    live_vars.remove(&target);
+                }
+                mark_val_live(&prompt, live_temps, live_vars);
+                kept_rev.push(IrInstr::Ask {
+                    prompt,
+                    target,
+                    target_is_decl,
+                    guard,
+                });
+            }
+
+            IrInstr::ToNumber {
+                source,
+                target,
+                target_is_decl,
+                guard,
+            } => {
+                let guard = dce_guard(guard, live_temps, live_vars, eliminated);
+                if target_is_decl {
+                    live_vars.remove(&target);
+                }
+                mark_val_live(&source, live_temps, live_vars);
+                kept_rev.push(IrInstr::ToNumber {
+                    source,
+                    target,
+                    target_is_decl,
+                    guard,
+                });
+            }
+
+            IrInstr::Read {
+                mode,
+                path,
+                target,
+                target_is_decl,
+                guard,
+            } => {
+                let guard = dce_guard(guard, live_temps, live_vars, eliminated);
+                if target_is_decl {
+                    live_vars.remove(&target);
+                }
+                mark_val_live(&path, live_temps, live_vars);
+                kept_rev.push(IrInstr::Read {
+                    mode,
+                    path,
+                    target,
+                    target_is_decl,
+                    guard,
+                });
+            }
+
+            IrInstr::Write {
+                content,
+                path,
+                append,
+                guard,
+            } => {
+                let guard = dce_guard(guard, live_temps, live_vars, eliminated);
+                mark_val_live(&content, live_temps, live_vars);
+                mark_val_live(&path, live_temps, live_vars);
+                kept_rev.push(IrInstr::Write {
+                    content,
+                    path,
+                    append,
+                    guard,
+                });
+            }
+
+            IrInstr::Capture {
+                mode,
+                command,
+                target,
+                target_is_decl,
+                guard,
+            } => {
+                let guard = dce_guard(guard, live_temps, live_vars, eliminated);
+                if target_is_decl {
+                    live_vars.remove(&target);
+                }
+                mark_val_live(&command, live_temps, live_vars);
+                kept_rev.push(IrInstr::Capture {
+                    mode,
+                    command,
+                    target,
+                    target_is_decl,
+                    guard,
+                });
+            }
+
+            IrInstr::RunShell {
+                command,
+                target,
+                guard,
+            } => {
+                let guard = dce_guard(guard, live_temps, live_vars, eliminated);
+                if let Some((ref name, is_decl)) = target {
+                    if is_decl {
+                        live_vars.remove(name);
+                    }
+                }
+                mark_val_live(&command, live_temps, live_vars);
+                kept_rev.push(IrInstr::RunShell {
+                    command,
+                    target,
+                    guard,
+                });
+            }
+
+            IrInstr::RunExec { args, guard } => {
+                let guard = dce_guard(guard, live_temps, live_vars, eliminated);
+                mark_val_live(&args, live_temps, live_vars);
+                kept_rev.push(IrInstr::RunExec { args, guard });
+            }
+
+            IrInstr::Env {
+                name,
+                target,
+                target_is_decl,
+                guard,
+            } => {
+                let guard = dce_guard(guard, live_temps, live_vars, eliminated);
+                if target_is_decl {
+                    live_vars.remove(&target);
+                }
+                mark_val_live(&name, live_temps, live_vars);
+                kept_rev.push(IrInstr::Env {
+                    name,
+                    target,
+                    target_is_decl,
+                    guard,
+                });
+            }
+
+            IrInstr::Arg {
+                index,
+                target,
+                target_is_decl,
+                guard,
+            } => {
+                let guard = dce_guard(guard, live_temps, live_vars, eliminated);
+                if target_is_decl {
+                    live_vars.remove(&target);
+                }
+                mark_val_live(&index, live_temps, live_vars);
+                kept_rev.push(IrInstr::Arg {
+                    index,
+                    target,
+                    target_is_decl,
+                    guard,
+                });
+            }
+
+            IrInstr::ListAdd { list, elem_ty, val } => {
+                live_vars.insert(list.clone());
+                mark_val_live(&val, live_temps, live_vars);
+                kept_rev.push(IrInstr::ListAdd { list, elem_ty, val });
+            }
+
+            IrInstr::ListRemove { list, elem_ty, val } => {
+                live_vars.insert(list.clone());
+                mark_val_live(&val, live_temps, live_vars);
+                kept_rev.push(IrInstr::ListRemove { list, elem_ty, val });
+            }
+
+            other @ (IrInstr::Break | IrInstr::Continue | IrInstr::CallTask { .. }) => {
+                kept_rev.push(other);
+            }
+        }
+    }
+
+    kept_rev.reverse();
+    kept_rev
+}
