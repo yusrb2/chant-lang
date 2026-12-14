@@ -247,3 +247,14 @@ Source (.chs) -> Zero-Copy Lexer -> Flat AST -> Strict Checker (E001-E010)
 chant peek examples/ir_opt_demo.chs --to ir --raw   # Before optimization
 chant peek examples/ir_opt_demo.chs --to ir         # After optimization
 ```
+
+---
+
+## 14. Chant V1.0 Stability Guarantee
+
+As of `v1.0.0`, the following surface is frozen across the `v1.x` release series:
+
+1. **Syntax & Type System:** `[var]` containers, `->` flow arrows, mandatory `or` guards, and the 4 locked types (`TEXT`, `NUMBER`, `LIST`, `FLAG`).
+2. **Compiler & Runtime Guarantees:** `chant_core` remains zero-dependency (`std`-only), compiling via `Typed IR -> Optimizer -> ChantArena C99` with `O(1)` bump allocation and leak-free exit cleanup.
+3. **Mentor Guardrails (`E001`–`E010`):** Existing static safety rules, taint tracking, and shell-free `run exec` enforcement remain backward-compatible.
+4. **CLI Interface:** Subcommands `new`, `check`, `build [--static]`, `run [--dry-run|--no-cache]`, `peek --to rust|ir [--raw]`, `fmt [--check]`, `watch [--run]`, and `lsp`.
