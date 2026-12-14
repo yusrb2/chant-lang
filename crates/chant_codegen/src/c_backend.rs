@@ -7,25 +7,249 @@ use chant_core::ast::{
 use chant_core::checker::CheckedProgram;
 use chant_core::lexer::InterpPart;
 
+#[derive(Default)]
+struct UsageFlags {
+    uses_cli_args: bool,
+    uses_text_list: bool,
+    uses_text_list_remove: bool,
+    uses_text_list_clear: bool,
+    uses_num_list: bool,
+    uses_num_list_remove: bool,
+    uses_flag_list: bool,
+    uses_flag_list_remove: bool,
+    uses_stop: bool,
+    uses_ask: bool,
+    uses_to_number: bool,
+    uses_run: bool,
+    uses_exec: bool,
+    uses_exec_list: bool,
+    uses_read_text: bool,
+    uses_read_lines: bool,
+    uses_write: bool,
+    uses_capture_text: bool,
+    uses_capture_lines: bool,
+    uses_env: bool,
+    uses_exists: bool,
+    uses_contains: bool,
+    uses_starts_with: bool,
+    uses_ends_with: bool,
+    uses_trim: bool,
+    uses_fmt_num: bool,
+    uses_fmt_text_list: bool,
+    uses_fmt_num_list: bool,
+    uses_fmt_flag_list: bool,
+}
+
+impl UsageFlags {
+    fn needs_posix(&self) -> bool {
+        self.uses_run
+            || self.uses_capture_text
+            || self.uses_capture_lines
+            || self.uses_exec
+            || self.uses_exists
+    }
+
+    fn needs_list_alloc(&self) -> bool {
+        self.uses_text_list || self.uses_num_list || self.uses_flag_list
+    }
+
+    fn needs_stream_lines(&self) -> bool {
+        self.uses_read_lines || self.uses_capture_lines
+    }
+
+    fn needs_xmalloc(&self) -> bool {
+        self.needs_list_alloc() || self.needs_stream_lines() || self.uses_exec_list
+    }
+}
+
+fn analyze_usage(checked: &CheckedProgram<'_>) -> UsageFlags {
+    let mut u = UsageFlags::default();
+
+    let lookup_sym_ty = |name: &str| -> Type {
+        checked
+            .symbols
+            .iter()
+            .rfind(|s| s.name == name)
+            .map(|s| s.ty)
+            .unwrap_or(Type::Text)
+    };
+
+    for sym in &checked.symbols {
+        match sym.ty {
+            Type::List(Some(ElemType::Number)) => u.uses_num_list = true,
+            Type::List(Some(ElemType::Flag)) => u.uses_flag_list = true,
+            Type::List(_) => u.uses_text_list = true,
+            _ => {}
+        }
+    }
+
+    for expr in &checked.program.exprs {
+        match &expr.kind {
+            ExprKind::Args => {
+                u.uses_cli_args = true;
+                u.uses_text_list = true;
+            }
+            ExprKind::Str { parts, .. } => {
+                for part in parts {
+                    if let InterpPart::Var(v, _) = part {
+                        match lookup_sym_ty(v) {
+                            Type::Number => u.uses_fmt_num = true,
+                            Type::List(Some(ElemType::Number)) => {
+                                u.uses_fmt_num = true;
+                                u.uses_fmt_num_list = true;
+                            }
+                            Type::List(Some(ElemType::Flag)) => u.uses_fmt_flag_list = true,
+                            Type::List(_) => u.uses_fmt_text_list = true,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            ExprKind::Unary {
+                op: UnaryOp::Trim, ..
+            } => u.uses_trim = true,
+            ExprKind::Binary { op, .. } => match op {
+                BinOp::Contains => u.uses_contains = true,
+                BinOp::StartsWith => u.uses_starts_with = true,
+                BinOp::EndsWith => u.uses_ends_with = true,
+                _ => {}
+            },
+            ExprKind::Exists(_) | ExprKind::NotExists(_) => u.uses_exists = true,
+            _ => {}
+        }
+    }
+
+    let check_guard = |g: &Option<Guard>, u: &mut UsageFlags| {
+        if matches!(g, Some(Guard::Stop { .. })) {
+            u.uses_stop = true;
+        }
+    };
+
+    for stmt in &checked.program.stmts {
+        match &stmt.kind {
+            StmtKind::Ask { guard, .. } => {
+                u.uses_ask = true;
+                check_guard(guard, &mut u);
+            }
+            StmtKind::ToNumber { guard, .. } => {
+                u.uses_to_number = true;
+                check_guard(guard, &mut u);
+            }
+            StmtKind::Show { value } => {
+                match checked.expr_types[value.0 as usize] {
+                    Type::Number => u.uses_fmt_num = true,
+                    Type::List(Some(ElemType::Number)) => {
+                        u.uses_fmt_num = true;
+                        u.uses_fmt_num_list = true;
+                    }
+                    Type::List(Some(ElemType::Flag)) => u.uses_fmt_flag_list = true,
+                    Type::List(_) => u.uses_fmt_text_list = true,
+                    _ => {}
+                }
+            }
+            StmtKind::Stop { .. } => u.uses_stop = true,
+            StmtKind::Remove { list, value, .. } => {
+                let elem = match lookup_sym_ty(list) {
+                    Type::List(Some(et)) => et,
+                    _ => ElemType::from_type(checked.expr_types[value.0 as usize])
+                        .unwrap_or(ElemType::Text),
+                };
+                match elem {
+                    ElemType::Text => u.uses_text_list_remove = true,
+                    ElemType::Number => u.uses_num_list_remove = true,
+                    ElemType::Flag => u.uses_flag_list_remove = true,
+                }
+            }
+            StmtKind::Each { list, .. } => {
+                if *list == "args" && !checked.symbols.iter().any(|s| s.name == "args") {
+                    u.uses_cli_args = true;
+                    u.uses_text_list = true;
+                }
+            }
+            StmtKind::Run { guard, .. } => {
+                u.uses_run = true;
+                check_guard(guard, &mut u);
+            }
+            StmtKind::RunExec { args, guard } => {
+                u.uses_exec = true;
+                if !matches!(checked.program.expr(*args).kind, ExprKind::List(_)) {
+                    u.uses_exec_list = true;
+                    u.uses_text_list = true;
+                }
+                check_guard(guard, &mut u);
+            }
+            StmtKind::Read { mode, guard, .. } => {
+                match mode {
+                    ReadMode::Text => u.uses_read_text = true,
+                    ReadMode::Lines => {
+                        u.uses_read_lines = true;
+                        u.uses_text_list = true;
+                        u.uses_text_list_clear = true;
+                    }
+                }
+                check_guard(guard, &mut u);
+            }
+            StmtKind::Write { guard, .. } => {
+                u.uses_write = true;
+                check_guard(guard, &mut u);
+            }
+            StmtKind::Capture { mode, guard, .. } => {
+                match mode {
+                    ReadMode::Text => {
+                        u.uses_capture_text = true;
+                        u.uses_run = true;
+                    }
+                    ReadMode::Lines => {
+                        u.uses_capture_lines = true;
+                        u.uses_text_list = true;
+                        u.uses_text_list_clear = true;
+                    }
+                }
+                check_guard(guard, &mut u);
+            }
+            StmtKind::Arg { guard, .. } => {
+                u.uses_cli_args = true;
+                u.uses_text_list = true;
+                check_guard(guard, &mut u);
+            }
+            StmtKind::Env { guard, .. } => {
+                u.uses_env = true;
+                check_guard(guard, &mut u);
+            }
+            _ => {}
+        }
+    }
+
+    if u.needs_xmalloc() {
+        u.uses_stop = true;
+    }
+
+    u
+}
+
 struct CEmitter<'a, 'src> {
     checked: &'a CheckedProgram<'src>,
+    usage: UsageFlags,
     out: String,
     declared_vars: Vec<HashSet<&'src str>>,
     var_types: Vec<(&'src str, Type)>,
     tmp_counter: usize,
 }
 
-/// Emits minimal dependency-free C99 source from a validated Chant program.
+/// Emits minimal dependency-free C99 source from a validated Chant program (with dead-helper elimination).
 pub fn emit_c(checked: &CheckedProgram<'_>) -> String {
+    let usage = analyze_usage(checked);
     let mut emitter = CEmitter {
         checked,
-        out: String::with_capacity(4096),
+        usage,
+        out: String::with_capacity(2048),
         declared_vars: vec![HashSet::new()],
         var_types: Vec::new(),
         tmp_counter: 0,
     };
 
     emitter.emit_prelude();
+
     let root = checked.program.root.clone();
     let mut task_defs = Vec::new();
     for &id in &root {
@@ -47,11 +271,20 @@ pub fn emit_c(checked: &CheckedProgram<'_>) -> String {
         emitter.out.push_str("}\n\n");
     }
 
-    emitter.out.push_str("int main(int argc, char **argv) {\n");
-    emitter.out.push_str("    chant_cli_args = chant_text_list_new();\n");
-    emitter.out.push_str("    for (int _chant_a = 1; _chant_a < argc; _chant_a++) {\n");
-    emitter.out.push_str("        chant_text_list_add(chant_cli_args, argv[_chant_a]);\n");
-    emitter.out.push_str("    }\n");
+    if emitter.usage.uses_cli_args {
+        emitter.out.push_str("int main(int argc, char **argv) {\n");
+        emitter.out.push_str("    chant_cli_args = chant_text_list_new();\n");
+        emitter
+            .out
+            .push_str("    for (int _chant_a = 1; _chant_a < argc; _chant_a++) {\n");
+        emitter
+            .out
+            .push_str("        chant_text_list_add(chant_cli_args, argv[_chant_a]);\n");
+        emitter.out.push_str("    }\n");
+    } else {
+        emitter.out.push_str("int main(void) {\n");
+    }
+
     emitter.emit_block(&root, 1);
     emitter.out.push_str("    return 0;\n}\n");
     emitter.out
@@ -127,59 +360,49 @@ impl<'a, 'src> CEmitter<'a, 'src> {
     }
 
     fn emit_prelude(&mut self) {
+        if self.usage.needs_posix() {
+            self.out.push_str("#define _POSIX_C_SOURCE 200809L\n");
+        }
+        if self.usage.uses_to_number || self.usage.uses_exec {
+            self.out.push_str("#include <errno.h>\n");
+        }
+        self.out
+            .push_str("#include <stdbool.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n");
+        if self.usage.uses_exec {
+            self.out.push_str("#include <sys/wait.h>\n");
+        }
+        if self.usage.uses_exec || self.usage.uses_exists {
+            self.out.push_str("#include <unistd.h>\n");
+        }
         self.out.push_str(
-            r#"#define _POSIX_C_SOURCE 200809L
-#include <errno.h>
-#include <stdbool.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <unistd.h>
+            "\n#if defined(__GNUC__) || defined(__clang__)\n#define CHANT_UNUSED __attribute__((unused))\n#else\n#define CHANT_UNUSED\n#endif\n\n",
+        );
 
-#if defined(__GNUC__) || defined(__clang__)
-#define CHANT_UNUSED __attribute__((unused))
-#else
-#define CHANT_UNUSED
-#endif
+        if self.usage.uses_text_list {
+            self.out.push_str(
+                "typedef struct {\n    char **items;\n    size_t len;\n    size_t cap;\n} ChantTextListData;\ntypedef ChantTextListData *ChantTextList;\n\n",
+            );
+        }
+        if self.usage.uses_num_list {
+            self.out.push_str(
+                "typedef struct {\n    double *items;\n    size_t len;\n    size_t cap;\n} ChantNumListData;\ntypedef ChantNumListData *ChantNumList;\n\n",
+            );
+        }
+        if self.usage.uses_flag_list {
+            self.out.push_str(
+                "typedef struct {\n    bool *items;\n    size_t len;\n    size_t cap;\n} ChantFlagListData;\ntypedef ChantFlagListData *ChantFlagList;\n\n",
+            );
+        }
 
-typedef struct {
-    char **items;
-    size_t len;
-    size_t cap;
-} ChantTextListData;
-typedef ChantTextListData *ChantTextList;
+        if self.usage.uses_stop {
+            self.out.push_str(
+                "static void chant_stop(const char *msg) {\n    fprintf(stderr, \"Error: %s\\n\", msg);\n    exit(1);\n}\n\n",
+            );
+        }
 
-typedef struct {
-    double *items;
-    size_t len;
-    size_t cap;
-} ChantNumListData;
-typedef ChantNumListData *ChantNumList;
-
-typedef struct {
-    bool *items;
-    size_t len;
-    size_t cap;
-} ChantFlagListData;
-typedef ChantFlagListData *ChantFlagList;
-
-typedef struct {
-    void *ptr;
-    int kind; /* 0 = text, 1 = num, 2 = flag */
-} ChantTrackedAlloc;
-
-static ChantTrackedAlloc *chant_allocs = NULL;
-static size_t chant_allocs_len = 0;
-static size_t chant_allocs_cap = 0;
-static int chant_atexit_registered = 0;
-CHANT_UNUSED static ChantTextList chant_cli_args = NULL;
-
-CHANT_UNUSED static void chant_stop(const char *msg) {
-    fprintf(stderr, "Error: %s\n", msg);
-    exit(1);
-}
-
-static void *chant_xmalloc(size_t sz) {
+        if self.usage.needs_xmalloc() {
+            self.out.push_str(
+                r#"static void *chant_xmalloc(size_t sz) {
     void *p = malloc(sz > 0 ? sz : 1);
     if (!p) chant_stop("Out of memory");
     return p;
@@ -191,33 +414,46 @@ static void *chant_xrealloc(void *ptr, size_t sz) {
     return p;
 }
 
-static char *chant_strdup(const char *s) {
-    size_t n = strlen(s) + 1;
-    char *copy = (char *)chant_xmalloc(n);
-    memcpy(copy, s, n);
-    return copy;
-}
+"#,
+            );
+        }
+
+        if self.usage.needs_list_alloc() {
+            self.out.push_str(
+                r#"typedef struct {
+    void *ptr;
+    int kind;
+} ChantTrackedAlloc;
+
+static ChantTrackedAlloc *chant_allocs = NULL;
+static size_t chant_allocs_len = 0;
+static size_t chant_allocs_cap = 0;
+static int chant_atexit_registered = 0;
 
 static void chant_cleanup_all(void) {
     for (size_t i = 0; i < chant_allocs_len; i++) {
         void *p = chant_allocs[i].ptr;
         int kind = chant_allocs[i].kind;
         if (!p) continue;
-        if (kind == 0) {
-            ChantTextList l = (ChantTextList)p;
-            for (size_t j = 0; j < l->len; j++) free(l->items[j]);
-            free(l->items);
-            free(l);
-        } else if (kind == 1) {
-            ChantNumList l = (ChantNumList)p;
-            free(l->items);
-            free(l);
-        } else if (kind == 2) {
-            ChantFlagList l = (ChantFlagList)p;
-            free(l->items);
-            free(l);
-        }
-    }
+"#,
+            );
+            if self.usage.uses_text_list {
+                self.out.push_str(
+                    "        if (kind == 0) {\n            ChantTextList l = (ChantTextList)p;\n            for (size_t j = 0; j < l->len; j++) free(l->items[j]);\n            free(l->items);\n            free(l);\n        }\n",
+                );
+            }
+            if self.usage.uses_num_list {
+                self.out.push_str(
+                    "        if (kind == 1) {\n            ChantNumList l = (ChantNumList)p;\n            free(l->items);\n            free(l);\n        }\n",
+                );
+            }
+            if self.usage.uses_flag_list {
+                self.out.push_str(
+                    "        if (kind == 2) {\n            ChantFlagList l = (ChantFlagList)p;\n            free(l->items);\n            free(l);\n        }\n",
+                );
+            }
+            self.out.push_str(
+                r#"    }
     free(chant_allocs);
     chant_allocs = NULL;
     chant_allocs_len = 0;
@@ -240,7 +476,25 @@ static void chant_track_alloc(void *ptr, int kind) {
     chant_allocs_len++;
 }
 
-CHANT_UNUSED static ChantTextList chant_text_list_new(void) {
+"#,
+            );
+        }
+
+        if self.usage.uses_cli_args {
+            self.out
+                .push_str("static ChantTextList chant_cli_args = NULL;\n\n");
+        }
+
+        if self.usage.uses_text_list {
+            self.out.push_str(
+                r#"static char *chant_strdup(const char *s) {
+    size_t n = strlen(s) + 1;
+    char *copy = (char *)chant_xmalloc(n);
+    memcpy(copy, s, n);
+    return copy;
+}
+
+static ChantTextList chant_text_list_new(void) {
     ChantTextList l = (ChantTextList)chant_xmalloc(sizeof(ChantTextListData));
     l->items = NULL;
     l->len = 0;
@@ -249,7 +503,7 @@ CHANT_UNUSED static ChantTextList chant_text_list_new(void) {
     return l;
 }
 
-CHANT_UNUSED static void chant_text_list_add(ChantTextList l, const char *s) {
+static void chant_text_list_add(ChantTextList l, const char *s) {
     if (l->len == l->cap) {
         size_t next = l->cap == 0 ? 4 : l->cap * 2;
         l->items = (char **)chant_xrealloc(l->items, next * sizeof(char *));
@@ -258,7 +512,11 @@ CHANT_UNUSED static void chant_text_list_add(ChantTextList l, const char *s) {
     l->items[l->len++] = chant_strdup(s);
 }
 
-CHANT_UNUSED static void chant_text_list_remove(ChantTextList l, const char *s) {
+"#,
+            );
+            if self.usage.uses_text_list_remove {
+                self.out.push_str(
+                    r#"static void chant_text_list_remove(ChantTextList l, const char *s) {
     size_t write = 0;
     for (size_t i = 0; i < l->len; i++) {
         if (strcmp(l->items[i], s) == 0) {
@@ -270,14 +528,26 @@ CHANT_UNUSED static void chant_text_list_remove(ChantTextList l, const char *s) 
     l->len = write;
 }
 
-CHANT_UNUSED static void chant_text_list_clear(ChantTextList l) {
+"#,
+                );
+            }
+            if self.usage.uses_text_list_clear {
+                self.out.push_str(
+                    r#"static void chant_text_list_clear(ChantTextList l) {
     for (size_t i = 0; i < l->len; i++) {
         free(l->items[i]);
     }
     l->len = 0;
 }
 
-CHANT_UNUSED static ChantNumList chant_num_list_new(void) {
+"#,
+                );
+            }
+        }
+
+        if self.usage.uses_num_list {
+            self.out.push_str(
+                r#"static ChantNumList chant_num_list_new(void) {
     ChantNumList l = (ChantNumList)chant_xmalloc(sizeof(ChantNumListData));
     l->items = NULL;
     l->len = 0;
@@ -286,7 +556,7 @@ CHANT_UNUSED static ChantNumList chant_num_list_new(void) {
     return l;
 }
 
-CHANT_UNUSED static void chant_num_list_add(ChantNumList l, double v) {
+static void chant_num_list_add(ChantNumList l, double v) {
     if (l->len == l->cap) {
         size_t next = l->cap == 0 ? 4 : l->cap * 2;
         l->items = (double *)chant_xrealloc(l->items, next * sizeof(double));
@@ -295,7 +565,11 @@ CHANT_UNUSED static void chant_num_list_add(ChantNumList l, double v) {
     l->items[l->len++] = v;
 }
 
-CHANT_UNUSED static void chant_num_list_remove(ChantNumList l, double v) {
+"#,
+            );
+            if self.usage.uses_num_list_remove {
+                self.out.push_str(
+                    r#"static void chant_num_list_remove(ChantNumList l, double v) {
     size_t write = 0;
     for (size_t i = 0; i < l->len; i++) {
         if (l->items[i] != v) {
@@ -305,7 +579,14 @@ CHANT_UNUSED static void chant_num_list_remove(ChantNumList l, double v) {
     l->len = write;
 }
 
-CHANT_UNUSED static ChantFlagList chant_flag_list_new(void) {
+"#,
+                );
+            }
+        }
+
+        if self.usage.uses_flag_list {
+            self.out.push_str(
+                r#"static ChantFlagList chant_flag_list_new(void) {
     ChantFlagList l = (ChantFlagList)chant_xmalloc(sizeof(ChantFlagListData));
     l->items = NULL;
     l->len = 0;
@@ -314,7 +595,7 @@ CHANT_UNUSED static ChantFlagList chant_flag_list_new(void) {
     return l;
 }
 
-CHANT_UNUSED static void chant_flag_list_add(ChantFlagList l, bool v) {
+static void chant_flag_list_add(ChantFlagList l, bool v) {
     if (l->len == l->cap) {
         size_t next = l->cap == 0 ? 4 : l->cap * 2;
         l->items = (bool *)chant_xrealloc(l->items, next * sizeof(bool));
@@ -323,7 +604,11 @@ CHANT_UNUSED static void chant_flag_list_add(ChantFlagList l, bool v) {
     l->items[l->len++] = v;
 }
 
-CHANT_UNUSED static void chant_flag_list_remove(ChantFlagList l, bool v) {
+"#,
+            );
+            if self.usage.uses_flag_list_remove {
+                self.out.push_str(
+                    r#"static void chant_flag_list_remove(ChantFlagList l, bool v) {
     size_t write = 0;
     for (size_t i = 0; i < l->len; i++) {
         if (l->items[i] != v) {
@@ -333,7 +618,14 @@ CHANT_UNUSED static void chant_flag_list_remove(ChantFlagList l, bool v) {
     l->len = write;
 }
 
-CHANT_UNUSED static int chant_ask(const char *prompt, char *buf, size_t cap) {
+"#,
+                );
+            }
+        }
+
+        if self.usage.uses_ask {
+            self.out.push_str(
+                r#"static int chant_ask(const char *prompt, char *buf, size_t cap) {
     if (prompt && prompt[0] != '\0') {
         printf("%s ", prompt);
         fflush(stdout);
@@ -349,7 +641,13 @@ CHANT_UNUSED static int chant_ask(const char *prompt, char *buf, size_t cap) {
     return n > 0;
 }
 
-CHANT_UNUSED static int chant_to_number(const char *s, double *out) {
+"#,
+            );
+        }
+
+        if self.usage.uses_to_number {
+            self.out.push_str(
+                r#"static int chant_to_number(const char *s, double *out) {
     if (!s || s[0] == '\0') return 0;
     errno = 0;
     char *end = NULL;
@@ -361,7 +659,13 @@ CHANT_UNUSED static int chant_to_number(const char *s, double *out) {
     return 1;
 }
 
-CHANT_UNUSED static int chant_run(const char *cmd, char *out, size_t cap) {
+"#,
+            );
+        }
+
+        if self.usage.uses_run {
+            self.out.push_str(
+                r#"static int chant_run(const char *cmd, char *out, size_t cap) {
     if (!out) {
         return system(cmd) == 0;
     }
@@ -381,7 +685,56 @@ CHANT_UNUSED static int chant_run(const char *cmd, char *out, size_t cap) {
     return pclose(fp) == 0;
 }
 
-CHANT_UNUSED static void chant_read_stream_lines(FILE *fp, ChantTextList out) {
+"#,
+            );
+        }
+
+        if self.usage.uses_exec {
+            self.out.push_str(
+                r#"static int chant_exec(char *const *argv) {
+    if (!argv || !argv[0]) return 0;
+    pid_t pid = fork();
+    if (pid < 0) return 0;
+    if (pid == 0) {
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) return 0;
+    }
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+"#,
+            );
+        }
+
+        if self.usage.uses_exec_list {
+            self.out.push_str(
+                r#"static int chant_exec_list(ChantTextList l) {
+    if (!l || l->len == 0) return 0;
+    if (l->len <= 64) {
+        char *stack_argv[65];
+        for (size_t i = 0; i < l->len; i++) stack_argv[i] = l->items[i];
+        stack_argv[l->len] = NULL;
+        return chant_exec(stack_argv);
+    }
+    char **heap_argv = (char **)chant_xmalloc((l->len + 1) * sizeof(char *));
+    for (size_t i = 0; i < l->len; i++) heap_argv[i] = l->items[i];
+    heap_argv[l->len] = NULL;
+    int ok = chant_exec(heap_argv);
+    free(heap_argv);
+    return ok;
+}
+
+"#,
+            );
+        }
+
+        if self.usage.needs_stream_lines() {
+            self.out.push_str(
+                r#"static void chant_read_stream_lines(FILE *fp, ChantTextList out) {
     size_t cap = 256;
     size_t len = 0;
     char *line = (char *)chant_xmalloc(cap);
@@ -408,7 +761,13 @@ CHANT_UNUSED static void chant_read_stream_lines(FILE *fp, ChantTextList out) {
     free(line);
 }
 
-CHANT_UNUSED static int chant_read_text(const char *path, char *buf, size_t cap) {
+"#,
+            );
+        }
+
+        if self.usage.uses_read_text {
+            self.out.push_str(
+                r#"static int chant_read_text(const char *path, char *buf, size_t cap) {
     if (!path || !buf || cap == 0) return 0;
     FILE *fp = fopen(path, "rb");
     if (!fp) {
@@ -422,7 +781,13 @@ CHANT_UNUSED static int chant_read_text(const char *path, char *buf, size_t cap)
     return ok;
 }
 
-CHANT_UNUSED static int chant_read_lines(const char *path, ChantTextList out) {
+"#,
+            );
+        }
+
+        if self.usage.uses_read_lines {
+            self.out.push_str(
+                r#"static int chant_read_lines(const char *path, ChantTextList out) {
     if (!path || !out) return 0;
     FILE *fp = fopen(path, "rb");
     if (!fp) return 0;
@@ -433,7 +798,13 @@ CHANT_UNUSED static int chant_read_lines(const char *path, ChantTextList out) {
     return ok;
 }
 
-CHANT_UNUSED static int chant_write_file(const char *path, const char *content, int append) {
+"#,
+            );
+        }
+
+        if self.usage.uses_write {
+            self.out.push_str(
+                r#"static int chant_write_file(const char *path, const char *content, int append) {
     if (!path || !content) return 0;
     FILE *fp = fopen(path, append ? "ab" : "wb");
     if (!fp) return 0;
@@ -444,11 +815,23 @@ CHANT_UNUSED static int chant_write_file(const char *path, const char *content, 
     return ok;
 }
 
-CHANT_UNUSED static int chant_capture_text(const char *cmd, char *out, size_t cap) {
+"#,
+            );
+        }
+
+        if self.usage.uses_capture_text {
+            self.out.push_str(
+                r#"static int chant_capture_text(const char *cmd, char *out, size_t cap) {
     return chant_run(cmd, out, cap);
 }
 
-CHANT_UNUSED static int chant_capture_lines(const char *cmd, ChantTextList out) {
+"#,
+            );
+        }
+
+        if self.usage.uses_capture_lines {
+            self.out.push_str(
+                r#"static int chant_capture_lines(const char *cmd, ChantTextList out) {
     if (!cmd || !out) return 0;
     FILE *fp = popen(cmd, "r");
     if (!fp) return 0;
@@ -457,7 +840,13 @@ CHANT_UNUSED static int chant_capture_lines(const char *cmd, ChantTextList out) 
     return pclose(fp) == 0;
 }
 
-CHANT_UNUSED static int chant_arg(double idx, char *buf, size_t cap) {
+"#,
+            );
+        }
+
+        if self.usage.uses_cli_args {
+            self.out.push_str(
+                r#"CHANT_UNUSED static int chant_arg(double idx, char *buf, size_t cap) {
     if (!chant_cli_args || !buf || cap == 0) return 0;
     long long i = (long long)idx;
     if (i < 1 || (double)i != idx || (size_t)i > chant_cli_args->len) {
@@ -468,18 +857,53 @@ CHANT_UNUSED static int chant_arg(double idx, char *buf, size_t cap) {
     return 1;
 }
 
-CHANT_UNUSED static bool chant_contains(const char *hay, const char *needle) {
+"#,
+            );
+        }
+
+        if self.usage.uses_env {
+            self.out.push_str(
+                r#"static int chant_env(const char *name, char *buf, size_t cap) {
+    if (!name || !buf || cap == 0) return 0;
+    const char *val = getenv(name);
+    if (!val || val[0] == '\0') {
+        buf[0] = '\0';
+        return 0;
+    }
+    snprintf(buf, cap, "%s", val);
+    return 1;
+}
+
+"#,
+            );
+        }
+
+        if self.usage.uses_contains {
+            self.out.push_str(
+                r#"static bool chant_contains(const char *hay, const char *needle) {
     if (!hay || !needle) return false;
     return strstr(hay, needle) != NULL;
 }
 
-CHANT_UNUSED static bool chant_starts_with(const char *s, const char *prefix) {
+"#,
+            );
+        }
+
+        if self.usage.uses_starts_with {
+            self.out.push_str(
+                r#"static bool chant_starts_with(const char *s, const char *prefix) {
     if (!s || !prefix) return false;
     size_t plen = strlen(prefix);
     return strncmp(s, prefix, plen) == 0;
 }
 
-CHANT_UNUSED static bool chant_ends_with(const char *s, const char *suffix) {
+"#,
+            );
+        }
+
+        if self.usage.uses_ends_with {
+            self.out.push_str(
+                r#"static bool chant_ends_with(const char *s, const char *suffix) {
     if (!s || !suffix) return false;
     size_t slen = strlen(s);
     size_t xlen = strlen(suffix);
@@ -487,7 +911,13 @@ CHANT_UNUSED static bool chant_ends_with(const char *s, const char *suffix) {
     return strcmp(s + (slen - xlen), suffix) == 0;
 }
 
-CHANT_UNUSED static const char *chant_trim(const char *s) {
+"#,
+            );
+        }
+
+        if self.usage.uses_trim {
+            self.out.push_str(
+                r#"static const char *chant_trim(const char *s) {
     static char bufs[4][4096];
     static int idx = 0;
     char *b = bufs[idx];
@@ -507,7 +937,13 @@ CHANT_UNUSED static const char *chant_trim(const char *s) {
     return b;
 }
 
-CHANT_UNUSED static const char *chant_fmt_num(double v) {
+"#,
+            );
+        }
+
+        if self.usage.uses_fmt_num {
+            self.out.push_str(
+                r#"static const char *chant_fmt_num(double v) {
     static char bufs[8][32];
     static int idx = 0;
     char *b = bufs[idx];
@@ -516,7 +952,13 @@ CHANT_UNUSED static const char *chant_fmt_num(double v) {
     return b;
 }
 
-CHANT_UNUSED static const char *chant_fmt_text_list(ChantTextList list) {
+"#,
+            );
+        }
+
+        if self.usage.uses_fmt_text_list {
+            self.out.push_str(
+                r#"static const char *chant_fmt_text_list(ChantTextList list) {
     static char bufs[4][2048];
     static int idx = 0;
     char *b = bufs[idx];
@@ -531,7 +973,13 @@ CHANT_UNUSED static const char *chant_fmt_text_list(ChantTextList list) {
     return b;
 }
 
-CHANT_UNUSED static const char *chant_fmt_num_list(ChantNumList list) {
+"#,
+            );
+        }
+
+        if self.usage.uses_fmt_num_list {
+            self.out.push_str(
+                r#"static const char *chant_fmt_num_list(ChantNumList list) {
     static char bufs[4][2048];
     static int idx = 0;
     char *b = bufs[idx];
@@ -546,7 +994,13 @@ CHANT_UNUSED static const char *chant_fmt_num_list(ChantNumList list) {
     return b;
 }
 
-CHANT_UNUSED static const char *chant_fmt_flag_list(ChantFlagList list) {
+"#,
+            );
+        }
+
+        if self.usage.uses_fmt_flag_list {
+            self.out.push_str(
+                r#"static const char *chant_fmt_flag_list(ChantFlagList list) {
     static char bufs[4][2048];
     static int idx = 0;
     char *b = bufs[idx];
@@ -562,7 +1016,8 @@ CHANT_UNUSED static const char *chant_fmt_flag_list(ChantFlagList list) {
 }
 
 "#,
-        );
+            );
+        }
     }
 
     fn emit_block(&mut self, stmts: &[StmtId], level: usize) {
@@ -864,11 +1319,9 @@ CHANT_UNUSED static const char *chant_fmt_flag_list(ChantFlagList list) {
                 match elem {
                     ElemType::Text => {
                         self.indent(level + 1);
-                        let _ = writeln!(self.out, "CHANT_UNUSED char v_{item}[1024] = \"\";");
-                        self.indent(level + 1);
                         let _ = writeln!(
                             self.out,
-                            "snprintf(v_{item}, sizeof(v_{item}), \"%s\", {list_c}->items[{idx_var}]);"
+                            "CHANT_UNUSED const char *v_{item} = {list_c}->items[{idx_var}];"
                         );
                     }
                     ElemType::Number => {
@@ -913,6 +1366,34 @@ CHANT_UNUSED static const char *chant_fmt_flag_list(ChantFlagList list) {
                 } else {
                     self.indent(level);
                     let _ = writeln!(self.out, "int {ok_var} = chant_run({cmd_c}, NULL, 0);");
+                }
+                if let Some(g) = guard {
+                    self.emit_guard(&ok_var, &g, level);
+                }
+            }
+
+            StmtKind::RunExec { args, guard } => {
+                let ok_var = self.next_tmp("ok");
+                if let ExprKind::List(items) = &self.checked.program.expr(args).kind.clone() {
+                    let mut c_elems = Vec::with_capacity(items.len() + 1);
+                    for &item_id in items {
+                        let s_c = self.emit_text_to_c_expr(item_id, level);
+                        c_elems.push(format!("(char *)({s_c})"));
+                    }
+                    c_elems.push("NULL".to_string());
+                    let argv_var = self.next_tmp("argv");
+                    self.indent(level);
+                    let _ = writeln!(
+                        self.out,
+                        "char *{argv_var}[] = {{ {} }};",
+                        c_elems.join(", ")
+                    );
+                    self.indent(level);
+                    let _ = writeln!(self.out, "int {ok_var} = chant_exec({argv_var});");
+                } else {
+                    let list_c = self.emit_list_expr(args);
+                    self.indent(level);
+                    let _ = writeln!(self.out, "int {ok_var} = chant_exec_list({list_c});");
                 }
                 if let Some(g) = guard {
                     self.emit_guard(&ok_var, &g, level);
@@ -978,6 +1459,29 @@ CHANT_UNUSED static const char *chant_fmt_flag_list(ChantFlagList list) {
                 let _ = writeln!(
                     self.out,
                     "int {ok_var} = chant_arg({idx_c}, v_{target}, sizeof(v_{target}));"
+                );
+                if let Some(g) = guard {
+                    self.emit_guard(&ok_var, &g, level);
+                }
+            }
+
+            StmtKind::Env {
+                name,
+                target,
+                guard,
+                ..
+            } => {
+                let name_c = self.emit_text_to_c_expr(name, level);
+                if !self.is_declared(target) {
+                    self.mark_declared(target, Type::Text);
+                    self.indent(level);
+                    let _ = writeln!(self.out, "CHANT_UNUSED char v_{target}[1024] = \"\";");
+                }
+                let ok_var = self.next_tmp("ok");
+                self.indent(level);
+                let _ = writeln!(
+                    self.out,
+                    "int {ok_var} = chant_env({name_c}, v_{target}, sizeof(v_{target}));"
                 );
                 if let Some(g) = guard {
                     self.emit_guard(&ok_var, &g, level);
@@ -1129,12 +1633,15 @@ CHANT_UNUSED static const char *chant_fmt_flag_list(ChantFlagList list) {
         elem: ElemType,
         level: usize,
     ) -> String {
-        if let ExprKind::Var(name) = self.checked.program.expr(expr_id).kind {
-            return format!("v_{name}");
+        match self.checked.program.expr(expr_id).kind {
+            ExprKind::Var(name) => format!("v_{name}"),
+            ExprKind::Args => "chant_cli_args".to_string(),
+            _ => {
+                let tmp = self.next_tmp("list");
+                self.emit_list_decl(expr_id, &tmp, elem, level);
+                tmp
+            }
         }
-        let tmp = self.next_tmp("list");
-        self.emit_list_decl(expr_id, &tmp, elem, level);
-        tmp
     }
 
     fn emit_list_expr(&self, expr_id: ExprId) -> String {
@@ -1238,6 +1745,14 @@ CHANT_UNUSED static const char *chant_fmt_flag_list(ChantFlagList list) {
             },
             ExprKind::CountOf(inner) => {
                 format!("((double)({}->len))", self.emit_list_expr(inner))
+            }
+            ExprKind::Exists(inner) => {
+                let p_c = self.emit_text_to_c_expr(inner, level);
+                format!("(access({p_c}, F_OK) == 0)")
+            }
+            ExprKind::NotExists(inner) => {
+                let p_c = self.emit_text_to_c_expr(inner, level);
+                format!("(access({p_c}, F_OK) != 0)")
             }
             ExprKind::Binary { op, lhs, rhs } => {
                 let lty = self.expr_type(lhs);
