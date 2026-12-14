@@ -6,7 +6,7 @@ use std::process::{self, Command, Stdio};
 
 use chant_codegen::{c_backend, rust_peek};
 use chant_core::ast::{
-    AssignOp, BinOp, ExprId, ExprKind, Guard, StmtId, StmtKind, UnaryOp,
+    AssignOp, BinOp, ExprId, ExprKind, Guard, ReadMode, StmtId, StmtKind, UnaryOp,
 };
 use chant_core::checker::CheckedProgram;
 use chant_core::compile_frontend;
@@ -39,7 +39,7 @@ fn main() {
 
 fn print_usage() {
     println!(
-        "Chant Compiler & CLI (V0.2)\n\n\
+        "Chant Compiler & CLI (V0.3)\n\n\
          USAGE:\n\
          \tchant new <file.chs>               Create a new starter Chant script\n\
          \tchant check <file.chs>             Validate syntax, types, and guardrails\n\
@@ -402,6 +402,7 @@ enum SimFlow {
 struct DryRunner<'a, 'src> {
     checked: &'a CheckedProgram<'src>,
     env: HashMap<&'src str, SimVal>,
+    vfs: HashMap<String, String>,
     numeric_ask_vars: HashSet<&'src str>,
 }
 
@@ -416,6 +417,7 @@ fn simulate_dry_run(checked: &CheckedProgram<'_>) -> i32 {
     let mut runner = DryRunner {
         checked,
         env: HashMap::new(),
+        vfs: HashMap::new(),
         numeric_ask_vars,
     };
 
@@ -578,6 +580,68 @@ impl<'a, 'src> DryRunner<'a, 'src> {
                 if let Some((t_name, _)) = target {
                     self.env
                         .insert(t_name, SimVal::Text("(dry-run)".to_string()));
+                }
+            }
+            StmtKind::Write {
+                content,
+                path,
+                append,
+                ..
+            } => {
+                let data = self.eval_expr(content).display();
+                let p = self.eval_expr(path).display();
+                let bytes = data.len();
+                if append {
+                    self.vfs.entry(p.clone()).or_default().push_str(&data);
+                    println!("[DRY-RUN] append {bytes} bytes to \"{p}\" (virtual FS)");
+                } else {
+                    self.vfs.insert(p.clone(), data);
+                    println!("[DRY-RUN] write {bytes} bytes to \"{p}\" (virtual FS)");
+                }
+            }
+            StmtKind::Read {
+                mode, path, target, ..
+            } => {
+                let p = self.eval_expr(path).display();
+                let content = self
+                    .vfs
+                    .get(&p)
+                    .cloned()
+                    .unwrap_or_else(|| "sample content\nsecond line\n".to_string());
+                match mode {
+                    ReadMode::Text => {
+                        println!("[DRY-RUN] read text from \"{p}\" -> [{target}] ({} bytes)", content.len());
+                        self.env.insert(target, SimVal::Text(content));
+                    }
+                    ReadMode::Lines => {
+                        let lines: Vec<SimVal> =
+                            content.lines().map(|l| SimVal::Text(l.to_string())).collect();
+                        println!("[DRY-RUN] read lines from \"{p}\" -> [{target}] ({} lines)", lines.len());
+                        self.env.insert(target, SimVal::List(lines));
+                    }
+                }
+            }
+            StmtKind::Capture {
+                mode,
+                command,
+                target,
+                ..
+            } => {
+                let cmd = self.eval_expr(command).display();
+                match mode {
+                    ReadMode::Text => {
+                        println!("[DRY-RUN] skipped OS capture text: `{cmd}` -> [{target}]");
+                        self.env
+                            .insert(target, SimVal::Text("(dry-run output)".to_string()));
+                    }
+                    ReadMode::Lines => {
+                        let sample = vec![
+                            SimVal::Text("sample-1".to_string()),
+                            SimVal::Text("sample-2".to_string()),
+                        ];
+                        println!("[DRY-RUN] skipped OS capture lines: `{cmd}` -> [{target}]");
+                        self.env.insert(target, SimVal::List(sample));
+                    }
                 }
             }
         }
