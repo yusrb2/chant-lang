@@ -160,7 +160,8 @@ fn fold_block(
                     IrOp::Value(IrValue::ConstFlag(b)) => {
                         const_temps.insert(dst, ConstInfo::Flag(*b));
                     }
-                    IrOp::MakeList { items, .. } => {
+                    IrOp::MakeMap(_) => {}
+        IrOp::MakeList { items, .. } => {
                         const_temps.insert(dst, ConstInfo::ListLen(items.len()));
                     }
                     IrOp::Unary {
@@ -482,6 +483,72 @@ fn fold_block(
                 out.push(IrInstr::ListRemove { list, elem_ty, val });
             }
 
+            IrInstr::MapSet {
+                map,
+                val_ty,
+                key,
+                val,
+            } => {
+                let key = resolve_val(&key, const_temps, const_vars, stats);
+                let val = resolve_val(&val, const_temps, const_vars, stats);
+                const_vars.remove(&map);
+                out.push(IrInstr::MapSet {
+                    map,
+                    val_ty,
+                    key,
+                    val,
+                });
+            }
+
+            IrInstr::MapGet {
+                map,
+                val_ty,
+                key,
+                target,
+                target_is_decl,
+                default_val,
+                guard,
+            } => {
+                let key = resolve_val(&key, const_temps, const_vars, stats);
+                let default_val = default_val.map(|v| resolve_val(&v, const_temps, const_vars, stats));
+                let guard = guard.map(|g| fold_guard(g, const_temps, const_vars, not_origins, stats));
+                const_vars.remove(&target);
+                out.push(IrInstr::MapGet {
+                    map,
+                    val_ty,
+                    key,
+                    target,
+                    target_is_decl,
+                    default_val,
+                    guard,
+                });
+            }
+
+            IrInstr::EachMap {
+                item,
+                map,
+                val_ty,
+                body,
+            } => {
+                let mut child_vars = const_vars.clone();
+                child_vars.remove(&item);
+                let mut child_body = Vec::with_capacity(body.len());
+                fold_block(
+                    body,
+                    &mut const_temps.clone(),
+                    &mut child_vars,
+                    &mut not_origins.clone(),
+                    &mut child_body,
+                    stats,
+                );
+                out.push(IrInstr::EachMap {
+                    item,
+                    map,
+                    val_ty,
+                    body: child_body,
+                });
+            }
+
             other @ (IrInstr::Break | IrInstr::Continue | IrInstr::CallTask { .. }) => {
                 out.push(other);
             }
@@ -626,6 +693,8 @@ fn fold_op(
             )
         }
 
+        IrOp::MakeMap(mvt) => (IrOp::MakeMap(mvt), false),
+
         IrOp::IsEmpty { val, ty } => {
             let v = resolve_val(&val, const_temps, const_vars, stats);
             if let IrValue::ConstText(s) = &v {
@@ -648,12 +717,12 @@ fn fold_op(
             (IrOp::IsNotEmpty { val: v, ty }, false)
         }
 
-        IrOp::CountOf { val, elem } => {
+        IrOp::CountOf { val, ty } => {
             let v = resolve_val(&val, const_temps, const_vars, stats);
             if let Some(len) = lookup_list_len(&v, const_temps, const_vars) {
                 return (IrOp::Value(IrValue::ConstNum(len as f64)), true);
             }
-            (IrOp::CountOf { val: v, elem }, false)
+            (IrOp::CountOf { val: v, ty }, false)
         }
 
         IrOp::Exists(val) => (
@@ -879,7 +948,7 @@ fn count_instrs(instrs: &[IrInstr]) -> usize {
             } => {
                 count += count_instrs(then_body) + count_instrs(else_body);
             }
-            IrInstr::Each { body, .. } => {
+            IrInstr::Each { body, .. } | IrInstr::EachMap { body, .. } => {
                 count += count_instrs(body);
             }
             _ => {}
@@ -924,6 +993,7 @@ fn mark_op_live(op: &IrOp, live_temps: &mut HashSet<u32>, live_vars: &mut HashSe
                 }
             }
         }
+        IrOp::MakeMap(_) => {}
         IrOp::MakeList { items, .. } => {
             for item in items {
                 mark_val_live(item, live_temps, live_vars);
@@ -1261,6 +1331,91 @@ fn dce_block(
                 live_vars.insert(list.clone());
                 mark_val_live(&val, live_temps, live_vars);
                 kept_rev.push(IrInstr::ListRemove { list, elem_ty, val });
+            }
+
+            IrInstr::MapSet {
+                map,
+                val_ty,
+                key,
+                val,
+            } => {
+                live_vars.insert(map.clone());
+                mark_val_live(&key, live_temps, live_vars);
+                mark_val_live(&val, live_temps, live_vars);
+                kept_rev.push(IrInstr::MapSet {
+                    map,
+                    val_ty,
+                    key,
+                    val,
+                });
+            }
+
+            IrInstr::MapGet {
+                map,
+                val_ty,
+                key,
+                target,
+                target_is_decl,
+                default_val,
+                guard,
+            } => {
+                let guard = guard.map(|g| dce_guard(g, live_temps, live_vars, eliminated));
+                if target_is_decl {
+                    live_vars.remove(&target);
+                }
+                live_vars.insert(map.clone());
+                mark_val_live(&key, live_temps, live_vars);
+                if let Some(ref dv) = default_val {
+                    mark_val_live(dv, live_temps, live_vars);
+                }
+                kept_rev.push(IrInstr::MapGet {
+                    map,
+                    val_ty,
+                    key,
+                    target,
+                    target_is_decl,
+                    default_val,
+                    guard,
+                });
+            }
+
+            IrInstr::EachMap {
+                item,
+                map,
+                val_ty,
+                body,
+            } => {
+                let mut loop_out_temps = live_temps.clone();
+                let mut loop_out_vars = live_vars.clone();
+                for _ in 0..8 {
+                    let mut iter_temps = loop_out_temps.clone();
+                    let mut iter_vars = loop_out_vars.clone();
+                    let mut dummy_elim = 0usize;
+                    let _ = dce_block(body.clone(), &mut iter_temps, &mut iter_vars, &mut dummy_elim);
+                    iter_vars.remove(&item);
+                    iter_vars.insert(map.clone());
+
+                    let prev_t_len = loop_out_temps.len();
+                    let prev_v_len = loop_out_vars.len();
+                    loop_out_temps.extend(iter_temps);
+                    loop_out_vars.extend(iter_vars);
+                    if loop_out_temps.len() == prev_t_len && loop_out_vars.len() == prev_v_len {
+                        break;
+                    }
+                }
+
+                let body_dce = dce_block(body, &mut loop_out_temps, &mut loop_out_vars, eliminated);
+                live_temps.extend(loop_out_temps);
+                live_vars.extend(loop_out_vars);
+                live_vars.remove(&item);
+                live_vars.insert(map.clone());
+
+                kept_rev.push(IrInstr::EachMap {
+                    item,
+                    map,
+                    val_ty,
+                    body: body_dce,
+                });
             }
 
             other @ (IrInstr::Break | IrInstr::Continue | IrInstr::CallTask { .. }) => {

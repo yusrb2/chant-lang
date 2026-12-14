@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
-use chant_core::ast::{AssignOp, BinOp, ElemType, ReadMode, Type, UnaryOp};
+use chant_core::ast::{AssignOp, BinOp, ElemType, MapValType, ReadMode, Type, UnaryOp};
 use chant_core::checker::CheckedProgram;
 use chant_core::ir::{
     normalize_zero, IrGuard, IrInstr, IrInterpPart, IrOp, IrProgram, IrTask, IrValue,
@@ -30,6 +30,17 @@ pub fn emit_rust_from_ir(ir: &IrProgram) -> String {
     });
     let needs_args = any_val_matches(ir, &|v| matches!(v, IrValue::Args))
         || any_instr_matches(ir, &|i| matches!(i, IrInstr::Arg { .. }));
+    let needs_map_import = any_instr_matches(ir, &|i| {
+        matches!(
+            i,
+            IrInstr::AssignTemp {
+                op: IrOp::MakeMap(_),
+                ..
+            } | IrInstr::MapSet { .. }
+                | IrInstr::MapGet { .. }
+                | IrInstr::EachMap { .. }
+        )
+    });
 
     let mut temp_uses = HashMap::new();
     for task in &ir.tasks {
@@ -47,7 +58,13 @@ pub fn emit_rust_from_ir(ir: &IrProgram) -> String {
     };
 
     if emitter.needs_ask_helper {
-        emitter.out.push_str("use std::io::{self, Write};\n\n");
+        emitter.out.push_str("use std::io::{self, Write};\n");
+    }
+    if needs_map_import {
+        emitter.out.push_str("use std::collections::HashMap;\n");
+    }
+    if emitter.needs_ask_helper || needs_map_import {
+        emitter.out.push('\n');
     }
 
     emitter.out.push_str("fn main() {\n");
@@ -172,6 +189,15 @@ fn any_instr_matches(ir: &IrProgram, pred: &dyn Fn(&IrInstr) -> bool) -> bool {
                         return true;
                     }
                 }
+                IrInstr::MapGet {
+                    guard: Some(IrGuard::Block(b)),
+                    ..
+                }
+                | IrInstr::EachMap { body: b, .. } => {
+                    if walk(b, pred) {
+                        return true;
+                    }
+                }
                 _ => {}
             }
         }
@@ -195,6 +221,7 @@ fn any_val_matches(ir: &IrProgram, pred: &dyn Fn(&IrValue) -> bool) -> bool {
                 .iter()
                 .any(|p| matches!(p, IrInterpPart::Val { val, .. } if pred(val))),
             IrOp::MakeList { items, .. } => items.iter().any(pred),
+            IrOp::MakeMap(_) => false,
         }
     }
     fn walk_guard(g: &IrGuard, pred: &dyn Fn(&IrValue) -> bool) -> bool {
@@ -240,6 +267,18 @@ fn any_val_matches(ir: &IrProgram, pred: &dyn Fn(&IrValue) -> bool) -> bool {
                 IrInstr::RunExec { args, guard } => pred(args) || walk_guard(guard, pred),
                 IrInstr::Env { name, guard, .. } => pred(name) || walk_guard(guard, pred),
                 IrInstr::Arg { index, guard, .. } => pred(index) || walk_guard(guard, pred),
+                IrInstr::MapSet { key, val, .. } => pred(key) || pred(val),
+                IrInstr::MapGet {
+                    key,
+                    default_val,
+                    guard,
+                    ..
+                } => {
+                    pred(key)
+                        || default_val.as_ref().is_some_and(pred)
+                        || guard.as_ref().is_some_and(|g| walk_guard(g, pred))
+                }
+                IrInstr::EachMap { body, .. } => walk(body, pred),
                 IrInstr::Break | IrInstr::Continue | IrInstr::CallTask { .. } => false,
             };
             if hit {
@@ -284,6 +323,7 @@ fn count_uses_block(instrs: &[IrInstr], uses: &mut HashMap<u32, usize>) {
                         count_val(it, uses);
                     }
                 }
+                IrOp::MakeMap(_) => {}
             },
             IrInstr::DeclVar { val, .. }
             | IrInstr::Show { val, .. }
@@ -351,6 +391,25 @@ fn count_uses_block(instrs: &[IrInstr], uses: &mut HashMap<u32, usize>) {
                 count_val(index, uses);
                 count_uses_guard(guard, uses);
             }
+            IrInstr::MapSet { key, val, .. } => {
+                count_val(key, uses);
+                count_val(val, uses);
+            }
+            IrInstr::MapGet {
+                key,
+                default_val,
+                guard,
+                ..
+            } => {
+                count_val(key, uses);
+                if let Some(dv) = default_val {
+                    count_val(dv, uses);
+                }
+                if let Some(g) = guard {
+                    count_uses_guard(g, uses);
+                }
+            }
+            IrInstr::EachMap { body, .. } => count_uses_block(body, uses),
             IrInstr::Break | IrInstr::Continue | IrInstr::CallTask { .. } => {}
         }
     }
@@ -443,7 +502,7 @@ impl RustEmitter {
             match part {
                 IrInterpPart::Lit(l) => fmt_str.push_str(&escape_rust_fmt(l)),
                 IrInterpPart::Val { val, ty } => {
-                    if matches!(ty, Type::List(_)) {
+                    if matches!(ty, Type::List(_) | Type::MapText | Type::MapNumber) {
                         fmt_str.push_str("{:?}");
                     } else {
                         fmt_str.push_str("{}");
@@ -555,7 +614,7 @@ impl RustEmitter {
                     return;
                 }
                 let rs = self.val_to_rust(val);
-                if matches!(ty, Type::List(_)) {
+                if matches!(ty, Type::List(_) | Type::MapText | Type::MapNumber) {
                     let _ = writeln!(self.out, "println!(\"{{:?}}\", {rs});");
                 } else {
                     let _ = writeln!(self.out, "println!(\"{{}}\", {rs});");
@@ -761,6 +820,68 @@ impl RustEmitter {
                     format!("std::env::var({name_rs}).ok().filter(|v| !v.is_empty())");
                 self.emit_fallible_bind(target, &opt_expr, guard, level, "String::new()");
             }
+
+            IrInstr::MapSet { map, key, val, .. } => {
+                let k_rs = self.val_to_rust(key);
+                let v_rs = self.val_to_rust(val);
+                self.indent(level);
+                let _ = writeln!(self.out, "{map}.insert({k_rs}, {v_rs});");
+            }
+
+            IrInstr::MapGet {
+                map,
+                val_ty,
+                key,
+                target,
+                default_val,
+                guard,
+                ..
+            } => {
+                let k_rs = self.val_to_str_arg(key);
+                let clone_fn = if *val_ty == MapValType::Text {
+                    ".cloned()"
+                } else {
+                    ".copied()"
+                };
+                if let Some(dv) = default_val {
+                    let dv_rs = self.val_to_rust(dv);
+                    let already = self.is_declared(target);
+                    if !already {
+                        self.mark_declared(target);
+                    }
+                    let prefix = if already { "" } else { "let " };
+                    self.indent(level);
+                    let _ = writeln!(
+                        self.out,
+                        "{prefix}{target} = {map}.get({k_rs}){clone_fn}.unwrap_or({dv_rs});"
+                    );
+                } else {
+                    let fallback = if *val_ty == MapValType::Text {
+                        "String::new()"
+                    } else {
+                        "0.0"
+                    };
+                    let g = guard.as_ref().unwrap_or(&IrGuard::Skip);
+                    self.emit_fallible_bind(
+                        target,
+                        &format!("{map}.get({k_rs}){clone_fn}"),
+                        g,
+                        level,
+                        fallback,
+                    );
+                }
+            }
+
+            IrInstr::EachMap { item, map, body, .. } => {
+                self.indent(level);
+                let _ = writeln!(self.out, "for {item} in {map}.keys() {{");
+                self.push_scope();
+                self.mark_declared(item);
+                self.emit_block(body, level + 1);
+                self.pop_scope();
+                self.indent(level);
+                self.out.push_str("}\n");
+            }
         }
     }
 
@@ -787,6 +908,11 @@ impl RustEmitter {
                     };
                     return format!("{l}.{method}({r})");
                 }
+                if *b_op == BinOp::Has {
+                    let l = self.val_to_rust(lhs);
+                    let r = self.val_to_str_arg(rhs);
+                    return format!("{l}.contains_key({r})");
+                }
                 let l = self.val_to_rust(lhs);
                 let r = self.val_to_rust(rhs);
                 let sym = match b_op {
@@ -803,7 +929,9 @@ impl RustEmitter {
                     BinOp::Ge => ">=",
                     BinOp::And => "&&",
                     BinOp::Or => "||",
-                    BinOp::Contains | BinOp::StartsWith | BinOp::EndsWith => unreachable!(),
+                    BinOp::Has | BinOp::Contains | BinOp::StartsWith | BinOp::EndsWith => {
+                        unreachable!()
+                    }
                 };
                 format!("({l} {sym} {r})")
             }
@@ -827,6 +955,8 @@ impl RustEmitter {
                 let elems: Vec<String> = items.iter().map(|it| self.val_to_rust(it)).collect();
                 format!("vec![{}]", elems.join(", "))
             }
+            IrOp::MakeMap(MapValType::Text) => "HashMap::<String, String>::new()".to_string(),
+            IrOp::MakeMap(MapValType::Number) => "HashMap::<String, f64>::new()".to_string(),
             IrOp::IsEmpty { val, .. } => {
                 let inner = self.val_to_rust(val);
                 format!("{inner}.is_empty()")

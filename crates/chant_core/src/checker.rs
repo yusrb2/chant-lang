@@ -1,6 +1,6 @@
 use crate::ast::{
-    AssignOp, BinOp, ElemType, ExprId, ExprKind, Guard, Program, ReadMode, StmtId, StmtKind, Type,
-    UnaryOp,
+    AssignOp, BinOp, ElemType, ExprId, ExprKind, Guard, MapValType, Program, ReadMode, StmtId,
+    StmtKind, Type, UnaryOp,
 };
 use crate::diagnostics::Diagnostic;
 use crate::lexer::InterpPart;
@@ -685,6 +685,7 @@ impl<'src> Checker<'src> {
                         (self.symbols[list_idx].ty, self.symbols[list_idx].tainted);
                     match list_ty {
                         Type::List(Some(et)) => (et, tainted),
+                        Type::MapText | Type::MapNumber => (ElemType::Text, tainted),
                         Type::List(None) => {
                             self.diags.push(Diagnostic::error(
                                 "E001",
@@ -701,8 +702,8 @@ impl<'src> Checker<'src> {
                             self.diags.push(Diagnostic::error(
                                 "E001",
                                 "Strict Type Lock Violation",
-                                format!("`each` requires a LIST to iterate over, but `{list}` is {other}."),
-                                "Pass a LIST variable after `in`.",
+                                format!("`each` requires a LIST or MAP to iterate over, but `{list}` is {other}."),
+                                "Pass a LIST or MAP variable after `in`.",
                                 list_span,
                             ));
                             return;
@@ -938,6 +939,148 @@ impl<'src> Checker<'src> {
                 // Environment variables are external untrusted input.
                 self.check_arrow_target(target, target_span, Type::Text, true, "env");
             }
+
+            StmtKind::MapSet {
+                map,
+                map_span,
+                key,
+                value,
+            } => {
+                let key_eval = self.check_expr(key);
+                if let Some(kt) = key_eval.ty {
+                    if kt != Type::Text {
+                        self.diags.push(Diagnostic::error(
+                            "E001",
+                            "Strict Type Lock Violation",
+                            format!("Map keys must be TEXT, found {kt}."),
+                            "Pass a TEXT key inside `set map[key] = value`.",
+                            self.program.expr(key).span,
+                        ));
+                    }
+                }
+                let val_eval = self.check_expr(value);
+                let Some(sym_idx) = self.lookup(map) else {
+                    self.diags.push(Diagnostic::error(
+                        "E007",
+                        "Undefined Variable",
+                        format!("Map variable `{map}` has not been declared yet."),
+                        format!("Declare it first, e.g. `mut {map}: map of NUMBER`."),
+                        map_span,
+                    ));
+                    return;
+                };
+                if !self.symbols[sym_idx].mutable {
+                    self.diags.push(Diagnostic::error(
+                        "E002",
+                        "Immutability Violation",
+                        format!("Cannot modify `{map}` via `set` because maps are immutable by default."),
+                        format!("Change the declaration to `mut {map}: map of ...`."),
+                        map_span,
+                    ));
+                    return;
+                }
+                let expected_val_ty = match self.symbols[sym_idx].ty {
+                    Type::MapText => Type::Text,
+                    Type::MapNumber => Type::Number,
+                    other => {
+                        self.diags.push(Diagnostic::error(
+                            "E001",
+                            "Strict Type Lock Violation",
+                            format!("`set` requires a MAP variable, but `{map}` is {other}."),
+                            "Pass a MAP<TEXT, TEXT> or MAP<TEXT, NUMBER> variable to `set`.",
+                            map_span,
+                        ));
+                        return;
+                    }
+                };
+                if let Some(vt) = val_eval.ty {
+                    if vt != expected_val_ty {
+                        self.diags.push(Diagnostic::error(
+                            "E001",
+                            "Strict Type Lock Violation",
+                            format!(
+                                "Cannot insert {vt} into `{map}`, which expects {expected_val_ty} values."
+                            ),
+                            format!("Insert a {expected_val_ty} value into `{map}`."),
+                            self.program.expr(value).span,
+                        ));
+                    }
+                }
+                self.symbols[sym_idx].tainted |= key_eval.tainted || val_eval.tainted;
+            }
+
+            StmtKind::MapGet {
+                map,
+                map_span,
+                key,
+                target,
+                target_span,
+                default_val,
+                guard,
+            } => {
+                let key_eval = self.check_expr(key);
+                if let Some(kt) = key_eval.ty {
+                    if kt != Type::Text {
+                        self.diags.push(Diagnostic::error(
+                            "E001",
+                            "Strict Type Lock Violation",
+                            format!("Map lookup keys must be TEXT, found {kt}."),
+                            "Pass a TEXT key inside `get map[key]`.",
+                            self.program.expr(key).span,
+                        ));
+                    }
+                }
+                let Some(sym_idx) = self.lookup(map) else {
+                    self.diags.push(Diagnostic::error(
+                        "E007",
+                        "Undefined Variable",
+                        format!("Map variable `{map}` has not been declared yet."),
+                        format!("Declare `{map}` before reading from it."),
+                        map_span,
+                    ));
+                    return;
+                };
+                let (val_ty, map_tainted) = match self.symbols[sym_idx].ty {
+                    Type::MapText => (Type::Text, self.symbols[sym_idx].tainted),
+                    Type::MapNumber => (Type::Number, self.symbols[sym_idx].tainted),
+                    other => {
+                        self.diags.push(Diagnostic::error(
+                            "E001",
+                            "Strict Type Lock Violation",
+                            format!("`get` requires a MAP variable, but `{map}` is {other}."),
+                            "Pass a MAP<TEXT, TEXT> or MAP<TEXT, NUMBER> variable to `get`.",
+                            map_span,
+                        ));
+                        return;
+                    }
+                };
+                if let Some(def_id) = default_val {
+                    let def_eval = self.check_expr(def_id);
+                    if let Some(dt) = def_eval.ty {
+                        if dt != val_ty {
+                            self.diags.push(Diagnostic::error(
+                                "E001",
+                                "Strict Type Lock Violation",
+                                format!(
+                                    "Fallback value for `get {map}[...]` must be {val_ty}, found {dt}."
+                                ),
+                                format!("Provide a {val_ty} fallback after `or`."),
+                                self.program.expr(def_id).span,
+                            ));
+                        }
+                    }
+                    self.check_arrow_target(
+                        target,
+                        target_span,
+                        val_ty,
+                        map_tainted || def_eval.tainted,
+                        "get",
+                    );
+                } else {
+                    self.check_guard(&guard, "get", stmt.span, depth);
+                    self.check_arrow_target(target, target_span, val_ty, map_tainted, "get");
+                }
+            }
         }
     }
 
@@ -972,6 +1115,13 @@ impl<'src> Checker<'src> {
             },
             ExprKind::Bool(_) => ExprEval {
                 ty: Some(Type::Flag),
+                tainted: false,
+            },
+            ExprKind::MapInit(mvt) => ExprEval {
+                ty: Some(match mvt {
+                    MapValType::Text => Type::MapText,
+                    MapValType::Number => Type::MapNumber,
+                }),
                 tainted: false,
             },
             ExprKind::Args => ExprEval {
@@ -1107,16 +1257,18 @@ impl<'src> Checker<'src> {
                     "is not empty"
                 };
                 match inner.ty {
-                    Some(Type::Text | Type::List(_)) => ExprEval {
-                        ty: Some(Type::Flag),
-                        tainted: false,
-                    },
+                    Some(Type::Text | Type::List(_) | Type::MapText | Type::MapNumber) => {
+                        ExprEval {
+                            ty: Some(Type::Flag),
+                            tainted: false,
+                        }
+                    }
                     Some(other) => {
                         self.diags.push(Diagnostic::error(
                             "E001",
                             "Strict Type Lock Violation",
-                            format!("`{label}` can only check TEXT or LIST, found {other}."),
-                            format!("Use `{label}` on a TEXT or LIST variable."),
+                            format!("`{label}` can only check TEXT, LIST, or MAP, found {other}."),
+                            format!("Use `{label}` on a TEXT, LIST, or MAP variable."),
                             expr.span,
                         ));
                         ExprEval {
@@ -1133,7 +1285,7 @@ impl<'src> Checker<'src> {
             ExprKind::CountOf(inner_id) => {
                 let inner = self.check_expr(inner_id);
                 match inner.ty {
-                    Some(Type::List(_)) => ExprEval {
+                    Some(Type::List(_) | Type::MapText | Type::MapNumber) => ExprEval {
                         ty: Some(Type::Number),
                         tainted: inner.tainted,
                     },
@@ -1141,8 +1293,8 @@ impl<'src> Checker<'src> {
                         self.diags.push(Diagnostic::error(
                             "E001",
                             "Strict Type Lock Violation",
-                            format!("`count of` requires a LIST, found {other}."),
-                            "Pass a LIST variable to `count of`.",
+                            format!("`count of` requires a LIST or MAP, found {other}."),
+                            "Pass a LIST or MAP variable to `count of`.",
                             expr.span,
                         ));
                         ExprEval {
@@ -1272,6 +1424,20 @@ impl<'src> Checker<'src> {
                                         "Strict Type Lock Violation",
                                         format!("Text predicate requires TEXT on both sides, found {lt} and {rt}."),
                                         "Compare two TEXT values with `contains`, `starts with`, or `ends with`.",
+                                        expr.span,
+                                    ));
+                                    None
+                                }
+                            }
+                            BinOp::Has => {
+                                if matches!(lt, Type::MapText | Type::MapNumber) && rt == Type::Text {
+                                    Some(Type::Flag)
+                                } else {
+                                    self.diags.push(Diagnostic::error(
+                                        "E001",
+                                        "Strict Type Lock Violation",
+                                        format!("`has` requires MAP on the left and TEXT key on the right, found {lt} and {rt}."),
+                                        "Check key membership like `if [counts] has \"ERROR\":`.",
                                         expr.span,
                                     ));
                                     None

@@ -1,9 +1,9 @@
 use crate::ast::{
-    AssignOp, BinOp, Expr, ExprId, ExprKind, Guard, Program, ReadMode, Stmt, StmtId, StmtKind,
-    UnaryOp,
+    AssignOp, BinOp, Expr, ExprId, ExprKind, Guard, MapValType, Program, ReadMode, Stmt, StmtId,
+    StmtKind, UnaryOp,
 };
 use crate::diagnostics::Diagnostic;
-use crate::lexer::{parse_interpolation, Token, TokenKind};
+use crate::lexer::{parse_interpolation, InterpPart, Token, TokenKind};
 use crate::span::Span;
 
 struct Parser<'a, 'src> {
@@ -186,7 +186,7 @@ impl<'a, 'src> Parser<'a, 'src> {
     }
 
     fn parse_block(&mut self, header: &str) -> Option<Vec<StmtId>> {
-        if !self.at(TokenKind::Colon) {
+        if !matches!(self.current().kind, TokenKind::Colon | TokenKind::Eq) {
             let tok = self.current();
             self.diags.push(Diagnostic::error(
                 "P006",
@@ -198,6 +198,12 @@ impl<'a, 'src> Parser<'a, 'src> {
             return None;
         }
         self.advance();
+        // Support single-statement inline blocks (e.g., `each x in [m]: show [x]`) for CLI `-e`.
+        if !self.at(TokenKind::Newline) && !self.at(TokenKind::Dedent) && !self.at(TokenKind::Eof)
+        {
+            let single = self.parse_stmt()?;
+            return Some(vec![single]);
+        }
         if !self.expect_line_end(header) {
             return None;
         }
@@ -239,9 +245,24 @@ impl<'a, 'src> Parser<'a, 'src> {
         let or_tok = self.advance();
 
         if self.at(TokenKind::Stop) {
-            self.advance();
-            let msg = self.parse_expr(true)?;
-            let msg_span = self.program.expr(msg).span;
+            let stop_tok = self.advance();
+            let (msg, msg_span) = if self.at(TokenKind::Newline)
+                || self.at(TokenKind::Dedent)
+                || self.at(TokenKind::Eof)
+            {
+                let msg_id = self.program.alloc_expr(Expr {
+                    kind: ExprKind::Str {
+                        raw: "Operation failed",
+                        parts: vec![InterpPart::Lit("Operation failed")],
+                    },
+                    span: stop_tok.span,
+                });
+                (msg_id, stop_tok.span)
+            } else {
+                let msg_id = self.parse_expr(true)?;
+                let span = self.program.expr(msg_id).span;
+                (msg_id, span)
+            };
             return Some(Ok(Some(Guard::Stop {
                 message: msg,
                 span: or_tok.span.merge(msg_span),
@@ -330,6 +351,22 @@ impl<'a, 'src> Parser<'a, 'src> {
             {
                 self.parse_env()
             }
+            TokenKind::Ident("set")
+                if !matches!(
+                    self.peek(1).kind,
+                    TokenKind::Colon | TokenKind::Eq | TokenKind::PlusEq | TokenKind::PlusPlus
+                ) =>
+            {
+                self.parse_map_set()
+            }
+            TokenKind::Ident("get")
+                if !matches!(
+                    self.peek(1).kind,
+                    TokenKind::Colon | TokenKind::Eq | TokenKind::PlusEq | TokenKind::PlusPlus
+                ) =>
+            {
+                self.parse_map_get()
+            }
             TokenKind::Ident(_) => self.parse_ident_stmt(),
             TokenKind::Ask => self.parse_ask(),
             TokenKind::To => self.parse_to_number(),
@@ -396,7 +433,7 @@ impl<'a, 'src> Parser<'a, 'src> {
             }
         };
 
-        if !self.at(TokenKind::Colon) {
+        if !matches!(self.current().kind, TokenKind::Colon | TokenKind::Eq) {
             let t = self.current();
             self.diags.push(Diagnostic::error(
                 "P012",
@@ -1081,6 +1118,165 @@ impl<'a, 'src> Parser<'a, 'src> {
         }))
     }
 
+    fn parse_map_set(&mut self) -> Option<StmtId> {
+        let set_tok = self.advance();
+        let (map, map_span) = self.expect_var_target("`set` target map")?;
+        if !self.at(TokenKind::LBracket) {
+            let t = self.current();
+            self.diags.push(Diagnostic::error(
+                "P037",
+                "Expected `[key]` After Map Name",
+                "Map insertion syntax is `set <map>[\"key\"] = <value>`.",
+                format!("Write `set {map}[\"key\"] = <value>`."),
+                t.span,
+            ));
+            return None;
+        }
+        self.advance();
+        let key = self.parse_expr(true)?;
+        if !self.at(TokenKind::RBracket) {
+            let t = self.current();
+            self.diags.push(Diagnostic::error(
+                "P004",
+                "Unclosed Key Bracket",
+                "Expected closing `]` after map key expression.",
+                "Add `]` after the map key.",
+                t.span,
+            ));
+            return None;
+        }
+        self.advance();
+        if !self.at(TokenKind::Eq) {
+            let t = self.current();
+            self.diags.push(Diagnostic::error(
+                "P038",
+                "Expected `=` in `set` Statement",
+                "Map assignment syntax is `set <map>[<key>] = <value>`.",
+                "Add `= <value>` after `[<key>]`.",
+                t.span,
+            ));
+            return None;
+        }
+        self.advance();
+        let value = self.parse_expr(true)?;
+        let end_span = self.program.expr(value).span;
+        if !self.expect_line_end("`set` statement") {
+            return None;
+        }
+        Some(self.program.alloc_stmt(Stmt {
+            kind: StmtKind::MapSet {
+                map,
+                map_span,
+                key,
+                value,
+            },
+            span: set_tok.span.merge(end_span),
+        }))
+    }
+
+    fn parse_map_get(&mut self) -> Option<StmtId> {
+        let get_tok = self.advance();
+        let (map, map_span) = self.expect_var_target("`get` source map")?;
+        if !self.at(TokenKind::LBracket) {
+            let t = self.current();
+            self.diags.push(Diagnostic::error(
+                "P037",
+                "Expected `[key]` After Map Name",
+                "Map lookup syntax is `get <map>[\"key\"] or <default> into [target]` or `get <map>[\"key\"] into [target] or <guard>`.",
+                format!("Write `get {map}[\"key\"] or 0 into [val]`."),
+                t.span,
+            ));
+            return None;
+        }
+        self.advance();
+        let key = self.parse_expr(true)?;
+        if !self.at(TokenKind::RBracket) {
+            let t = self.current();
+            self.diags.push(Diagnostic::error(
+                "P004",
+                "Unclosed Key Bracket",
+                "Expected closing `]` after map key expression.",
+                "Add `]` after the map key.",
+                t.span,
+            ));
+            return None;
+        }
+        self.advance();
+
+        if self.at(TokenKind::Or) {
+            self.advance();
+            let default_val = self.parse_expr(false)?;
+            if !matches!(self.current().kind, TokenKind::Ident("into")) {
+                let t = self.current();
+                self.diags.push(Diagnostic::error(
+                    "P039",
+                    "Expected `into` After Default Value in `get`",
+                    "Map default lookup syntax is `get <map>[<key>] or <default> into [target]`.",
+                    "Add `into [variable]` after the default value.",
+                    t.span,
+                ));
+                return None;
+            }
+            self.advance();
+            let (target, target_span) = self.expect_var_target("`get` target")?;
+            if !self.expect_line_end("`get` statement") {
+                return None;
+            }
+            return Some(self.program.alloc_stmt(Stmt {
+                kind: StmtKind::MapGet {
+                    map,
+                    map_span,
+                    key,
+                    target,
+                    target_span,
+                    default_val: Some(default_val),
+                    guard: None,
+                },
+                span: get_tok.span.merge(target_span),
+            }));
+        }
+
+        if !matches!(self.current().kind, TokenKind::Ident("into")) {
+            let t = self.current();
+            self.diags.push(Diagnostic::error(
+                "P039",
+                "Expected `or <default>` or `into [target]` in `get`",
+                "Map lookup syntax is `get <map>[<key>] or <default> into [target]` or `get <map>[<key>] into [target] or <guard>`.",
+                "Provide a default fallback or an `into [target] or stop/skip` clause.",
+                t.span,
+            ));
+            return None;
+        }
+        self.advance();
+        let (target, target_span) = self.expect_var_target("`get` target")?;
+        let guard = match self.parse_optional_guard()? {
+            Ok(g) => g,
+            Err(()) => return None,
+        };
+        let end_span = match &guard {
+            Some(Guard::Stop { span, .. } | Guard::Skip { span } | Guard::Block { span, .. }) => {
+                *span
+            }
+            None => target_span,
+        };
+        if !matches!(guard, Some(Guard::Block { .. })) && !self.expect_line_end("`get` statement")
+        {
+            return None;
+        }
+        Some(self.program.alloc_stmt(Stmt {
+            kind: StmtKind::MapGet {
+                map,
+                map_span,
+                key,
+                target,
+                target_span,
+                default_val: None,
+                guard,
+            },
+            span: get_tok.span.merge(end_span),
+        }))
+    }
+
     fn parse_task(&mut self) -> Option<StmtId> {
         let task_tok = self.advance();
         let name_tok = self.current();
@@ -1289,6 +1485,7 @@ impl<'a, 'src> Parser<'a, 'src> {
                 TokenKind::Le => BinOp::Le,
                 TokenKind::Gt => BinOp::Gt,
                 TokenKind::Ge => BinOp::Ge,
+                TokenKind::Ident("has") => BinOp::Has,
                 TokenKind::Ident("contains") => BinOp::Contains,
                 TokenKind::Ident("starts")
                     if matches!(self.peek(1).kind, TokenKind::Ident("with")) =>
@@ -1602,6 +1799,32 @@ impl<'a, 'src> Parser<'a, 'src> {
                 Some(self.program.alloc_expr(Expr {
                     kind: ExprKind::CountOf(target_expr),
                     span,
+                }))
+            }
+            TokenKind::Ident("map")
+                if matches!(self.peek(1).kind, TokenKind::Ident("of")) =>
+            {
+                let map_tok = self.advance();
+                self.advance(); // consume `of`
+                let val_tok = self.current();
+                let val_ty = match val_tok.kind {
+                    TokenKind::Ident("TEXT") | TokenKind::Ident("text") => MapValType::Text,
+                    TokenKind::Ident("NUMBER") | TokenKind::NumberKw => MapValType::Number,
+                    _ => {
+                        self.diags.push(Diagnostic::error(
+                            "P036",
+                            "Invalid Map Value Type",
+                            "`map of` only supports `TEXT` or `NUMBER` values.",
+                            "Write `map of TEXT` or `map of NUMBER`.",
+                            val_tok.span,
+                        ));
+                        return None;
+                    }
+                };
+                self.advance();
+                Some(self.program.alloc_expr(Expr {
+                    kind: ExprKind::MapInit(val_ty),
+                    span: map_tok.span.merge(val_tok.span),
                 }))
             }
             TokenKind::Ident("args") => {

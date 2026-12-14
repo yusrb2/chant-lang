@@ -591,4 +591,67 @@ each item in [items]:
         assert!(dumped.contains("counter: NUMBER += 1"), "mut increment must stay:\n{dumped}");
         assert!(dumped.contains("each item: TEXT in items:"), "each loop must stay:\n{dumped}");
     }
+
+    #[test]
+    fn enforces_typed_map_rules_and_taint_propagation() {
+        // Valid MAP<TEXT, NUMBER> and MAP<TEXT, TEXT> with default, guard, has, each, count of
+        let ok = "\
+mut counts = map of NUMBER
+set counts[\"ERROR\"] = 2
+get counts[\"ERROR\"] or 0 into [errs]
+if [counts] has \"ERROR\":
+    each k in [counts]:
+        show \"[k]=[errs]\"
+";
+        let checked = compile_frontend(ok).expect("valid map ops should pass");
+        assert!(checked
+            .symbols
+            .iter()
+            .any(|s| s.name == "counts" && s.ty == ast::Type::MapNumber));
+        assert!(checked
+            .symbols
+            .iter()
+            .any(|s| s.name == "errs" && s.ty == ast::Type::Number));
+
+        // E001: type mismatch inserting TEXT into MAP<TEXT, NUMBER>
+        let bad_val = "mut counts: map of NUMBER\nset counts[\"k\"] = \"oops\"\n";
+        assert!(compile_frontend(bad_val)
+            .unwrap_err()
+            .iter()
+            .any(|d| d.code == "E001"));
+
+        // E001: wrong fallback type in get ... or
+        let bad_def = "mut counts: map of NUMBER\nget counts[\"k\"] or \"zero\" into [v]\n";
+        assert!(compile_frontend(bad_def)
+            .unwrap_err()
+            .iter()
+            .any(|d| d.code == "E001"));
+
+        // E002: set on immutable map rejected
+        let immut = "cfg: map of TEXT\nset cfg[\"a\"] = \"b\"\n";
+        assert!(compile_frontend(immut)
+            .unwrap_err()
+            .iter()
+            .any(|d| d.code == "E002"));
+
+        // E004: get without default or guard rejected
+        let no_guard = "cfg: map of TEXT\nget cfg[\"a\"] into [v]\n";
+        assert!(compile_frontend(no_guard)
+            .unwrap_err()
+            .iter()
+            .any(|d| d.code == "E004"));
+
+        // E006: taint propagation through map set -> map get -> shell run
+        let taint = "\
+ask \"Val:\" -> [u] or stop \"req\"
+mut m: map of TEXT
+set m[\"key\"] = [u]
+get m[\"key\"] or \"fallback\" into [extracted]
+run \"echo [extracted]\" or stop \"fail\"
+";
+        assert!(compile_frontend(taint)
+            .unwrap_err()
+            .iter()
+            .any(|d| d.code == "E006"));
+    }
 }
