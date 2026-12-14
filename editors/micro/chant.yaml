@@ -1,0 +1,24 @@
+filetype: chant
+
+detect:
+    filename: "\\.chs$"
+
+rules:
+    - statement: "\\b(mut|ask|to|number|show|calc|if|else|each|in|add|remove|read|write|append|capture|arg|args|into|from|task|do|run|or|stop|skip|text|lines)\\b"
+    - operator: "\\b(contains|starts with|ends with|trim|count of|is not empty|is empty|is|and|not)\\b|(->|\\+=|\\+\\+|>=|<=|==|!=|[+\\-*/%><=])"
+    - constant.bool: "\\b(true|false)\\b"
+    - constant.number: "\\b[0-9]+(\\.[0-9]+)?\\b"
+    - identifier: "\\[[A-Za-z_][A-Za-z0-9_]*\\]"
+
+    - constant.string:
+        start: "\""
+        end: "\""
+        skip: "\\\\."
+        rules:
+            - identifier: "\\[[A-Za-z_][A-Za-z0-9_]*\\]"
+            - constant.specialChar: "\\\\."
+
+    - comment:
+        start: "#"
+        end: "$"
+        rules: []
