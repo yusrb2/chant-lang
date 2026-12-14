@@ -20,6 +20,7 @@ fn main() {
     }
 
     let exit_code = match args[0].as_str() {
+        "new" => cmd_new(&args[1..]),
         "check" => cmd_check(&args[1..]),
         "build" => cmd_build(&args[1..]),
         "run" => cmd_run(&args[1..]),
@@ -38,13 +39,64 @@ fn main() {
 
 fn print_usage() {
     println!(
-        "Chant Compiler & CLI (V0.1)\n\n\
+        "Chant Compiler & CLI (V0.2)\n\n\
          USAGE:\n\
+         \tchant new <file.chs>               Create a new starter Chant script\n\
          \tchant check <file.chs>             Validate syntax, types, and guardrails\n\
          \tchant build <file.chs> [-o <out>]  Compile to stripped native Linux binary\n\
          \tchant run <file.chs> [--dry-run]   Build & execute, or simulate safely\n\
          \tchant peek <file.chs> --to rust    Show side-by-side Rust equivalent\n"
     );
+}
+
+fn cmd_new(args: &[String]) -> i32 {
+    if args.len() != 1 {
+        eprintln!("Usage: chant new <file.chs>");
+        return 1;
+    }
+    let raw_path = &args[0];
+    let path = Path::new(raw_path);
+    if path.exists() {
+        eprintln!("Refusing to overwrite existing file `{raw_path}`.");
+        return 1;
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            if let Err(e) = fs::create_dir_all(parent) {
+                eprintln!("Failed to create parent directories for `{raw_path}`: {e}");
+                return 1;
+            }
+        }
+    }
+
+    let template = r#"# Chant Starter Script (V0.2)
+# Run `chant check <file>` or `chant build <file>` to compile to a native binary.
+
+app: "Chant"
+version: 0.2
+ready: true
+
+# Mutable list locked to TEXT elements
+mut tasks: ["check", "compile"]
+
+ask "Your name:" -> [user] or stop "Name is required"
+if [user] is empty -> stop "Name cannot be empty"
+
+add "run" to [tasks]
+calc count of [tasks] -> [total]
+
+if [tasks] is not empty and [ready] is true:
+    show "Welcome [user] to [app] V[version] ([total] tasks queued):"
+    each task in [tasks]:
+        show " - [task]"
+"#;
+
+    if let Err(e) = fs::write(path, template) {
+        eprintln!("Failed to write `{raw_path}`: {e}");
+        return 1;
+    }
+    println!("Created starter script `{raw_path}`.");
+    0
 }
 
 fn read_and_check(path: &str) -> Result<(String, CheckedProgram<'static>), i32> {
@@ -88,9 +140,10 @@ fn cmd_check(args: &[String]) -> i32 {
             let mut_tag = if sym.mutable { "mut" } else { "immut" };
             let taint_tag = if sym.tainted { " [TAINTED]" } else { "" };
             println!(
-                "    {:<8} {:<16} ({mut_tag}, line {}){taint_tag}",
+                "    {:<8} {:<16} ({}, {mut_tag}, line {}){taint_tag}",
                 sym.ty.badge(),
                 sym.name,
+                sym.ty,
                 sym.span.line
             );
         }
@@ -338,6 +391,14 @@ impl SimVal {
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+enum SimFlow {
+    Next,
+    Break,
+    Continue,
+    Stop(String),
+}
+
 struct DryRunner<'a, 'src> {
     checked: &'a CheckedProgram<'src>,
     env: HashMap<&'src str, SimVal>,
@@ -361,26 +422,29 @@ fn simulate_dry_run(checked: &CheckedProgram<'_>) -> i32 {
     println!("[DRY-RUN] Simulating execution safely (no OS mutations)");
     let root = checked.program.root.clone();
     match runner.exec_block(&root) {
-        Ok(()) => {
-            println!("[DRY-RUN] Simulation completed cleanly.");
-            0
-        }
-        Err(msg) => {
+        SimFlow::Stop(msg) => {
             println!("[DRY-RUN] Stopped: {msg}");
             1
+        }
+        _ => {
+            println!("[DRY-RUN] Simulation completed cleanly.");
+            0
         }
     }
 }
 
 impl<'a, 'src> DryRunner<'a, 'src> {
-    fn exec_block(&mut self, stmts: &[StmtId]) -> Result<(), String> {
+    fn exec_block(&mut self, stmts: &[StmtId]) -> SimFlow {
         for &id in stmts {
-            self.exec_stmt(id)?;
+            let flow = self.exec_stmt(id);
+            if !matches!(flow, SimFlow::Next) {
+                return flow;
+            }
         }
-        Ok(())
+        SimFlow::Next
     }
 
-    fn exec_stmt(&mut self, id: StmtId) -> Result<(), String> {
+    fn exec_stmt(&mut self, id: StmtId) -> SimFlow {
         let stmt = self.checked.program.stmt(id).clone();
         match stmt.kind {
             StmtKind::Decl { name, value, .. } => {
@@ -434,9 +498,7 @@ impl<'a, 'src> DryRunner<'a, 'src> {
                         println!("[DRY-RUN] to number [{source}] -> [{target}] = {num}");
                         self.env.insert(target, SimVal::Number(num));
                     }
-                    Err(_) => {
-                        self.exec_guard(guard.as_ref())?;
-                    }
+                    Err(_) => return self.exec_guard(guard.as_ref()),
                 }
             }
             StmtKind::Show { value } => {
@@ -455,15 +517,59 @@ impl<'a, 'src> DryRunner<'a, 'src> {
                 ..
             } => {
                 if matches!(self.eval_expr(cond), SimVal::Flag(true)) {
-                    self.exec_block(&then_body)?;
+                    return self.exec_block(&then_body);
                 } else if let Some(else_stmts) = else_body {
-                    self.exec_block(&else_stmts)?;
+                    return self.exec_block(&else_stmts);
                 }
             }
             StmtKind::Stop { message } => {
-                return Err(self.eval_expr(message).display());
+                return SimFlow::Stop(self.eval_expr(message).display());
             }
-            StmtKind::Skip => {}
+            StmtKind::Break => return SimFlow::Break,
+            StmtKind::Skip => return SimFlow::Continue,
+            StmtKind::Add { value, list, .. } => {
+                let v = self.eval_expr(value);
+                println!("[DRY-RUN] add {} to [{list}]", v.display());
+                if let Some(SimVal::List(items)) = self.env.get_mut(list) {
+                    items.push(v);
+                }
+            }
+            StmtKind::Remove { value, list, .. } => {
+                let v = self.eval_expr(value);
+                println!("[DRY-RUN] remove {} from [{list}]", v.display());
+                if let Some(SimVal::List(items)) = self.env.get_mut(list) {
+                    items.retain(|x| x != &v);
+                }
+            }
+            StmtKind::Each {
+                item, list, body, ..
+            } => {
+                let snapshot = match self.env.get(list) {
+                    Some(SimVal::List(items)) => items.clone(),
+                    _ => Vec::new(),
+                };
+                let prev = self.env.get(item).cloned();
+                for elem in snapshot {
+                    self.env.insert(item, elem);
+                    match self.exec_block(&body) {
+                        SimFlow::Next | SimFlow::Continue => {}
+                        SimFlow::Break => break,
+                        stop @ SimFlow::Stop(_) => {
+                            if let Some(old) = prev {
+                                self.env.insert(item, old);
+                            } else {
+                                self.env.remove(item);
+                            }
+                            return stop;
+                        }
+                    }
+                }
+                if let Some(old) = prev {
+                    self.env.insert(item, old);
+                } else {
+                    self.env.remove(item);
+                }
+            }
             StmtKind::Run {
                 command, target, ..
             } => {
@@ -475,13 +581,13 @@ impl<'a, 'src> DryRunner<'a, 'src> {
                 }
             }
         }
-        Ok(())
+        SimFlow::Next
     }
 
-    fn exec_guard(&mut self, guard: Option<&Guard>) -> Result<(), String> {
+    fn exec_guard(&mut self, guard: Option<&Guard>) -> SimFlow {
         match guard {
-            Some(Guard::Stop { message, .. }) => Err(self.eval_expr(*message).display()),
-            Some(Guard::Skip { .. }) | None => Ok(()),
+            Some(Guard::Stop { message, .. }) => SimFlow::Stop(self.eval_expr(*message).display()),
+            Some(Guard::Skip { .. }) | None => SimFlow::Next,
             Some(Guard::Block { body, .. }) => self.exec_block(body),
         }
     }
@@ -522,6 +628,15 @@ impl<'a, 'src> DryRunner<'a, 'src> {
                 SimVal::Text(s) => SimVal::Flag(s.is_empty()),
                 SimVal::List(l) => SimVal::Flag(l.is_empty()),
                 _ => SimVal::Flag(false),
+            },
+            ExprKind::IsNotEmpty(inner) => match self.eval_expr(*inner) {
+                SimVal::Text(s) => SimVal::Flag(!s.is_empty()),
+                SimVal::List(l) => SimVal::Flag(!l.is_empty()),
+                _ => SimVal::Flag(false),
+            },
+            ExprKind::CountOf(inner) => match self.eval_expr(*inner) {
+                SimVal::List(l) => SimVal::Number(l.len() as f64),
+                _ => SimVal::Number(0.0),
             },
             ExprKind::Binary { op, lhs, rhs } => {
                 let l = self.eval_expr(*lhs);
