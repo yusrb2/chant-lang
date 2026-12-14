@@ -1,9 +1,13 @@
+mod lsp;
+
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command, Stdio};
-use std::time::Instant;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
 
 use chant_codegen::{c_backend, rust_peek};
 use chant_core::ast::{
@@ -34,6 +38,8 @@ fn main() {
         "run" => cmd_run(&args[1..]),
         "peek" => cmd_peek(&args[1..]),
         "fmt" => cmd_fmt(&args[1..]),
+        "lsp" => lsp::run_stdio(),
+        "watch" => cmd_watch(&args[1..]),
         other => {
             eprintln!("Unknown subcommand `{other}`.\n");
             print_usage();
@@ -52,12 +58,14 @@ fn print_usage() {
          USAGE:\n\
          \tchant <COMMAND> [OPTIONS]\n\n\
          COMMANDS:\n\
-         \tnew <file.chs>                   Scaffold a starter Chant script\n\
-         \tcheck <file.chs>                 Validate syntax, types, and Mentor Guardrails\n\
-         \tbuild <file.chs> [-o <out>]      Compile to stripped native C99 binary (~14 KB)\n\
-         \trun <file.chs> [--dry-run]       Build & execute, or simulate safely\n\
-         \tpeek <file.chs> --to rust        Show side-by-side idiomatic Rust equivalent\n\
-         \tfmt [--check] <file.chs>...      Format .chs files to canonical 4-space style\n\n\
+         \tnew <file.chs>                         Scaffold a starter Chant script\n\
+         \tcheck <file.chs>                       Validate syntax, types, and Mentor Guardrails\n\
+         \tbuild <file.chs> [--static] [-o <out>] Compile to stripped native C99 binary (~14 KB)\n\
+         \trun <file.chs> [--dry-run|--no-cache]  Run cached binary (or simulate safely)\n\
+         \tpeek <file.chs> --to rust              Show side-by-side idiomatic Rust equivalent\n\
+         \tfmt [--check] <file.chs>...            Format .chs files to canonical 4-space style\n\
+         \twatch <file.chs> [--run]               Re-check (or run) automatically on save\n\
+         \tlsp                                    Start zero-dependency JSON-RPC LSP on stdio\n\n\
          OPTIONS:\n\
          \t-h, --help                       Print help information\n\
          \t-V, --version                    Print version information\n"
@@ -586,6 +594,74 @@ fn cmd_run(args: &[String]) -> i32 {
             eprintln!("Failed to execute cached binary `{}`: {e}", cached_bin.display());
             1
         }
+    }
+}
+
+fn cmd_watch(args: &[String]) -> i32 {
+    let mut file_path: Option<&str> = None;
+    let mut auto_run = false;
+    let mut verbose = false;
+
+    for arg in args {
+        match arg.as_str() {
+            "--run" => auto_run = true,
+            "--verbose" | "-v" => verbose = true,
+            a if a.starts_with('-') => {
+                eprintln!("Unknown flag `{a}` for `watch`.");
+                return 1;
+            }
+            a => {
+                if file_path.is_some() {
+                    eprintln!("Unexpected extra argument `{a}`.");
+                    return 1;
+                }
+                file_path = Some(a);
+            }
+        }
+    }
+
+    let Some(path) = file_path else {
+        eprintln!("Usage: chant watch <file.chs> [--run] [--verbose]");
+        return 1;
+    };
+
+    let Ok(initial_meta) = fs::metadata(path) else {
+        eprintln!("Cannot watch `{path}`: file does not exist or is unreadable.");
+        return 1;
+    };
+
+    let mut last_stamp: (Option<SystemTime>, u64) =
+        (initial_meta.modified().ok(), initial_meta.len());
+    run_watch_action(path, auto_run, verbose);
+
+    loop {
+        thread::sleep(Duration::from_millis(150));
+        let Ok(meta) = fs::metadata(path) else {
+            // Editors often perform atomic rename saves; wait for next poll.
+            continue;
+        };
+        let stamp = (meta.modified().ok(), meta.len());
+        if stamp != last_stamp {
+            last_stamp = stamp;
+            print!("\x1b[2J\x1b[H");
+            let _ = std::io::stdout().flush();
+            println!("[chant watch] Change detected: {path}");
+            run_watch_action(path, auto_run, verbose);
+        }
+    }
+}
+
+fn run_watch_action(path: &str, auto_run: bool, verbose: bool) {
+    if auto_run {
+        let mut run_args = vec![path.to_string()];
+        if verbose {
+            run_args.push("--verbose".to_string());
+        }
+        let code = cmd_run(&run_args);
+        println!("\n[chant watch] Exit code: {code} (watching `{path}`...)");
+    } else {
+        let _ = cmd_check(&[path.to_string()]);
+        println!("[chant watch] Watching `{path}` (Ctrl+C to stop)...");
     }
 }
 
