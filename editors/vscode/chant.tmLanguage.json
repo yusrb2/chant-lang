@@ -44,7 +44,7 @@
         },
         {
           "name": "keyword.other.chant",
-          "match": "\\b(mut|ask|to|number|show|calc|add|remove|read|write|append|capture|arg|args|into|from|run|text|lines)\\b"
+          "match": "\\b(mut|ask|to|number|show|calc|add|remove|read|write|append|capture|arg|args|env|into|from|run|exec|text|lines)\\b"
         }
       ]
     },
@@ -52,7 +52,7 @@
       "patterns": [
         {
           "name": "keyword.operator.word.chant",
-          "match": "\\b(contains|starts with|ends with|trim|count of|is not empty|is empty|is|and|not)\\b"
+          "match": "\\b(contains|starts with|ends with|trim|count of|is not empty|is empty|does not exist|exists|is|and|not)\\b"
         },
         {
           "name": "keyword.operator.symbol.chant",

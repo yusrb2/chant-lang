@@ -88,19 +88,37 @@ read lines from "/tmp/data.txt" into [lines] or stop "Read lines failed"
 
 ---
 
-## 6. Command Execution (`run`, `capture`)
+## 6. Command Execution (`run`, `run exec`, `capture`)
 
 ```chant
 capture text from "uname -s" into [kernel] or stop "Failed"
 capture lines from "printf 'a\nb\n'" into [rows] or stop "Failed"
 run "true" or stop "Command failed"
+
+# Shell-free argv execution (safe with tainted inputs; bypasses /bin/sh)
+run exec ["touch", [user_file]] or stop "Touch failed"
 ```
 
-`capture` output is marked **tainted**. Passing tainted variables into `run` or `capture` is rejected at compile time (`E006`).
+`capture` output is marked **tainted**. Passing tainted variables into shell `run` or `capture` is rejected at compile time (`E006`); use `run exec [...]` (`LIST<TEXT>`) to pass untrusted inputs safely as literal `execvp` arguments.
 
 ---
 
-## 7. CLI Arguments (`arg`, `args`)
+## 7. Native Environment & File Existence (`env`, `exists`)
+
+```chant
+env "HOME" into [home_dir] or stop "HOME is unset"
+
+if [home_dir] exists:
+    show "Home ready: [home_dir]"
+if "/tmp/lockfile" does not exist:
+    show "No lockfile"
+```
+
+`env` values are marked **tainted**; `<path> exists` and `<path> does not exist` return `FLAG`.
+
+---
+
+## 8. CLI Arguments (`arg`, `args`)
 
 ```chant
 arg 1 into [log_path] or stop "Usage: tool <logfile>"
@@ -114,7 +132,7 @@ CLI arguments (`arg` and `args`) are external untrusted input and are marked **t
 
 ---
 
-## 8. Text Predicates & `trim`
+## 9. Text Predicates & `trim`
 
 ```chant
 clean: trim [raw_line]
@@ -126,7 +144,7 @@ if [clean] contains "ERROR" and not ([clean] ends with "IGNORE"):
 
 ---
 
-## 9. Modular Tasks (`task` / `do`)
+## 10. Modular Tasks (`task` / `do`)
 
 `task` blocks live at the top level, keep their own local scope, and reset the 3-level nesting counter:
 
@@ -140,7 +158,7 @@ do banner
 
 ---
 
-## 10. Mentor Guardrails Catalog (`E001`–`E010`)
+## 11. Mentor Guardrails Catalog (`E001`–`E010`)
 
 ### `E001` — Strict Type Lock
 ```chant
@@ -189,7 +207,8 @@ read text from "/tmp/f.txt" into [doc] or stop "Cannot read file"
 # Blocked:
 ask "Folder:" -> [dir] or stop "Required"
 run "ls [dir]" or stop "Failed"
-# Fix: convert numeric inputs with `to number`, or avoid interpolating untrusted input into shell strings.
+# Fix: use shell-free `run exec` (`execvp`), or convert numeric inputs with `to number`.
+run exec ["ls", [dir]] or stop "Failed"
 ```
 
 ### `E009` — Loop Control Scope
