@@ -14,7 +14,7 @@ show "Hello [user] from [app]!"
 
 - **~14 KB Native Binaries:** Transpiles validated ASTs directly to portable C99 (`gcc -Os -s` / `cc -Os -s`) with zero runtime bloat.
 - **Zero External Core Dependencies:** `chant_core` uses Rust `std` only — zero-copy lexing (`&'src str`), an 8-byte `Span`, and a flat arena AST.
-- **Safety & Taint Guardrails by Default:** Immutability by default, strict type locking (`TEXT`, `NUMBER`, `LIST`, `FLAG`), mandatory `or` failure handlers, bounded nesting depth, and static taint tracking from `ask`/`read`/`capture`/`arg` into shell sinks.
+- **Safety & Taint Guardrails by Default:** Immutability by default, strict type locking (`TEXT`, `NUMBER`, `LIST`, `FLAG`), mandatory `or` failure handlers, bounded nesting depth, static taint tracking from `ask`/`read`/`capture`/`arg`/`env` into shell sinks, and shell-free `run exec [...]` via `execvp`.
 - **Transition Path to Rust:** Inspect idiomatic Rust equivalents side-by-side at any time with `chant peek <file.chs> --to rust`.
 
 ## Installation
@@ -62,9 +62,9 @@ Chant rejects unsafe patterns at compile time with actionable diagnostics (`Line
 | `E001` | Strict Type Lock | Implicit coercion (`TEXT + NUMBER`, mismatched list `add`) |
 | `E002` | Immutability by Default | Mutating non-`mut` variables or lists (`=`, `+=`, `++`, `add`, `remove`) |
 | `E003` | Boolean Conditions | Non-`FLAG` conditions in `if` (`if [count]:`) |
-| `E004` | Mandatory `or` Guard | Unhandled failure on `ask`, `to number`, `read`, `write`, `append`, `capture`, `arg`, `run` |
+| `E004` | Mandatory `or` Guard | Unhandled failure on `ask`, `to number`, `read`, `write`, `append`, `capture`, `arg`, `env`, `run`, `run exec` |
 | `E005` | Complexity Depth Limit | Indentation deeper than 3 levels (extract a `task` or use `if ... -> stop`) |
-| `E006` | Command Injection Shield | Tainted input (`ask`, `read`, `capture`, `arg`, `args`) flowing into `run` or `capture` |
+| `E006` | Command Injection Shield | Tainted input (`ask`, `read`, `capture`, `arg`, `args`, `env`) flowing into shell `run` or `capture` (use `run exec [...]` instead) |
 | `E007` | Defined Symbols | Referencing undeclared variables or undefined `task` names |
 | `E008` | Unique Declarations | Shadowing/redeclaring variables or tasks in the same scope |
 | `E009` | Loop Control Scope | Bare `stop` (break) or `skip` (continue) outside an `each` loop |

@@ -478,4 +478,18 @@ run \"echo [cmd]\" or stop \"Failed\"
             .iter()
             .any(|d| d.code == "E001"));
     }
+
+    #[test]
+    fn checks_examples_safe_exec_chs_end_to_end() {
+        let src = include_str!("../../../examples/safe_exec.chs");
+        let checked = compile_frontend(src).expect("examples/safe_exec.chs must pass check");
+        assert!(checked
+            .symbols
+            .iter()
+            .any(|s| s.name == "actor" && s.ty == ast::Type::Text && s.tainted));
+        assert!(checked
+            .symbols
+            .iter()
+            .any(|s| s.name == "target" && s.ty == ast::Type::Text && s.tainted));
+    }
 }
