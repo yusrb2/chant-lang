@@ -1,0 +1,88 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Chant",
+  "scopeName": "source.chs",
+  "fileTypes": ["chs"],
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#strings" },
+    { "include": "#keywords" },
+    { "include": "#operators" },
+    { "include": "#booleans" },
+    { "include": "#numbers" },
+    { "include": "#variables" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.number-sign.chant",
+          "match": "#.*$"
+        }
+      ]
+    },
+    "strings": {
+      "name": "string.quoted.double.chant",
+      "begin": "\"",
+      "end": "\"",
+      "patterns": [
+        {
+          "name": "constant.character.escape.chant",
+          "match": "\\\\."
+        },
+        {
+          "name": "variable.other.interpolated.chant",
+          "match": "\\[[A-Za-z_][A-Za-z0-9_]*\\]"
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.chant",
+          "match": "\\b(if|else|each|in|or|stop|skip|task|do)\\b"
+        },
+        {
+          "name": "keyword.other.chant",
+          "match": "\\b(mut|ask|to|number|show|calc|add|remove|read|write|append|capture|arg|args|into|from|run|text|lines)\\b"
+        }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        {
+          "name": "keyword.operator.word.chant",
+          "match": "\\b(contains|starts with|ends with|trim|count of|is not empty|is empty|is|and|not)\\b"
+        },
+        {
+          "name": "keyword.operator.symbol.chant",
+          "match": "(->|\\+=|\\+\\+|>=|<=|==|!=|[+\\-*/%><=])"
+        }
+      ]
+    },
+    "booleans": {
+      "patterns": [
+        {
+          "name": "constant.language.boolean.chant",
+          "match": "\\b(true|false)\\b"
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "name": "constant.numeric.chant",
+          "match": "\\b[0-9]+(\\.[0-9]+)?\\b"
+        }
+      ]
+    },
+    "variables": {
+      "patterns": [
+        {
+          "name": "variable.other.bracketed.chant",
+          "match": "\\[[A-Za-z_][A-Za-z0-9_]*\\]"
+        }
+      ]
+    }
+  }
+}
