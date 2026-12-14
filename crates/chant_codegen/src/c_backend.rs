@@ -26,8 +26,32 @@ pub fn emit_c(checked: &CheckedProgram<'_>) -> String {
     };
 
     emitter.emit_prelude();
-    emitter.out.push_str("int main(void) {\n");
     let root = checked.program.root.clone();
+    let mut task_defs = Vec::new();
+    for &id in &root {
+        if let StmtKind::Task { name, body, .. } = &checked.program.stmt(id).kind {
+            task_defs.push((*name, body.clone()));
+        }
+    }
+    for (name, _) in &task_defs {
+        let _ = writeln!(emitter.out, "static void chant_task_{name}(void);");
+    }
+    if !task_defs.is_empty() {
+        emitter.out.push('\n');
+    }
+    for (name, body) in &task_defs {
+        let _ = writeln!(emitter.out, "static void chant_task_{name}(void) {{");
+        emitter.push_scope();
+        emitter.emit_block(body, 1);
+        emitter.pop_scope();
+        emitter.out.push_str("}\n\n");
+    }
+
+    emitter.out.push_str("int main(int argc, char **argv) {\n");
+    emitter.out.push_str("    chant_cli_args = chant_text_list_new();\n");
+    emitter.out.push_str("    for (int _chant_a = 1; _chant_a < argc; _chant_a++) {\n");
+    emitter.out.push_str("        chant_text_list_add(chant_cli_args, argv[_chant_a]);\n");
+    emitter.out.push_str("    }\n");
     emitter.emit_block(&root, 1);
     emitter.out.push_str("    return 0;\n}\n");
     emitter.out
@@ -148,6 +172,7 @@ static ChantTrackedAlloc *chant_allocs = NULL;
 static size_t chant_allocs_len = 0;
 static size_t chant_allocs_cap = 0;
 static int chant_atexit_registered = 0;
+CHANT_UNUSED static ChantTextList chant_cli_args = NULL;
 
 CHANT_UNUSED static void chant_stop(const char *msg) {
     fprintf(stderr, "Error: %s\n", msg);
@@ -432,6 +457,56 @@ CHANT_UNUSED static int chant_capture_lines(const char *cmd, ChantTextList out) 
     return pclose(fp) == 0;
 }
 
+CHANT_UNUSED static int chant_arg(double idx, char *buf, size_t cap) {
+    if (!chant_cli_args || !buf || cap == 0) return 0;
+    long long i = (long long)idx;
+    if (i < 1 || (double)i != idx || (size_t)i > chant_cli_args->len) {
+        buf[0] = '\0';
+        return 0;
+    }
+    snprintf(buf, cap, "%s", chant_cli_args->items[i - 1]);
+    return 1;
+}
+
+CHANT_UNUSED static bool chant_contains(const char *hay, const char *needle) {
+    if (!hay || !needle) return false;
+    return strstr(hay, needle) != NULL;
+}
+
+CHANT_UNUSED static bool chant_starts_with(const char *s, const char *prefix) {
+    if (!s || !prefix) return false;
+    size_t plen = strlen(prefix);
+    return strncmp(s, prefix, plen) == 0;
+}
+
+CHANT_UNUSED static bool chant_ends_with(const char *s, const char *suffix) {
+    if (!s || !suffix) return false;
+    size_t slen = strlen(s);
+    size_t xlen = strlen(suffix);
+    if (xlen > slen) return false;
+    return strcmp(s + (slen - xlen), suffix) == 0;
+}
+
+CHANT_UNUSED static const char *chant_trim(const char *s) {
+    static char bufs[4][4096];
+    static int idx = 0;
+    char *b = bufs[idx];
+    idx = (idx + 1) & 3;
+    if (!s) {
+        b[0] = '\0';
+        return b;
+    }
+    while (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r') s++;
+    size_t len = strlen(s);
+    while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t' || s[len - 1] == '\n' || s[len - 1] == '\r')) {
+        len--;
+    }
+    if (len >= 4096) len = 4095;
+    memcpy(b, s, len);
+    b[len] = '\0';
+    return b;
+}
+
 CHANT_UNUSED static const char *chant_fmt_num(double v) {
     static char bufs[8][32];
     static int idx = 0;
@@ -515,13 +590,13 @@ CHANT_UNUSED static const char *chant_fmt_flag_list(ChantFlagList list) {
                     }
                     Type::Number => {
                         self.mark_declared(name, Type::Number);
-                        let c_expr = self.emit_scalar_expr(value);
+                        let c_expr = self.emit_scalar_expr(value, level);
                         self.indent(level);
                         let _ = writeln!(self.out, "CHANT_UNUSED double v_{name} = {c_expr};");
                     }
                     Type::Flag => {
                         self.mark_declared(name, Type::Flag);
-                        let c_expr = self.emit_scalar_expr(value);
+                        let c_expr = self.emit_scalar_expr(value, level);
                         self.indent(level);
                         let _ = writeln!(self.out, "CHANT_UNUSED bool v_{name} = {c_expr};");
                     }
@@ -543,7 +618,7 @@ CHANT_UNUSED static const char *chant_fmt_flag_list(ChantFlagList list) {
                 }
                 AssignOp::AddAssign => {
                     let val = value.expect("AddAssign has value");
-                    let c_expr = self.emit_scalar_expr(val);
+                    let c_expr = self.emit_scalar_expr(val, level);
                     self.indent(level);
                     let _ = writeln!(self.out, "v_{name} += {c_expr};");
                 }
@@ -559,7 +634,7 @@ CHANT_UNUSED static const char *chant_fmt_flag_list(ChantFlagList list) {
                             );
                         }
                         Type::Number | Type::Flag => {
-                            let c_expr = self.emit_scalar_expr(val);
+                            let c_expr = self.emit_scalar_expr(val, level);
                             self.indent(level);
                             let _ = writeln!(self.out, "v_{name} = {c_expr};");
                         }
@@ -642,12 +717,12 @@ CHANT_UNUSED static const char *chant_fmt_flag_list(ChantFlagList list) {
                     }
                 }
                 Type::Number => {
-                    let c_expr = self.emit_scalar_expr(value);
+                    let c_expr = self.emit_scalar_expr(value, level);
                     self.indent(level);
                     let _ = writeln!(self.out, "printf(\"%s\\n\", chant_fmt_num({c_expr}));");
                 }
                 Type::Flag => {
-                    let c_expr = self.emit_scalar_expr(value);
+                    let c_expr = self.emit_scalar_expr(value, level);
                     self.indent(level);
                     let _ = writeln!(
                         self.out,
@@ -668,7 +743,7 @@ CHANT_UNUSED static const char *chant_fmt_flag_list(ChantFlagList list) {
             },
 
             StmtKind::Calc { expr, target, .. } => {
-                let c_expr = self.emit_scalar_expr(expr);
+                let c_expr = self.emit_scalar_expr(expr, level);
                 if !self.is_declared(target) {
                     self.mark_declared(target, Type::Number);
                     self.indent(level);
@@ -685,7 +760,7 @@ CHANT_UNUSED static const char *chant_fmt_flag_list(ChantFlagList list) {
                 else_body,
                 ..
             } => {
-                let cond_c = self.emit_scalar_expr(cond);
+                let cond_c = self.emit_scalar_expr(cond, level);
                 self.indent(level);
                 let _ = writeln!(self.out, "if ({cond_c}) {{");
                 self.push_scope();
@@ -730,12 +805,12 @@ CHANT_UNUSED static const char *chant_fmt_flag_list(ChantFlagList list) {
                         let _ = writeln!(self.out, "chant_text_list_add(v_{list}, {val_c});");
                     }
                     ElemType::Number => {
-                        let val_c = self.emit_scalar_expr(value);
+                        let val_c = self.emit_scalar_expr(value, level);
                         self.indent(level);
                         let _ = writeln!(self.out, "chant_num_list_add(v_{list}, {val_c});");
                     }
                     ElemType::Flag => {
-                        let val_c = self.emit_scalar_expr(value);
+                        let val_c = self.emit_scalar_expr(value, level);
                         self.indent(level);
                         let _ = writeln!(self.out, "chant_flag_list_add(v_{list}, {val_c});");
                     }
@@ -754,12 +829,12 @@ CHANT_UNUSED static const char *chant_fmt_flag_list(ChantFlagList list) {
                         let _ = writeln!(self.out, "chant_text_list_remove(v_{list}, {val_c});");
                     }
                     ElemType::Number => {
-                        let val_c = self.emit_scalar_expr(value);
+                        let val_c = self.emit_scalar_expr(value, level);
                         self.indent(level);
                         let _ = writeln!(self.out, "chant_num_list_remove(v_{list}, {val_c});");
                     }
                     ElemType::Flag => {
-                        let val_c = self.emit_scalar_expr(value);
+                        let val_c = self.emit_scalar_expr(value, level);
                         self.indent(level);
                         let _ = writeln!(self.out, "chant_flag_list_remove(v_{list}, {val_c});");
                     }
@@ -769,15 +844,20 @@ CHANT_UNUSED static const char *chant_fmt_flag_list(ChantFlagList list) {
             StmtKind::Each {
                 item, list, body, ..
             } => {
-                let elem = match self.lookup_var_type(list) {
-                    Type::List(Some(et)) => et,
-                    _ => ElemType::Text,
+                let (list_c, elem) = if list == "args" && !self.is_declared("args") {
+                    ("chant_cli_args".to_string(), ElemType::Text)
+                } else {
+                    let elem = match self.lookup_var_type(list) {
+                        Type::List(Some(et)) => et,
+                        _ => ElemType::Text,
+                    };
+                    (format!("v_{list}"), elem)
                 };
                 let idx_var = self.next_tmp("i");
                 self.indent(level);
                 let _ = writeln!(
                     self.out,
-                    "for (size_t {idx_var} = 0; {idx_var} < v_{list}->len; {idx_var}++) {{"
+                    "for (size_t {idx_var} = 0; {idx_var} < {list_c}->len; {idx_var}++) {{"
                 );
                 self.push_scope();
                 self.mark_declared(item, elem.to_type());
@@ -788,21 +868,21 @@ CHANT_UNUSED static const char *chant_fmt_flag_list(ChantFlagList list) {
                         self.indent(level + 1);
                         let _ = writeln!(
                             self.out,
-                            "snprintf(v_{item}, sizeof(v_{item}), \"%s\", v_{list}->items[{idx_var}]);"
+                            "snprintf(v_{item}, sizeof(v_{item}), \"%s\", {list_c}->items[{idx_var}]);"
                         );
                     }
                     ElemType::Number => {
                         self.indent(level + 1);
                         let _ = writeln!(
                             self.out,
-                            "CHANT_UNUSED double v_{item} = v_{list}->items[{idx_var}];"
+                            "CHANT_UNUSED double v_{item} = {list_c}->items[{idx_var}];"
                         );
                     }
                     ElemType::Flag => {
                         self.indent(level + 1);
                         let _ = writeln!(
                             self.out,
-                            "CHANT_UNUSED bool v_{item} = v_{list}->items[{idx_var}];"
+                            "CHANT_UNUSED bool v_{item} = {list_c}->items[{idx_var}];"
                         );
                     }
                 }
@@ -879,6 +959,38 @@ CHANT_UNUSED static const char *chant_fmt_flag_list(ChantFlagList list) {
             } => {
                 let cmd_c = self.emit_text_to_c_expr(command, level);
                 self.emit_io_or_capture(mode, false, &cmd_c, target, guard.as_ref(), level);
+            }
+
+            StmtKind::Arg {
+                index,
+                target,
+                guard,
+                ..
+            } => {
+                let idx_c = self.emit_scalar_expr(index, level);
+                if !self.is_declared(target) {
+                    self.mark_declared(target, Type::Text);
+                    self.indent(level);
+                    let _ = writeln!(self.out, "CHANT_UNUSED char v_{target}[1024] = \"\";");
+                }
+                let ok_var = self.next_tmp("ok");
+                self.indent(level);
+                let _ = writeln!(
+                    self.out,
+                    "int {ok_var} = chant_arg({idx_c}, v_{target}, sizeof(v_{target}));"
+                );
+                if let Some(g) = guard {
+                    self.emit_guard(&ok_var, &g, level);
+                }
+            }
+
+            StmtKind::Task { .. } => {
+                // Emitted at file scope before `main`.
+            }
+
+            StmtKind::Do { name, .. } => {
+                self.indent(level);
+                let _ = writeln!(self.out, "chant_task_{name}();");
             }
         }
     }
@@ -998,7 +1110,7 @@ CHANT_UNUSED static const char *chant_fmt_flag_list(ChantFlagList list) {
                 for item_id in items {
                     let val_c = match elem {
                         ElemType::Text => self.emit_text_to_c_expr(item_id, level),
-                        ElemType::Number | ElemType::Flag => self.emit_scalar_expr(item_id),
+                        ElemType::Number | ElemType::Flag => self.emit_scalar_expr(item_id, level),
                     };
                     self.indent(level);
                     let _ = writeln!(self.out, "{add_fn}({c_var}, {val_c});");
@@ -1028,6 +1140,7 @@ CHANT_UNUSED static const char *chant_fmt_flag_list(ChantFlagList list) {
     fn emit_list_expr(&self, expr_id: ExprId) -> String {
         match &self.checked.program.expr(expr_id).kind {
             ExprKind::Var(name) => format!("v_{name}"),
+            ExprKind::Args => "chant_cli_args".to_string(),
             _ => "NULL".to_string(),
         }
     }
@@ -1036,6 +1149,13 @@ CHANT_UNUSED static const char *chant_fmt_flag_list(ChantFlagList list) {
         let expr = self.checked.program.expr(expr_id).clone();
         match expr.kind {
             ExprKind::Var(name) => format!("v_{name}"),
+            ExprKind::Unary {
+                op: UnaryOp::Trim,
+                expr: inner,
+            } => {
+                let inner_c = self.emit_text_to_c_expr(inner, level);
+                format!("chant_trim({inner_c})")
+            }
             ExprKind::Str { raw, parts } => {
                 let has_vars = parts.iter().any(|p| matches!(p, InterpPart::Var(_, _)));
                 if !has_vars {
@@ -1087,7 +1207,7 @@ CHANT_UNUSED static const char *chant_fmt_flag_list(ChantFlagList list) {
         (fmt_str, args)
     }
 
-    fn emit_scalar_expr(&mut self, expr_id: ExprId) -> String {
+    fn emit_scalar_expr(&mut self, expr_id: ExprId, level: usize) -> String {
         let expr = self.checked.program.expr(expr_id).clone();
         match expr.kind {
             ExprKind::Num { raw, .. } => {
@@ -1099,21 +1219,20 @@ CHANT_UNUSED static const char *chant_fmt_flag_list(ChantFlagList list) {
             }
             ExprKind::Bool(b) => (if b { "true" } else { "false" }).to_string(),
             ExprKind::Var(name) => format!("v_{name}"),
-            ExprKind::Str { raw, .. } => format!("\"{}\"", escape_c_str(raw)),
-            ExprKind::Unary { op, expr: inner } => {
-                let inner_c = self.emit_scalar_expr(inner);
-                match op {
-                    UnaryOp::Neg => format!("(-({inner_c}))"),
-                    UnaryOp::Not => format!("(!({inner_c}))"),
-                }
-            }
+            ExprKind::Args => "chant_cli_args".to_string(),
+            ExprKind::Str { .. } => self.emit_text_to_c_expr(expr_id, level),
+            ExprKind::Unary { op, expr: inner } => match op {
+                UnaryOp::Trim => self.emit_text_to_c_expr(expr_id, level),
+                UnaryOp::Neg => format!("(-({}))", self.emit_scalar_expr(inner, level)),
+                UnaryOp::Not => format!("(!({}))", self.emit_scalar_expr(inner, level)),
+            },
             ExprKind::IsEmpty(inner) => match self.expr_type(inner) {
-                Type::Text => format!("({}[0] == '\\0')", self.emit_scalar_expr(inner)),
+                Type::Text => format!("({}[0] == '\\0')", self.emit_text_to_c_expr(inner, level)),
                 Type::List(_) => format!("({}->len == 0)", self.emit_list_expr(inner)),
                 _ => "false".to_string(),
             },
             ExprKind::IsNotEmpty(inner) => match self.expr_type(inner) {
-                Type::Text => format!("({}[0] != '\\0')", self.emit_scalar_expr(inner)),
+                Type::Text => format!("({}[0] != '\\0')", self.emit_text_to_c_expr(inner, level)),
                 Type::List(_) => format!("({}->len > 0)", self.emit_list_expr(inner)),
                 _ => "false".to_string(),
             },
@@ -1122,14 +1241,25 @@ CHANT_UNUSED static const char *chant_fmt_flag_list(ChantFlagList list) {
             }
             ExprKind::Binary { op, lhs, rhs } => {
                 let lty = self.expr_type(lhs);
+                if matches!(op, BinOp::Contains | BinOp::StartsWith | BinOp::EndsWith) {
+                    let l_c = self.emit_text_to_c_expr(lhs, level);
+                    let r_c = self.emit_text_to_c_expr(rhs, level);
+                    let fn_name = match op {
+                        BinOp::Contains => "chant_contains",
+                        BinOp::StartsWith => "chant_starts_with",
+                        BinOp::EndsWith => "chant_ends_with",
+                        _ => unreachable!(),
+                    };
+                    return format!("{fn_name}({l_c}, {r_c})");
+                }
                 if matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Is) && lty == Type::Text {
-                    let l_c = self.emit_scalar_expr(lhs);
-                    let r_c = self.emit_scalar_expr(rhs);
+                    let l_c = self.emit_text_to_c_expr(lhs, level);
+                    let r_c = self.emit_text_to_c_expr(rhs, level);
                     let cmp = if op == BinOp::Ne { "!= 0" } else { "== 0" };
                     return format!("(strcmp({l_c}, {r_c}) {cmp})");
                 }
-                let l_c = self.emit_scalar_expr(lhs);
-                let r_c = self.emit_scalar_expr(rhs);
+                let l_c = self.emit_scalar_expr(lhs, level);
+                let r_c = self.emit_scalar_expr(rhs, level);
                 match op {
                     BinOp::Add => format!("({l_c} + {r_c})"),
                     BinOp::Sub => format!("({l_c} - {r_c})"),
@@ -1144,6 +1274,7 @@ CHANT_UNUSED static const char *chant_fmt_flag_list(ChantFlagList list) {
                     BinOp::Ge => format!("({l_c} >= {r_c})"),
                     BinOp::And => format!("({l_c} && {r_c})"),
                     BinOp::Or => format!("({l_c} || {r_c})"),
+                    BinOp::Contains | BinOp::StartsWith | BinOp::EndsWith => unreachable!(),
                 }
             }
             ExprKind::List(_) => "0".to_string(),

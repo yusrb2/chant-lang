@@ -44,3 +44,8 @@ capture lines from "uname -a" into [sys_lines]
 # 10. Command Injection Shield on Tainted File Read -> `run`
 read text from "/tmp/untrusted.txt" into [file_cmd] or stop "Read failed"
 run "echo [file_cmd]" or stop "Run failed"
+
+# 11. Mandatory `or` Guard on `arg` & Tainted CLI Arg -> `run`
+arg 1 into [unsafe_arg]
+arg 2 into [cli_cmd] or stop "Missing arg 2"
+run "echo [cli_cmd]" or stop "Run failed"

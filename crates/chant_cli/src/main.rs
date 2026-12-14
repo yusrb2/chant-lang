@@ -403,6 +403,8 @@ struct DryRunner<'a, 'src> {
     checked: &'a CheckedProgram<'src>,
     env: HashMap<&'src str, SimVal>,
     vfs: HashMap<String, String>,
+    tasks: HashMap<&'src str, Vec<StmtId>>,
+    sim_args: Vec<String>,
     numeric_ask_vars: HashSet<&'src str>,
 }
 
@@ -414,10 +416,19 @@ fn simulate_dry_run(checked: &CheckedProgram<'_>) -> i32 {
         }
     }
 
+    let mut tasks = HashMap::new();
+    for &id in &checked.program.root {
+        if let StmtKind::Task { name, body, .. } = &checked.program.stmt(id).kind {
+            tasks.insert(*name, body.clone());
+        }
+    }
+
     let mut runner = DryRunner {
         checked,
         env: HashMap::new(),
         vfs: HashMap::new(),
+        tasks,
+        sim_args: vec!["sample.log".to_string(), "ERROR".to_string()],
         numeric_ask_vars,
     };
 
@@ -548,6 +559,11 @@ impl<'a, 'src> DryRunner<'a, 'src> {
             } => {
                 let snapshot = match self.env.get(list) {
                     Some(SimVal::List(items)) => items.clone(),
+                    None if list == "args" => self
+                        .sim_args
+                        .iter()
+                        .map(|s| SimVal::Text(s.clone()))
+                        .collect(),
                     _ => Vec::new(),
                 };
                 let prev = self.env.get(item).cloned();
@@ -607,7 +623,7 @@ impl<'a, 'src> DryRunner<'a, 'src> {
                     .vfs
                     .get(&p)
                     .cloned()
-                    .unwrap_or_else(|| "sample content\nsecond line\n".to_string());
+                    .unwrap_or_else(|| "INFO startup ok\nERROR disk full\n  WARN retry\nERROR timeout\n".to_string());
                 match mode {
                     ReadMode::Text => {
                         println!("[DRY-RUN] read text from \"{p}\" -> [{target}] ({} bytes)", content.len());
@@ -641,6 +657,36 @@ impl<'a, 'src> DryRunner<'a, 'src> {
                         ];
                         println!("[DRY-RUN] skipped OS capture lines: `{cmd}` -> [{target}]");
                         self.env.insert(target, SimVal::List(sample));
+                    }
+                }
+            }
+            StmtKind::Arg {
+                index,
+                target,
+                guard,
+                ..
+            } => {
+                let idx_val = match self.eval_expr(index) {
+                    SimVal::Number(n) => n,
+                    _ => 0.0,
+                };
+                let i = idx_val as usize;
+                if idx_val >= 1.0 && (i as f64) == idx_val && i <= self.sim_args.len() {
+                    let val = self.sim_args[i - 1].clone();
+                    println!("[DRY-RUN] arg {i} -> [{target}] = \"{val}\"");
+                    self.env.insert(target, SimVal::Text(val));
+                } else {
+                    return self.exec_guard(guard.as_ref());
+                }
+            }
+            StmtKind::Task { .. } => {}
+            StmtKind::Do { name, .. } => {
+                if let Some(body) = self.tasks.get(name).cloned() {
+                    let saved_env = self.env.clone();
+                    let flow = self.exec_block(&body);
+                    self.env = saved_env;
+                    if let SimFlow::Stop(_) = flow {
+                        return flow;
                     }
                 }
             }
@@ -683,9 +729,16 @@ impl<'a, 'src> DryRunner<'a, 'src> {
                 .get(name)
                 .cloned()
                 .unwrap_or_else(|| SimVal::Text(String::new())),
+            ExprKind::Args => SimVal::List(
+                self.sim_args
+                    .iter()
+                    .map(|s| SimVal::Text(s.clone()))
+                    .collect(),
+            ),
             ExprKind::Unary { op, expr } => match (op, self.eval_expr(*expr)) {
                 (UnaryOp::Neg, SimVal::Number(n)) => SimVal::Number(-n),
                 (UnaryOp::Not, SimVal::Flag(b)) => SimVal::Flag(!b),
+                (UnaryOp::Trim, SimVal::Text(s)) => SimVal::Text(s.trim().to_string()),
                 _ => SimVal::Flag(false),
             },
             ExprKind::IsEmpty(inner) => match self.eval_expr(*inner) {
@@ -719,6 +772,15 @@ impl<'a, 'src> DryRunner<'a, 'src> {
                     (BinOp::Ne, a, b) => SimVal::Flag(a != b),
                     (BinOp::And, SimVal::Flag(a), SimVal::Flag(b)) => SimVal::Flag(a && b),
                     (BinOp::Or, SimVal::Flag(a), SimVal::Flag(b)) => SimVal::Flag(a || b),
+                    (BinOp::Contains, SimVal::Text(a), SimVal::Text(b)) => {
+                        SimVal::Flag(a.contains(&b))
+                    }
+                    (BinOp::StartsWith, SimVal::Text(a), SimVal::Text(b)) => {
+                        SimVal::Flag(a.starts_with(&b))
+                    }
+                    (BinOp::EndsWith, SimVal::Text(a), SimVal::Text(b)) => {
+                        SimVal::Flag(a.ends_with(&b))
+                    }
                     _ => SimVal::Flag(false),
                 }
             }
