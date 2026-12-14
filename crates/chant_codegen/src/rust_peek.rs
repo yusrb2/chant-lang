@@ -250,7 +250,7 @@ fn any_val_matches(ir: &IrProgram, pred: &dyn Fn(&IrValue) -> bool) -> bool {
             IrOp::Interpolate { parts } => parts
                 .iter()
                 .any(|p| matches!(p, IrInterpPart::Val { val, .. } if pred(val))),
-            IrOp::MakeList { items, .. } => items.iter().any(pred),
+            IrOp::MakeList { items, .. } | IrOp::Call { args: items, .. } => items.iter().any(pred),
             IrOp::MakeMap(_) => false,
         }
     }
@@ -310,7 +310,9 @@ fn any_val_matches(ir: &IrProgram, pred: &dyn Fn(&IrValue) -> bool) -> bool {
                 }
                 IrInstr::EachMap { body, .. } => walk(body, pred),
                 IrInstr::Extract { source, guard, .. } => pred(source) || walk_guard(guard, pred),
-                IrInstr::Break | IrInstr::Continue | IrInstr::CallTask { .. } => false,
+                IrInstr::CallTask { args, .. } => args.iter().any(pred),
+                IrInstr::Return { val: Some(v), .. } => pred(v),
+                IrInstr::Break | IrInstr::Continue | IrInstr::Return { val: None, .. } => false,
             };
             if hit {
                 return true;
@@ -349,7 +351,7 @@ fn count_uses_block(instrs: &[IrInstr], uses: &mut HashMap<u32, usize>) {
                         }
                     }
                 }
-                IrOp::MakeList { items, .. } => {
+                IrOp::MakeList { items, .. } | IrOp::Call { args: items, .. } => {
                     for it in items {
                         count_val(it, uses);
                     }
@@ -445,7 +447,13 @@ fn count_uses_block(instrs: &[IrInstr], uses: &mut HashMap<u32, usize>) {
                 count_val(source, uses);
                 count_uses_guard(guard, uses);
             }
-            IrInstr::Break | IrInstr::Continue | IrInstr::CallTask { .. } => {}
+            IrInstr::CallTask { args, .. } => {
+                for a in args {
+                    count_val(a, uses);
+                }
+            }
+            IrInstr::Return { val: Some(v), .. } => count_val(v, uses),
+            IrInstr::Break | IrInstr::Continue | IrInstr::Return { val: None, .. } => {}
         }
     }
 }
@@ -460,8 +468,20 @@ fn count_uses_guard(guard: &IrGuard, uses: &mut HashMap<u32, usize>) {
 
 impl RustEmitter {
     fn emit_task(&mut self, task: &IrTask) {
-        let _ = writeln!(self.out, "\nfn {}() {{", task.name);
+        let params: Vec<String> = task
+            .params
+            .iter()
+            .map(|(n, ty)| format!("{n}: {}", rust_type_name(*ty)))
+            .collect();
+        let ret = match task.return_ty {
+            Some(rt) => format!(" -> {}", rust_type_name(rt)),
+            None => String::new(),
+        };
+        let _ = writeln!(self.out, "\nfn {}({}){ret} {{", task.name, params.join(", "));
         self.push_scope();
+        for (n, _) in &task.params {
+            self.mark_declared(n);
+        }
         self.emit_block(&task.body, 1);
         self.pop_scope();
         self.out.push_str("}\n");
@@ -697,9 +717,20 @@ impl RustEmitter {
                 self.out.push_str("continue;\n");
             }
 
-            IrInstr::CallTask { name } => {
+            IrInstr::CallTask { name, args } => {
+                let args_rs: Vec<String> = args.iter().map(|a| self.val_to_rust(a)).collect();
                 self.indent(level);
-                let _ = writeln!(self.out, "{name}();");
+                let _ = writeln!(self.out, "{name}({});", args_rs.join(", "));
+            }
+
+            IrInstr::Return { val, .. } => {
+                self.indent(level);
+                if let Some(v) = val {
+                    let v_rs = self.val_to_rust(v);
+                    let _ = writeln!(self.out, "return {v_rs};");
+                } else {
+                    self.out.push_str("return;\n");
+                }
             }
 
             IrInstr::ListAdd { list, val, .. } => {
@@ -1037,6 +1068,10 @@ impl RustEmitter {
                 let path_rs = self.val_to_str_arg(val);
                 format!("!std::path::Path::new({path_rs}).exists()")
             }
+            IrOp::Call { name, args } => {
+                let args_rs: Vec<String> = args.iter().map(|a| self.val_to_rust(a)).collect();
+                format!("{name}({})", args_rs.join(", "))
+            }
         }
     }
 
@@ -1116,6 +1151,19 @@ impl RustEmitter {
                 self.out.push_str("};\n");
             }
         }
+    }
+}
+
+fn rust_type_name(ty: Type) -> &'static str {
+    match ty {
+        Type::Text => "String",
+        Type::Number => "f64",
+        Type::Flag => "bool",
+        Type::List(Some(ElemType::Number)) => "Vec<f64>",
+        Type::List(Some(ElemType::Flag)) => "Vec<bool>",
+        Type::List(_) => "Vec<String>",
+        Type::MapText => "HashMap<String, String>",
+        Type::MapNumber => "HashMap<String, f64>",
     }
 }
 

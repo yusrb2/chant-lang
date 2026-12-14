@@ -1,0 +1,641 @@
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::ast::{Expr, ExprId, ExprKind, Guard, Program, Stmt, StmtId, StmtKind};
+use crate::checker::{self, CheckedProgram};
+use crate::diagnostics::Diagnostic;
+use crate::lexer;
+use crate::parser;
+use crate::span::Span;
+
+/// Single source file loaded during import resolution.
+#[derive(Debug, Clone)]
+pub struct LoadedFile {
+    pub path: PathBuf,
+    pub source: String,
+}
+
+/// Topologically ordered collection of source files (dependencies first, entry file last).
+#[derive(Debug, Clone)]
+pub struct LoadedSources {
+    pub files: Vec<LoadedFile>,
+}
+
+impl LoadedSources {
+    /// Returns the entry file (always the last item in [`Self::files`]).
+    pub fn entry(&self) -> &LoadedFile {
+        self.files.last().expect("LoadedSources always contains entry file")
+    }
+}
+
+/// Diagnostic paired with the exact source file and text where it originated.
+#[derive(Debug, Clone)]
+pub struct FileDiagnostic {
+    pub path: PathBuf,
+    pub source: String,
+    pub diag: Diagnostic,
+}
+
+impl FileDiagnostic {
+    /// Renders this diagnostic using its originating file's source buffer and path.
+    pub fn render(&self) -> String {
+        let display = self.path.display().to_string();
+        self.diag.render(&self.source, &display)
+    }
+}
+
+struct LoaderState {
+    visiting: Vec<PathBuf>,
+    visited: HashSet<PathBuf>,
+    files: Vec<LoadedFile>,
+    errors: Vec<FileDiagnostic>,
+}
+
+/// Recursively resolves relative `import "..."` statements starting from an entry source buffer.
+///
+/// Dependencies are returned in topological order with duplicate diamond imports deduplicated
+/// and circular imports rejected with `E011`.
+pub fn load_sources(
+    entry_source: String,
+    entry_path: Option<&Path>,
+) -> Result<LoadedSources, Vec<FileDiagnostic>> {
+    let mut state = LoaderState {
+        visiting: Vec::new(),
+        visited: HashSet::new(),
+        files: Vec::new(),
+        errors: Vec::new(),
+    };
+
+    let display_path = entry_path
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("<input>"));
+    let visit_key = entry_path
+        .and_then(|p| fs::canonicalize(p).ok())
+        .unwrap_or_else(|| display_path.clone());
+    let base_dir = entry_path
+        .and_then(|p| p.parent())
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    visit_module(visit_key, display_path, base_dir, entry_source, &mut state);
+
+    if state.errors.is_empty() {
+        Ok(LoadedSources { files: state.files })
+    } else {
+        Err(state.errors)
+    }
+}
+
+fn visit_module(
+    canon_key: PathBuf,
+    display_path: PathBuf,
+    base_dir: PathBuf,
+    source: String,
+    state: &mut LoaderState,
+) {
+    state.visiting.push(canon_key.clone());
+
+    let tokens = match lexer::tokenize(&source) {
+        Ok(t) => t,
+        Err(diags) => {
+            for diag in diags {
+                state.errors.push(FileDiagnostic {
+                    path: display_path.clone(),
+                    source: source.clone(),
+                    diag,
+                });
+            }
+            state.visiting.pop();
+            return;
+        }
+    };
+
+    let program = match parser::parse(&tokens) {
+        Ok(p) => p,
+        Err(diags) => {
+            for diag in diags {
+                state.errors.push(FileDiagnostic {
+                    path: display_path.clone(),
+                    source: source.clone(),
+                    diag,
+                });
+            }
+            state.visiting.pop();
+            return;
+        }
+    };
+
+    for &stmt_id in &program.root {
+        if let StmtKind::Import { path, path_span } = program.stmt(stmt_id).kind {
+            let joined = base_dir.join(path);
+            let dep_canon = match fs::canonicalize(&joined) {
+                Ok(c) => c,
+                Err(e) => {
+                    state.errors.push(FileDiagnostic {
+                        path: display_path.clone(),
+                        source: source.clone(),
+                        diag: Diagnostic::error(
+                            "E011",
+                            "Import File Not Found",
+                            format!("Could not resolve import `{path}` (`{}`): {e}.", joined.display()),
+                            "Check the relative path inside `import \"...\"`.",
+                            path_span,
+                        ),
+                    });
+                    continue;
+                }
+            };
+
+            if state.visiting.contains(&dep_canon) {
+                state.errors.push(FileDiagnostic {
+                    path: display_path.clone(),
+                    source: source.clone(),
+                    diag: Diagnostic::error(
+                        "E011",
+                        "Circular Import Detected",
+                        format!("Importing `{path}` creates a circular dependency."),
+                        "Break the cycle by extracting shared `task` definitions into a separate helper `.chs` file.",
+                        path_span,
+                    ),
+                });
+                continue;
+            }
+
+            if state.visited.contains(&dep_canon) {
+                continue;
+            }
+
+            let dep_src = match fs::read_to_string(&dep_canon) {
+                Ok(s) => s,
+                Err(e) => {
+                    state.errors.push(FileDiagnostic {
+                        path: display_path.clone(),
+                        source: source.clone(),
+                        diag: Diagnostic::error(
+                            "E011",
+                            "Failed to Read Imported File",
+                            format!("Could not read `{path}`: {e}."),
+                            "Verify file permissions and UTF-8 encoding of the imported `.chs` file.",
+                            path_span,
+                        ),
+                    });
+                    continue;
+                }
+            };
+
+            let dep_base = dep_canon
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("."));
+            visit_module(dep_canon, joined, dep_base, dep_src, state);
+        }
+    }
+
+    state.visiting.pop();
+    state.visited.insert(canon_key);
+    state.files.push(LoadedFile {
+        path: display_path,
+        source,
+    });
+}
+
+/// Parses and merges all modules inside [`LoadedSources`] and runs the Chant type/guardrail checker.
+pub fn compile_loaded<'src>(
+    loaded: &'src LoadedSources,
+) -> Result<CheckedProgram<'src>, Vec<FileDiagnostic>> {
+    let mut parsed_programs = Vec::with_capacity(loaded.files.len());
+    let mut parse_errors = Vec::new();
+
+    for file in &loaded.files {
+        match lexer::tokenize(&file.source).and_then(|t| parser::parse(&t)) {
+            Ok(prog) => parsed_programs.push(prog),
+            Err(diags) => {
+                for diag in diags {
+                    parse_errors.push(FileDiagnostic {
+                        path: file.path.clone(),
+                        source: file.source.clone(),
+                        diag,
+                    });
+                }
+            }
+        }
+    }
+
+    if !parse_errors.is_empty() {
+        return Err(parse_errors);
+    }
+
+    let total_exprs: usize = parsed_programs.iter().map(|p| p.exprs.len()).sum();
+    let total_stmts: usize = parsed_programs.iter().map(|p| p.stmts.len()).sum();
+    let mut merged = Program::with_capacity(total_exprs, total_stmts);
+    let mut span_origins: Vec<(Span, usize)> = Vec::with_capacity(total_stmts + total_exprs);
+    let mut module_errors = Vec::new();
+
+    let last_idx = parsed_programs.len().saturating_sub(1);
+    for (file_idx, prog) in parsed_programs.into_iter().enumerate() {
+        let is_entry = file_idx == last_idx;
+        let expr_offset = merged.exprs.len() as u32;
+        let stmt_offset = merged.stmts.len() as u32;
+
+        for e in &prog.exprs {
+            span_origins.push((e.span, file_idx));
+            merged.exprs.push(rebase_expr(e, expr_offset));
+        }
+        for s in &prog.stmts {
+            span_origins.push((s.span, file_idx));
+            merged.stmts.push(rebase_stmt(s, expr_offset, stmt_offset));
+        }
+
+        for root_stmt in prog.root {
+            let rebased_id = StmtId(root_stmt.0 + stmt_offset);
+            let stmt = merged.stmt(rebased_id);
+            match &stmt.kind {
+                StmtKind::Import { .. } => {
+                    // Already resolved during `load_sources`.
+                }
+                StmtKind::Task { .. }
+                | StmtKind::Decl { mutable: false, .. }
+                | StmtKind::Calc { .. } => {
+                    merged.root.push(rebased_id);
+                }
+                _ if is_entry => {
+                    merged.root.push(rebased_id);
+                }
+                _ => {
+                    let src_file = &loaded.files[file_idx];
+                    module_errors.push(FileDiagnostic {
+                        path: src_file.path.clone(),
+                        source: src_file.source.clone(),
+                        diag: Diagnostic::error(
+                            "E011",
+                            "Imperative Statement in Imported Module",
+                            "Imported `.chs` modules may only export `task` definitions and immutable top-level constants.",
+                            "Wrap executable code inside a `task` and invoke it from your main script.",
+                            stmt.span,
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    if !module_errors.is_empty() {
+        return Err(module_errors);
+    }
+
+    checker::check(merged).map_err(|diags| {
+        let entry = loaded.entry();
+        diags
+            .into_iter()
+            .map(|diag| {
+                let file_idx = span_origins
+                    .iter()
+                    .rev()
+                    .find(|(sp, _)| *sp == diag.span)
+                    .map(|(_, idx)| *idx)
+                    .unwrap_or(loaded.files.len() - 1);
+                let owner = &loaded.files[file_idx];
+                let _ = entry;
+                FileDiagnostic {
+                    path: owner.path.clone(),
+                    source: owner.source.clone(),
+                    diag,
+                }
+            })
+            .collect()
+    })
+}
+
+fn rebase_expr<'src>(expr: &Expr<'src>, expr_offset: u32) -> Expr<'src> {
+    let reb = |id: ExprId| ExprId(id.0 + expr_offset);
+    let kind = match &expr.kind {
+        ExprKind::Str { raw, parts } => ExprKind::Str {
+            raw,
+            parts: parts.clone(),
+        },
+        ExprKind::Num { value, raw } => ExprKind::Num { value: *value, raw },
+        ExprKind::Bool(b) => ExprKind::Bool(*b),
+        ExprKind::List(items) => ExprKind::List(items.iter().copied().map(reb).collect()),
+        ExprKind::MapInit(m) => ExprKind::MapInit(*m),
+        ExprKind::Var(s) => ExprKind::Var(s),
+        ExprKind::Args => ExprKind::Args,
+        ExprKind::Unary { op, expr: inner } => ExprKind::Unary {
+            op: *op,
+            expr: reb(*inner),
+        },
+        ExprKind::Binary { op, lhs, rhs } => ExprKind::Binary {
+            op: *op,
+            lhs: reb(*lhs),
+            rhs: reb(*rhs),
+        },
+        ExprKind::IsEmpty(id) => ExprKind::IsEmpty(reb(*id)),
+        ExprKind::IsNotEmpty(id) => ExprKind::IsNotEmpty(reb(*id)),
+        ExprKind::CountOf(id) => ExprKind::CountOf(reb(*id)),
+        ExprKind::Exists(id) => ExprKind::Exists(reb(*id)),
+        ExprKind::NotExists(id) => ExprKind::NotExists(reb(*id)),
+        ExprKind::Call {
+            name,
+            name_span,
+            args,
+        } => ExprKind::Call {
+            name,
+            name_span: *name_span,
+            args: args.iter().copied().map(reb).collect(),
+        },
+    };
+    Expr {
+        kind,
+        span: expr.span,
+    }
+}
+
+fn rebase_guard(guard: &Guard, expr_offset: u32, stmt_offset: u32) -> Guard {
+    match guard {
+        Guard::Stop { message, span } => Guard::Stop {
+            message: ExprId(message.0 + expr_offset),
+            span: *span,
+        },
+        Guard::Skip { span } => Guard::Skip { span: *span },
+        Guard::Block { body, span } => Guard::Block {
+            body: body.iter().map(|s| StmtId(s.0 + stmt_offset)).collect(),
+            span: *span,
+        },
+    }
+}
+
+fn rebase_stmt<'src>(stmt: &Stmt<'src>, expr_offset: u32, stmt_offset: u32) -> Stmt<'src> {
+    let re = |id: ExprId| ExprId(id.0 + expr_offset);
+    let rs = |id: StmtId| StmtId(id.0 + stmt_offset);
+    let rg = |g: &Option<Guard>| g.as_ref().map(|inner| rebase_guard(inner, expr_offset, stmt_offset));
+
+    let kind = match &stmt.kind {
+        StmtKind::Decl {
+            mutable,
+            name,
+            name_span,
+            value,
+        } => StmtKind::Decl {
+            mutable: *mutable,
+            name,
+            name_span: *name_span,
+            value: re(*value),
+        },
+        StmtKind::Assign {
+            name,
+            name_span,
+            op,
+            value,
+        } => StmtKind::Assign {
+            name,
+            name_span: *name_span,
+            op: *op,
+            value: value.map(re),
+        },
+        StmtKind::Ask {
+            prompt,
+            target,
+            target_span,
+            guard,
+        } => StmtKind::Ask {
+            prompt: re(*prompt),
+            target,
+            target_span: *target_span,
+            guard: rg(guard),
+        },
+        StmtKind::ToNumber {
+            source,
+            source_span,
+            target,
+            target_span,
+            guard,
+        } => StmtKind::ToNumber {
+            source,
+            source_span: *source_span,
+            target,
+            target_span: *target_span,
+            guard: rg(guard),
+        },
+        StmtKind::Show { value } => StmtKind::Show { value: re(*value) },
+        StmtKind::Calc {
+            expr,
+            target,
+            target_span,
+            allow_any_type,
+        } => StmtKind::Calc {
+            expr: re(*expr),
+            target,
+            target_span: *target_span,
+            allow_any_type: *allow_any_type,
+        },
+        StmtKind::If {
+            cond,
+            then_body,
+            else_body,
+            inline,
+        } => StmtKind::If {
+            cond: re(*cond),
+            then_body: then_body.iter().copied().map(rs).collect(),
+            else_body: else_body
+                .as_ref()
+                .map(|b| b.iter().copied().map(rs).collect()),
+            inline: *inline,
+        },
+        StmtKind::Stop { message } => StmtKind::Stop {
+            message: re(*message),
+        },
+        StmtKind::Break => StmtKind::Break,
+        StmtKind::Skip => StmtKind::Skip,
+        StmtKind::Add {
+            value,
+            list,
+            list_span,
+        } => StmtKind::Add {
+            value: re(*value),
+            list,
+            list_span: *list_span,
+        },
+        StmtKind::Remove {
+            value,
+            list,
+            list_span,
+        } => StmtKind::Remove {
+            value: re(*value),
+            list,
+            list_span: *list_span,
+        },
+        StmtKind::Each {
+            item,
+            item_span,
+            list,
+            list_span,
+            body,
+        } => StmtKind::Each {
+            item,
+            item_span: *item_span,
+            list,
+            list_span: *list_span,
+            body: body.iter().copied().map(rs).collect(),
+        },
+        StmtKind::Run {
+            command,
+            target,
+            guard,
+        } => StmtKind::Run {
+            command: re(*command),
+            target: *target,
+            guard: rg(guard),
+        },
+        StmtKind::RunExec { args, guard } => StmtKind::RunExec {
+            args: re(*args),
+            guard: rg(guard),
+        },
+        StmtKind::Env {
+            name,
+            target,
+            target_span,
+            guard,
+        } => StmtKind::Env {
+            name: re(*name),
+            target,
+            target_span: *target_span,
+            guard: rg(guard),
+        },
+        StmtKind::Read {
+            mode,
+            path,
+            target,
+            target_span,
+            guard,
+        } => StmtKind::Read {
+            mode: *mode,
+            path: re(*path),
+            target,
+            target_span: *target_span,
+            guard: rg(guard),
+        },
+        StmtKind::Write {
+            content,
+            path,
+            append,
+            guard,
+        } => StmtKind::Write {
+            content: re(*content),
+            path: re(*path),
+            append: *append,
+            guard: rg(guard),
+        },
+        StmtKind::Capture {
+            mode,
+            command,
+            target,
+            target_span,
+            guard,
+        } => StmtKind::Capture {
+            mode: *mode,
+            command: re(*command),
+            target,
+            target_span: *target_span,
+            guard: rg(guard),
+        },
+        StmtKind::Arg {
+            index,
+            target,
+            target_span,
+            guard,
+        } => StmtKind::Arg {
+            index: re(*index),
+            target,
+            target_span: *target_span,
+            guard: rg(guard),
+        },
+        StmtKind::Task {
+            name,
+            name_span,
+            params,
+            return_ty,
+            return_span,
+            body,
+        } => StmtKind::Task {
+            name,
+            name_span: *name_span,
+            params: params.clone(),
+            return_ty: *return_ty,
+            return_span: *return_span,
+            body: body.iter().copied().map(rs).collect(),
+        },
+        StmtKind::Do { name, name_span } => StmtKind::Do {
+            name,
+            name_span: *name_span,
+        },
+        StmtKind::Call {
+            name,
+            name_span,
+            args,
+        } => StmtKind::Call {
+            name,
+            name_span: *name_span,
+            args: args.iter().copied().map(re).collect(),
+        },
+        StmtKind::Return { value } => StmtKind::Return {
+            value: value.map(re),
+        },
+        StmtKind::Import { path, path_span } => StmtKind::Import {
+            path,
+            path_span: *path_span,
+        },
+        StmtKind::MapSet {
+            map,
+            map_span,
+            key,
+            value,
+        } => StmtKind::MapSet {
+            map,
+            map_span: *map_span,
+            key: re(*key),
+            value: re(*value),
+        },
+        StmtKind::MapGet {
+            map,
+            map_span,
+            key,
+            target,
+            target_span,
+            default_val,
+            guard,
+        } => StmtKind::MapGet {
+            map,
+            map_span: *map_span,
+            key: re(*key),
+            target,
+            target_span: *target_span,
+            default_val: default_val.map(re),
+            guard: rg(guard),
+        },
+        StmtKind::Extract {
+            template,
+            template_span,
+            literals,
+            keys,
+            source,
+            target,
+            target_span,
+            guard,
+        } => StmtKind::Extract {
+            template,
+            template_span: *template_span,
+            literals: literals.clone(),
+            keys: keys.clone(),
+            source: re(*source),
+            target,
+            target_span: *target_span,
+            guard: rg(guard),
+        },
+    };
+    Stmt {
+        kind,
+        span: stmt.span,
+    }
+}

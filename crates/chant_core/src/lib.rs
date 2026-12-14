@@ -4,12 +4,14 @@ pub mod diagnostics;
 pub mod ir;
 pub mod ir_opt;
 pub mod lexer;
+pub mod loader;
 pub mod parser;
 pub mod span;
 
 use crate::checker::CheckedProgram;
 use crate::diagnostics::Diagnostic;
 use crate::ir::IrProgram;
+pub use loader::{compile_loaded, load_sources, FileDiagnostic, LoadedFile, LoadedSources};
 
 /// Runs the full Chant frontend pipeline (`lex -> parse -> check`).
 pub fn compile_frontend<'src>(source: &'src str) -> Result<CheckedProgram<'src>, Vec<Diagnostic>> {

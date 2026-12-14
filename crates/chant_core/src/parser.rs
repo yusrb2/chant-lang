@@ -1,6 +1,6 @@
 use crate::ast::{
-    AssignOp, BinOp, Expr, ExprId, ExprKind, Guard, MapValType, Program, ReadMode, Stmt, StmtId,
-    StmtKind, UnaryOp,
+    AssignOp, BinOp, ElemType, Expr, ExprId, ExprKind, Guard, MapValType, Program, ReadMode, Stmt,
+    StmtId, StmtKind, TaskParam, Type, UnaryOp,
 };
 use crate::diagnostics::Diagnostic;
 use crate::lexer::{parse_interpolation, InterpPart, Token, TokenKind};
@@ -343,6 +343,30 @@ impl<'a, 'src> Parser<'a, 'src> {
             {
                 self.parse_do()
             }
+            TokenKind::Ident("call")
+                if !matches!(
+                    self.peek(1).kind,
+                    TokenKind::Colon | TokenKind::Eq | TokenKind::PlusEq | TokenKind::PlusPlus
+                ) =>
+            {
+                self.parse_call_stmt()
+            }
+            TokenKind::Ident("return")
+                if !matches!(
+                    self.peek(1).kind,
+                    TokenKind::Colon | TokenKind::Eq | TokenKind::PlusEq | TokenKind::PlusPlus
+                ) =>
+            {
+                self.parse_return()
+            }
+            TokenKind::Ident("import")
+                if !matches!(
+                    self.peek(1).kind,
+                    TokenKind::Colon | TokenKind::Eq | TokenKind::PlusEq | TokenKind::PlusPlus
+                ) =>
+            {
+                self.parse_import()
+            }
             TokenKind::Ident("env")
                 if !matches!(
                     self.peek(1).kind,
@@ -650,6 +674,29 @@ impl<'a, 'src> Parser<'a, 'src> {
 
     fn parse_calc(&mut self) -> Option<StmtId> {
         let calc_tok = self.advance();
+        if matches!(self.current().kind, TokenKind::Ident(_))
+            && self.peek(1).kind == TokenKind::Eq
+        {
+            let name_tok = self.advance();
+            let TokenKind::Ident(target) = name_tok.kind else {
+                unreachable!();
+            };
+            self.advance(); // consume `=`
+            let expr = self.parse_expr(true)?;
+            let end_span = self.program.expr(expr).span;
+            if !self.expect_line_end("`calc` statement") {
+                return None;
+            }
+            return Some(self.program.alloc_stmt(Stmt {
+                kind: StmtKind::Calc {
+                    expr,
+                    target,
+                    target_span: name_tok.span,
+                    allow_any_type: true,
+                },
+                span: calc_tok.span.merge(end_span),
+            }));
+        }
         let expr = self.parse_expr(false)?;
         if !self.expect_arrow("`calc` statement") {
             return None;
@@ -663,6 +710,7 @@ impl<'a, 'src> Parser<'a, 'src> {
                 expr,
                 target,
                 target_span,
+                allow_any_type: false,
             },
             span: calc_tok.span.merge(target_span),
         }))
@@ -752,6 +800,18 @@ impl<'a, 'src> Parser<'a, 'src> {
         let each_tok = self.advance();
         let item_tok = self.current();
         let item = match item_tok.kind {
+            TokenKind::Ident(name) if self.peek(1).kind == TokenKind::LParen => {
+                let name_tok = self.advance();
+                let (args, close_span) = self.parse_arg_list("task call")?;
+                Some(self.program.alloc_expr(Expr {
+                    kind: ExprKind::Call {
+                        name,
+                        name_span: name_tok.span,
+                        args,
+                    },
+                    span: name_tok.span.merge(close_span),
+                }))
+            }
             TokenKind::Ident(name) => {
                 self.advance();
                 name
@@ -1367,6 +1427,177 @@ impl<'a, 'src> Parser<'a, 'src> {
         }))
     }
 
+    fn parse_type_annotation(&mut self) -> Option<(Type, Span)> {
+        let tok = self.current();
+        match tok.kind {
+            TokenKind::NumberKw => {
+                self.advance();
+                Some((Type::Number, tok.span))
+            }
+            TokenKind::Ident(s) if s.eq_ignore_ascii_case("NUMBER") => {
+                self.advance();
+                Some((Type::Number, tok.span))
+            }
+            TokenKind::Ident(s) if s.eq_ignore_ascii_case("TEXT") => {
+                self.advance();
+                Some((Type::Text, tok.span))
+            }
+            TokenKind::Ident(s) if s.eq_ignore_ascii_case("FLAG") => {
+                self.advance();
+                Some((Type::Flag, tok.span))
+            }
+            TokenKind::Ident(s) if s.eq_ignore_ascii_case("LIST") => {
+                self.advance();
+                if self.at(TokenKind::Lt) {
+                    self.advance();
+                    let inner_tok = self.current();
+                    let elem = match inner_tok.kind {
+                        TokenKind::NumberKw => ElemType::Number,
+                        TokenKind::Ident(k) if k.eq_ignore_ascii_case("NUMBER") => ElemType::Number,
+                        TokenKind::Ident(k) if k.eq_ignore_ascii_case("TEXT") => ElemType::Text,
+                        TokenKind::Ident(k) if k.eq_ignore_ascii_case("FLAG") => ElemType::Flag,
+                        _ => {
+                            self.diags.push(Diagnostic::error(
+                                "P042",
+                                "Invalid `LIST` Element Type",
+                                "Supported `LIST` element types are `TEXT`, `NUMBER`, and `FLAG`.",
+                                "Write `LIST<TEXT>`, `LIST<NUMBER>`, or `LIST<FLAG>`.",
+                                inner_tok.span,
+                            ));
+                            return None;
+                        }
+                    };
+                    self.advance();
+                    if !self.at(TokenKind::Gt) {
+                        let gt = self.current();
+                        self.diags.push(Diagnostic::error(
+                            "P042",
+                            "Expected `>` After `LIST` Element Type",
+                            "Expected closing `>` in generic `LIST<...>` type annotation.",
+                            "Close the type annotation with `>`.",
+                            gt.span,
+                        ));
+                        return None;
+                    }
+                    let close_tok = self.advance();
+                    Some((Type::List(Some(elem)), tok.span.merge(close_tok.span)))
+                } else {
+                    Some((Type::List(None), tok.span))
+                }
+            }
+            TokenKind::Ident(s) if s.eq_ignore_ascii_case("MAP") => {
+                self.advance();
+                if !self.at(TokenKind::Lt) {
+                    self.diags.push(Diagnostic::error(
+                        "P042",
+                        "Expected `<TEXT, ...>` After `MAP`",
+                        "Map type annotations must specify key and value types.",
+                        "Write `MAP<TEXT, TEXT>` or `MAP<TEXT, NUMBER>`.",
+                        self.current().span,
+                    ));
+                    return None;
+                }
+                self.advance();
+                let key_tok = self.current();
+                if !matches!(key_tok.kind, TokenKind::Ident(k) if k.eq_ignore_ascii_case("TEXT")) {
+                    self.diags.push(Diagnostic::error(
+                        "P042",
+                        "Invalid `MAP` Key Type",
+                        "Chant maps always use `TEXT` keys.",
+                        "Write `MAP<TEXT, TEXT>` or `MAP<TEXT, NUMBER>`.",
+                        key_tok.span,
+                    ));
+                    return None;
+                }
+                self.advance();
+                if !self.at(TokenKind::Comma) {
+                    let c = self.current();
+                    self.diags.push(Diagnostic::error(
+                        "P042",
+                        "Expected `,` Inside `MAP<TEXT, ...>`",
+                        "Expected `,` between `MAP` key and value types.",
+                        "Write `MAP<TEXT, TEXT>` or `MAP<TEXT, NUMBER>`.",
+                        c.span,
+                    ));
+                    return None;
+                }
+                self.advance();
+                let val_tok = self.current();
+                let map_ty = match val_tok.kind {
+                    TokenKind::Ident(k) if k.eq_ignore_ascii_case("TEXT") => Type::MapText,
+                    TokenKind::NumberKw => Type::MapNumber,
+                    TokenKind::Ident(k) if k.eq_ignore_ascii_case("NUMBER") => Type::MapNumber,
+                    _ => {
+                        self.diags.push(Diagnostic::error(
+                            "P042",
+                            "Invalid `MAP` Value Type",
+                            "Chant maps only support `TEXT` or `NUMBER` values.",
+                            "Write `MAP<TEXT, TEXT>` or `MAP<TEXT, NUMBER>`.",
+                            val_tok.span,
+                        ));
+                        return None;
+                    }
+                };
+                self.advance();
+                if !self.at(TokenKind::Gt) {
+                    let gt = self.current();
+                    self.diags.push(Diagnostic::error(
+                        "P042",
+                        "Expected `>` After `MAP` Value Type",
+                        "Expected closing `>` in `MAP<TEXT, ...>` type annotation.",
+                        "Close the type annotation with `>`.",
+                        gt.span,
+                    ));
+                    return None;
+                }
+                let close_tok = self.advance();
+                Some((map_ty, tok.span.merge(close_tok.span)))
+            }
+            _ => {
+                self.diags.push(Diagnostic::error(
+                    "P042",
+                    "Expected Chant Type Annotation",
+                    "Expected a valid Chant type (`TEXT`, `NUMBER`, `FLAG`, `LIST<...>`, or `MAP<TEXT, ...>`).",
+                    "Use `TEXT`, `NUMBER`, `FLAG`, `LIST<TEXT>`, or `MAP<TEXT, NUMBER>`.",
+                    tok.span,
+                ));
+                None
+            }
+        }
+    }
+
+    fn parse_arg_list(&mut self, context: &str) -> Option<(Vec<ExprId>, Span)> {
+        self.advance(); // consume `(`
+        let mut args = Vec::new();
+        if !self.at(TokenKind::RParen) {
+            loop {
+                let expr = self.parse_expr(true)?;
+                args.push(expr);
+                if self.at(TokenKind::Comma) {
+                    self.advance();
+                    if self.at(TokenKind::RParen) {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+        if !self.at(TokenKind::RParen) {
+            let t = self.current();
+            self.diags.push(Diagnostic::error(
+                "P035",
+                "Expected Closing `)`",
+                format!("Expected `)` to close arguments in {context}."),
+                "Separate arguments with `,` and end with `)`.",
+                t.span,
+            ));
+            return None;
+        }
+        let close = self.advance();
+        Some((args, close.span))
+    }
+
     fn parse_task(&mut self) -> Option<StmtId> {
         let task_tok = self.advance();
         let name_tok = self.current();
@@ -1379,7 +1610,7 @@ impl<'a, 'src> Parser<'a, 'src> {
                 self.diags.push(Diagnostic::error(
                     "P033",
                     "Expected Task Name After `task`",
-                    "Task definitions use `task <name>:` followed by an indented block.",
+                    "Task definitions use `task <name>:` or `task <name>(param is TYPE) -> TYPE:`.",
                     "Write `task greet:`.",
                     name_tok.span,
                 ));
@@ -1387,15 +1618,92 @@ impl<'a, 'src> Parser<'a, 'src> {
             }
         };
 
+        let mut params = Vec::new();
+        if self.at(TokenKind::LParen) {
+            self.advance();
+            if !self.at(TokenKind::RParen) {
+                loop {
+                    let p_tok = self.current();
+                    let p_name = match p_tok.kind {
+                        TokenKind::Ident(s) => {
+                            self.advance();
+                            s
+                        }
+                        _ => {
+                            self.diags.push(Diagnostic::error(
+                                "P033",
+                                "Expected Parameter Name in `task`",
+                                "Task parameters must be written as `<name> is <TYPE>`.",
+                                "Write `task add(a is NUMBER, b is NUMBER) -> NUMBER:`.",
+                                p_tok.span,
+                            ));
+                            return None;
+                        }
+                    };
+                    if !self.at(TokenKind::Is) {
+                        let t = self.current();
+                        self.diags.push(Diagnostic::error(
+                            "P033",
+                            "Expected `is` Before Parameter Type",
+                            format!("Parameter `{p_name}` must specify its locked type using `is <TYPE>`."),
+                            format!("Write `{p_name} is NUMBER` or `{p_name} is TEXT`."),
+                            t.span,
+                        ));
+                        return None;
+                    }
+                    self.advance();
+                    let (ty, ty_span) = self.parse_type_annotation()?;
+                    params.push(TaskParam {
+                        name: p_name,
+                        name_span: p_tok.span,
+                        ty,
+                        ty_span,
+                    });
+                    if self.at(TokenKind::Comma) {
+                        self.advance();
+                        if self.at(TokenKind::RParen) {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+            }
+            if !self.at(TokenKind::RParen) {
+                let t = self.current();
+                self.diags.push(Diagnostic::error(
+                    "P033",
+                    "Expected `)` After Task Parameters",
+                    "Expected closing `)` after parameter list.",
+                    "Close the task parameter list with `)`.",
+                    t.span,
+                ));
+                return None;
+            }
+            self.advance();
+        }
+
+        let (return_ty, return_span) = if self.at(TokenKind::Arrow) {
+            self.advance();
+            let (ty, sp) = self.parse_type_annotation()?;
+            (Some(ty), Some(sp))
+        } else {
+            (None, None)
+        };
+
         let body = self.parse_block("`task` definition")?;
         let end_span = body
             .last()
             .map(|id| self.program.stmt(*id).span)
+            .or(return_span)
             .unwrap_or(name_tok.span);
         Some(self.program.alloc_stmt(Stmt {
             kind: StmtKind::Task {
                 name,
                 name_span: name_tok.span,
+                params,
+                return_ty,
+                return_span,
                 body,
             },
             span: task_tok.span.merge(end_span),
@@ -1430,6 +1738,106 @@ impl<'a, 'src> Parser<'a, 'src> {
                 name_span: name_tok.span,
             },
             span: do_tok.span.merge(name_tok.span),
+        }))
+    }
+
+    fn parse_call_stmt(&mut self) -> Option<StmtId> {
+        let call_tok = self.advance();
+        let name_tok = self.current();
+        let name = match name_tok.kind {
+            TokenKind::Ident(s) => {
+                self.advance();
+                s
+            }
+            _ => {
+                self.diags.push(Diagnostic::error(
+                    "P034",
+                    "Expected Task Name After `call`",
+                    "Task call syntax is `call <task_name>(...)`.",
+                    "Write `call log_msg(\"INFO\", \"Ready\")`.",
+                    name_tok.span,
+                ));
+                return None;
+            }
+        };
+        let (args, end_span) = if self.at(TokenKind::LParen) {
+            self.parse_arg_list("`call` statement")?
+        } else {
+            (Vec::new(), name_tok.span)
+        };
+        if !self.expect_line_end("`call` statement") {
+            return None;
+        }
+        Some(self.program.alloc_stmt(Stmt {
+            kind: StmtKind::Call {
+                name,
+                name_span: name_tok.span,
+                args,
+            },
+            span: call_tok.span.merge(end_span),
+        }))
+    }
+
+    fn parse_return(&mut self) -> Option<StmtId> {
+        let ret_tok = self.advance();
+        if self.at(TokenKind::Newline) || self.at(TokenKind::Dedent) || self.at(TokenKind::Eof) {
+            if !self.expect_line_end("`return` statement") {
+                return None;
+            }
+            return Some(self.program.alloc_stmt(Stmt {
+                kind: StmtKind::Return { value: None },
+                span: ret_tok.span,
+            }));
+        }
+        let val = self.parse_expr(true)?;
+        let end_span = self.program.expr(val).span;
+        if !self.expect_line_end("`return` statement") {
+            return None;
+        }
+        Some(self.program.alloc_stmt(Stmt {
+            kind: StmtKind::Return { value: Some(val) },
+            span: ret_tok.span.merge(end_span),
+        }))
+    }
+
+    fn parse_import(&mut self) -> Option<StmtId> {
+        let imp_tok = self.advance();
+        let path_tok = self.current();
+        let path = match path_tok.kind {
+            TokenKind::Str(s) => {
+                self.advance();
+                s
+            }
+            _ => {
+                self.diags.push(Diagnostic::error(
+                    "P043",
+                    "Expected String Path After `import`",
+                    "`import` requires a literal quoted file path.",
+                    "Write `import \"helper.chs\"`.",
+                    path_tok.span,
+                ));
+                return None;
+            }
+        };
+        if path.contains('[') {
+            self.diags.push(Diagnostic::error(
+                "P043",
+                "Dynamic Import Paths Are Not Allowed",
+                "Import paths must be static string literals resolved at compile time.",
+                "Use a fixed relative path like `import \"lib_checks.chs\"`.",
+                path_tok.span,
+            ));
+            return None;
+        }
+        if !self.expect_line_end("`import` statement") {
+            return None;
+        }
+        Some(self.program.alloc_stmt(Stmt {
+            kind: StmtKind::Import {
+                path,
+                path_span: path_tok.span,
+            },
+            span: imp_tok.span.merge(path_tok.span),
         }))
     }
 
@@ -1922,6 +2330,18 @@ impl<'a, 'src> Parser<'a, 'src> {
                 Some(self.program.alloc_expr(Expr {
                     kind: ExprKind::Args,
                     span: t.span,
+                }))
+            }
+            TokenKind::Ident(name) if self.peek(1).kind == TokenKind::LParen => {
+                let name_tok = self.advance();
+                let (args, close_span) = self.parse_arg_list("task call")?;
+                Some(self.program.alloc_expr(Expr {
+                    kind: ExprKind::Call {
+                        name,
+                        name_span: name_tok.span,
+                        args,
+                    },
+                    span: name_tok.span.merge(close_span),
                 }))
             }
             TokenKind::Ident(name) => {
