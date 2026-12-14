@@ -1,9 +1,8 @@
 use std::collections::HashMap;
 use std::io::{self, BufRead, Write};
-use std::path::PathBuf;
 
+use chant_core::compile_frontend;
 use chant_core::diagnostics::{Diagnostic, Severity};
-use chant_core::{compile_loaded, load_sources};
 
 /// Runs the zero-dependency Chant Language Server over stdio.
 pub fn run_stdio() -> i32 {
@@ -122,34 +121,10 @@ pub fn serve<R: BufRead, W: Write>(mut reader: R, mut writer: W) -> i32 {
     0
 }
 
-fn uri_to_path(uri: &str) -> Option<PathBuf> {
-    let raw = uri.strip_prefix("file://")?;
-    let bytes = raw.as_bytes();
-    let mut out = String::with_capacity(raw.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
-                if let Ok(byte) = u8::from_str_radix(hex, 16) {
-                    out.push(byte as char);
-                    i += 3;
-                    continue;
-                }
-            }
-        }
-        out.push(bytes[i] as char);
-        i += 1;
-    }
-    Some(PathBuf::from(out))
-}
-
 fn build_publish_diagnostics(uri: &str, source: &str) -> String {
-    let entry_path = uri_to_path(uri);
-    let diags: Vec<Diagnostic> = match load_sources(source.to_string(), entry_path.as_deref())
-        .and_then(|loaded| compile_loaded(&loaded).map(|_| ()))
-    {
-        Ok(()) => Vec::new(),
-        Err(file_diags) => file_diags.into_iter().map(|fd| fd.diag).collect(),
+    let diags = match compile_frontend(source) {
+        Ok(_) => Vec::new(),
+        Err(d) => d,
     };
 
     let items: Vec<String> = diags.iter().map(diagnostic_to_json).collect();

@@ -570,20 +570,7 @@ fn fold_block(
                 });
             }
 
-            IrInstr::CallTask { name, args } => {
-                let args = args
-                    .into_iter()
-                    .map(|a| resolve_val(&a, const_temps, const_vars, stats))
-                    .collect();
-                out.push(IrInstr::CallTask { name, args });
-            }
-
-            IrInstr::Return { val, ty } => {
-                let val = val.map(|v| resolve_val(&v, const_temps, const_vars, stats));
-                out.push(IrInstr::Return { val, ty });
-            }
-
-            other @ (IrInstr::Break | IrInstr::Continue) => {
+            other @ (IrInstr::Break | IrInstr::Continue | IrInstr::CallTask { .. }) => {
                 out.push(other);
             }
         }
@@ -768,14 +755,6 @@ fn fold_op(
             IrOp::NotExists(resolve_val(&val, const_temps, const_vars, stats)),
             false,
         ),
-
-        IrOp::Call { name, args } => {
-            let args = args
-                .into_iter()
-                .map(|a| resolve_val(&a, const_temps, const_vars, stats))
-                .collect();
-            (IrOp::Call { name, args }, false)
-        }
     }
 }
 
@@ -1041,11 +1020,6 @@ fn mark_op_live(op: &IrOp, live_temps: &mut HashSet<u32>, live_vars: &mut HashSe
                 mark_val_live(item, live_temps, live_vars);
             }
         }
-        IrOp::Call { args, .. } => {
-            for arg in args {
-                mark_val_live(arg, live_temps, live_vars);
-            }
-        }
     }
 }
 
@@ -1083,7 +1057,7 @@ fn dce_block(
     for instr in instrs.into_iter().rev() {
         match instr {
             IrInstr::AssignTemp { dst, ty, op } => {
-                if !live_temps.contains(&dst) && !matches!(op, IrOp::Call { .. }) {
+                if !live_temps.contains(&dst) {
                     *eliminated += 1;
                     continue;
                 }
@@ -1488,21 +1462,7 @@ fn dce_block(
                 });
             }
 
-            IrInstr::CallTask { name, args } => {
-                for a in &args {
-                    mark_val_live(a, live_temps, live_vars);
-                }
-                kept_rev.push(IrInstr::CallTask { name, args });
-            }
-
-            IrInstr::Return { val, ty } => {
-                if let Some(ref v) = val {
-                    mark_val_live(v, live_temps, live_vars);
-                }
-                kept_rev.push(IrInstr::Return { val, ty });
-            }
-
-            other @ (IrInstr::Break | IrInstr::Continue) => {
+            other @ (IrInstr::Break | IrInstr::Continue | IrInstr::CallTask { .. }) => {
                 kept_rev.push(other);
             }
         }

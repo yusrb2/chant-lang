@@ -21,8 +21,6 @@ pub struct IrProgram {
 #[derive(Debug, Clone, PartialEq)]
 pub struct IrTask {
     pub name: String,
-    pub params: Vec<(String, Type)>,
-    pub return_ty: Option<Type>,
     pub body: Vec<IrInstr>,
 }
 
@@ -79,10 +77,6 @@ pub enum IrOp {
     },
     Exists(IrValue),
     NotExists(IrValue),
-    Call {
-        name: String,
-        args: Vec<IrValue>,
-    },
 }
 
 /// Lowered failure guard attached to risky I/O or OS instructions.
@@ -131,11 +125,6 @@ pub enum IrInstr {
     },
     CallTask {
         name: String,
-        args: Vec<IrValue>,
-    },
-    Return {
-        val: Option<IrValue>,
-        ty: Option<Type>,
     },
     Show {
         val: IrValue,
@@ -258,31 +247,13 @@ pub fn lower_to_ir(checked: &CheckedProgram<'_>) -> IrProgram {
     let root = checked.program.root.clone();
     let mut tasks = Vec::new();
     for &id in &root {
-        if let StmtKind::Task {
-            name,
-            params,
-            return_ty,
-            body,
-            ..
-        } = &checked.program.stmt(id).kind
-        {
-            let mut task_scope = Vec::with_capacity(params.len());
-            let mut ir_params = Vec::with_capacity(params.len());
-            for p in params {
-                task_scope.push(ScopedVar {
-                    name: p.name.to_string(),
-                    ty: p.ty,
-                });
-                ir_params.push((p.name.to_string(), p.ty));
-            }
-            let saved_scopes = std::mem::replace(&mut lowerer.scopes, vec![task_scope]);
+        if let StmtKind::Task { name, body, .. } = &checked.program.stmt(id).kind {
+            let saved_scopes = std::mem::replace(&mut lowerer.scopes, vec![Vec::new()]);
             let mut task_body = Vec::with_capacity(body.len() * 2);
             lowerer.lower_block(body, &mut task_body);
             lowerer.scopes = saved_scopes;
             tasks.push(IrTask {
                 name: (*name).to_string(),
-                params: ir_params,
-                return_ty: *return_ty,
                 body: task_body,
             });
         }
@@ -409,20 +380,19 @@ impl<'a, 'src> Lowerer<'a, 'src> {
             }
 
             StmtKind::Calc { expr, target, .. } => {
-                let expr_ty = self.expr_type(expr);
                 let val = self.lower_expr(expr, out);
-                let is_decl = self.bind_target(target, expr_ty);
+                let is_decl = self.bind_target(target, Type::Number);
                 if is_decl {
                     out.push(IrInstr::DeclVar {
                         name: target.to_string(),
-                        ty: expr_ty,
+                        ty: Type::Number,
                         mutable: false,
                         val,
                     });
                 } else {
                     out.push(IrInstr::AssignVar {
                         name: target.to_string(),
-                        ty: expr_ty,
+                        ty: Type::Number,
                         op: AssignOp::Set,
                         val: Some(val),
                     });
@@ -716,33 +686,8 @@ impl<'a, 'src> Lowerer<'a, 'src> {
             StmtKind::Do { name, .. } => {
                 out.push(IrInstr::CallTask {
                     name: name.to_string(),
-                    args: Vec::new(),
                 });
             }
-
-            StmtKind::Call { name, args, .. } => {
-                let mut ir_args = Vec::with_capacity(args.len());
-                for a in args {
-                    ir_args.push(self.lower_expr(a, out));
-                }
-                out.push(IrInstr::CallTask {
-                    name: name.to_string(),
-                    args: ir_args,
-                });
-            }
-
-            StmtKind::Return { value } => {
-                let (val, ty) = match value {
-                    Some(v) => {
-                        let t = self.expr_type(v);
-                        (Some(self.lower_expr(v, out)), Some(t))
-                    }
-                    None => (None, None),
-                };
-                out.push(IrInstr::Return { val, ty });
-            }
-
-            StmtKind::Import { .. } => {}
 
             StmtKind::MapSet {
                 map, key, value, ..
@@ -1001,23 +946,6 @@ impl<'a, 'src> Lowerer<'a, 'src> {
                 });
                 IrValue::Temp(dst)
             }
-            ExprKind::Call { name, args, .. } => {
-                let ty = self.expr_type(expr_id);
-                let mut ir_args = Vec::with_capacity(args.len());
-                for a in args {
-                    ir_args.push(self.lower_expr(a, out));
-                }
-                let dst = self.alloc_temp();
-                out.push(IrInstr::AssignTemp {
-                    dst,
-                    ty,
-                    op: IrOp::Call {
-                        name: name.to_string(),
-                        args: ir_args,
-                    },
-                });
-                IrValue::Temp(dst)
-            }
         }
     }
 }
@@ -1071,20 +999,7 @@ pub fn format_ir(ir: &IrProgram, raw_mode: bool) -> String {
     }
 
     for task in &ir.tasks {
-        let params_s: Vec<String> = task
-            .params
-            .iter()
-            .map(|(n, t)| format!("{n}: {t}"))
-            .collect();
-        let ret_s = match task.return_ty {
-            Some(rt) => format!(" -> {rt}"),
-            None => String::new(),
-        };
-        if params_s.is_empty() && task.return_ty.is_none() {
-            let _ = writeln!(out, "\ntask {}:", task.name);
-        } else {
-            let _ = writeln!(out, "\ntask {}({}){ret_s}:", task.name, params_s.join(", "));
-        }
+        let _ = writeln!(out, "\ntask {}:", task.name);
         if task.body.is_empty() {
             out.push_str("    <empty>\n");
         } else {
@@ -1206,10 +1121,6 @@ fn format_op(op: &IrOp) -> String {
         IrOp::CountOf { val, .. } => format!("count_of {val}"),
         IrOp::Exists(val) => format!("exists {val}"),
         IrOp::NotExists(val) => format!("not_exists {val}"),
-        IrOp::Call { name, args } => {
-            let args_s: Vec<String> = args.iter().map(|a| a.to_string()).collect();
-            format!("call {name}({})", args_s.join(", "))
-        }
     }
 }
 
@@ -1283,20 +1194,9 @@ fn format_instr(instr: &IrInstr, level: usize, out: &mut String) {
         IrInstr::Stop { message } => {
             let _ = writeln!(out, "stop {message}");
         }
-        IrInstr::CallTask { name, args } => {
-            let args_s: Vec<String> = args.iter().map(|a| a.to_string()).collect();
-            if args_s.is_empty() {
-                let _ = writeln!(out, "call {name}");
-            } else {
-                let _ = writeln!(out, "call {name}({})", args_s.join(", "));
-            }
+        IrInstr::CallTask { name } => {
+            let _ = writeln!(out, "call {name}");
         }
-        IrInstr::Return { val, .. } => match val {
-            Some(v) => {
-                let _ = writeln!(out, "return {v}");
-            }
-            None => out.push_str("return\n"),
-        },
         IrInstr::Show { val, ty } => {
             let _ = writeln!(out, "show [{ty}] {val}");
         }
