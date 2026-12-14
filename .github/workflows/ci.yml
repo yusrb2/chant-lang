@@ -1,0 +1,92 @@
+name: Chant CI & Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    name: Test, Format & Binary Size Budget
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run workspace unit tests
+        run: cargo test --workspace
+
+      - name: Build release chant CLI
+        run: cargo build --release --bin chant
+
+      - name: Verify canonical formatting on examples
+        run: ./target/release/chant fmt --check examples/*.chs
+
+      - name: Check & build valid examples under 32 KB budget
+        run: |
+          for file in examples/hello.chs examples/list_ops.chs examples/file_and_capture.chs examples/log_filter.chs; do
+            echo "==> Checking and building $file"
+            ./target/release/chant check "$file"
+            out="/tmp/chant_ci_$(basename "$file" .chs)"
+            ./target/release/chant build "$file" -o "$out"
+            size=$(wc -c < "$out")
+            echo "    Binary size: ${size} bytes"
+            if [ "$size" -ge 32768 ]; then
+              echo "::error::$file binary (${size} bytes) exceeded 32 KB budget"
+              exit 1
+            fi
+            rm -f "$out"
+          done
+
+      - name: Verify guard_demo.chs fails check as expected
+        run: |
+          set +e
+          ./target/release/chant check examples/guard_demo.chs
+          code=$?
+          set -e
+          if [ "$code" -ne 1 ]; then
+            echo "::error::Expected examples/guard_demo.chs to exit 1, got $code"
+            exit 1
+          fi
+
+  release:
+    name: Publish Linux x86_64 Release
+    needs: test
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build and strip release chant binary
+        run: |
+          cargo build --release --bin chant
+          strip target/release/chant
+
+      - name: Package release archive and SHA256SUMS
+        run: |
+          pkg="chant-${GITHUB_REF_NAME}-linux-x86_64"
+          mkdir -p "/tmp/${pkg}"
+          install -m 755 target/release/chant "/tmp/${pkg}/chant"
+          cp -r editors docs README.md install.sh "/tmp/${pkg}/"
+          tar -C /tmp -czf "${pkg}.tar.gz" "${pkg}"
+          sha256sum "${pkg}.tar.gz" > SHA256SUMS.txt
+          rm -rf "/tmp/${pkg}"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            chant-${{ github.ref_name }}-linux-x86_64.tar.gz
+            SHA256SUMS.txt
+          generate_release_notes: true
