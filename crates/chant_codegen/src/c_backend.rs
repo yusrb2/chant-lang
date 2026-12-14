@@ -58,7 +58,7 @@ impl UsageFlags {
         self.uses_read_lines || self.uses_capture_lines
     }
 
-    fn needs_xmalloc(&self) -> bool {
+    fn needs_arena(&self) -> bool {
         self.needs_list_alloc() || self.needs_stream_lines() || self.uses_exec_list
     }
 }
@@ -494,7 +494,7 @@ fn analyze_usage(ir: &IrProgram, inline_exec_lists: &HashSet<u32>) -> UsageFlags
         analyze_block_usage(&task.body, inline_exec_lists, &mut u);
     }
     analyze_block_usage(&ir.main, inline_exec_lists, &mut u);
-    if u.needs_xmalloc() {
+    if u.needs_arena() {
         u.uses_stop = true;
     }
     u
@@ -696,80 +696,71 @@ impl CEmitter {
             );
         }
 
-        if self.usage.needs_xmalloc() {
+        if self.usage.needs_arena() {
             self.out.push_str(
-                r#"static void *chant_xmalloc(size_t sz) {
-    void *p = malloc(sz > 0 ? sz : 1);
-    if (!p) chant_stop("Out of memory");
-    return p;
+                r#"typedef struct ChantArenaChunk {
+    struct ChantArenaChunk *next;
+    size_t used;
+    size_t cap;
+    unsigned char data[];
+} ChantArenaChunk;
+
+typedef struct {
+    ChantArenaChunk *head;
+    int atexit_registered;
+} ChantArena;
+
+typedef struct {
+    ChantArenaChunk *chunk;
+    size_t used;
+} ChantArenaMark;
+
+static ChantArena chant_arena = { NULL, 0 };
+
+static void chant_arena_destroy(void) {
+    ChantArenaChunk *c = chant_arena.head;
+    while (c) {
+        ChantArenaChunk *next = c->next;
+        free(c);
+        c = next;
+    }
+    chant_arena.head = NULL;
 }
 
-static void *chant_xrealloc(void *ptr, size_t sz) {
-    void *p = realloc(ptr, sz > 0 ? sz : 1);
-    if (!p) chant_stop("Out of memory");
-    return p;
-}
-
-"#,
-            );
+static void *chant_arena_alloc(size_t sz) {
+    size_t aligned = (sz == 0u ? 8u : (sz + 7u) & ~(size_t)7u);
+    ChantArenaChunk *c = chant_arena.head;
+    if (!c || c->used + aligned > c->cap) {
+        size_t cap = aligned > 65536u ? aligned : 65536u;
+        ChantArenaChunk *nc = (ChantArenaChunk *)malloc(sizeof(ChantArenaChunk) + cap);
+        if (!nc) chant_stop("Out of memory");
+        nc->next = c;
+        nc->used = 0;
+        nc->cap = cap;
+        chant_arena.head = nc;
+        if (!chant_arena.atexit_registered) {
+            atexit(chant_arena_destroy);
+            chant_arena.atexit_registered = 1;
         }
-
-        if self.usage.needs_list_alloc() {
-            self.out.push_str(
-                r#"typedef struct {
-    void *ptr;
-    int kind;
-} ChantTrackedAlloc;
-
-static ChantTrackedAlloc *chant_allocs = NULL;
-static size_t chant_allocs_len = 0;
-static size_t chant_allocs_cap = 0;
-static int chant_atexit_registered = 0;
-
-static void chant_cleanup_all(void) {
-    for (size_t i = 0; i < chant_allocs_len; i++) {
-        void *p = chant_allocs[i].ptr;
-        int kind = chant_allocs[i].kind;
-        if (!p) continue;
-"#,
-            );
-            if self.usage.uses_text_list {
-                self.out.push_str(
-                    "        if (kind == 0) {\n            ChantTextList l = (ChantTextList)p;\n            for (size_t j = 0; j < l->len; j++) free(l->items[j]);\n            free(l->items);\n            free(l);\n        }\n",
-                );
-            }
-            if self.usage.uses_num_list {
-                self.out.push_str(
-                    "        if (kind == 1) {\n            ChantNumList l = (ChantNumList)p;\n            free(l->items);\n            free(l);\n        }\n",
-                );
-            }
-            if self.usage.uses_flag_list {
-                self.out.push_str(
-                    "        if (kind == 2) {\n            ChantFlagList l = (ChantFlagList)p;\n            free(l->items);\n            free(l);\n        }\n",
-                );
-            }
-            self.out.push_str(
-                r#"    }
-    free(chant_allocs);
-    chant_allocs = NULL;
-    chant_allocs_len = 0;
-    chant_allocs_cap = 0;
+        c = nc;
+    }
+    void *ptr = c->data + c->used;
+    c->used += aligned;
+    return ptr;
 }
 
-static void chant_track_alloc(void *ptr, int kind) {
-    if (!chant_atexit_registered) {
-        atexit(chant_cleanup_all);
-        chant_atexit_registered = 1;
+CHANT_UNUSED static inline ChantArenaMark chant_arena_mark(void) {
+    ChantArenaMark m = { chant_arena.head, chant_arena.head ? chant_arena.head->used : 0 };
+    return m;
+}
+
+CHANT_UNUSED static void chant_arena_reset(ChantArenaMark m) {
+    while (chant_arena.head && chant_arena.head != m.chunk) {
+        ChantArenaChunk *old = chant_arena.head;
+        chant_arena.head = old->next;
+        free(old);
     }
-    if (chant_allocs_len == chant_allocs_cap) {
-        size_t next = chant_allocs_cap == 0 ? 8 : chant_allocs_cap * 2;
-        chant_allocs = (ChantTrackedAlloc *)chant_xrealloc(
-            chant_allocs, next * sizeof(ChantTrackedAlloc));
-        chant_allocs_cap = next;
-    }
-    chant_allocs[chant_allocs_len].ptr = ptr;
-    chant_allocs[chant_allocs_len].kind = kind;
-    chant_allocs_len++;
+    if (chant_arena.head) chant_arena.head->used = m.used;
 }
 
 "#,
@@ -783,29 +774,30 @@ static void chant_track_alloc(void *ptr, int kind) {
 
         if self.usage.uses_text_list {
             self.out.push_str(
-                r#"static char *chant_strdup(const char * restrict s) {
+                r#"static char *chant_arena_strdup(const char * restrict s) {
     size_t n = strlen(s) + 1;
-    char *copy = (char *)chant_xmalloc(n);
+    char *copy = (char *)chant_arena_alloc(n);
     memcpy(copy, s, n);
     return copy;
 }
 
 static ChantTextList chant_text_list_new(void) {
-    ChantTextList l = (ChantTextList)chant_xmalloc(sizeof(ChantTextListData));
+    ChantTextList l = (ChantTextList)chant_arena_alloc(sizeof(ChantTextListData));
     l->items = NULL;
     l->len = 0;
     l->cap = 0;
-    chant_track_alloc(l, 0);
     return l;
 }
 
 static void chant_text_list_add(ChantTextList l, const char *s) {
     if (l->len == l->cap) {
-        size_t next = l->cap == 0 ? 4 : l->cap * 2;
-        l->items = (char **)chant_xrealloc(l->items, next * sizeof(char *));
+        size_t next = l->cap == 0 ? 8 : l->cap * 2;
+        char **new_items = (char **)chant_arena_alloc(next * sizeof(char *));
+        if (l->len > 0) memcpy(new_items, l->items, l->len * sizeof(char *));
+        l->items = new_items;
         l->cap = next;
     }
-    l->items[l->len++] = chant_strdup(s);
+    l->items[l->len++] = chant_arena_strdup(s);
 }
 
 "#,
@@ -815,9 +807,7 @@ static void chant_text_list_add(ChantTextList l, const char *s) {
                     r#"static void chant_text_list_remove(ChantTextList l, const char *s) {
     size_t write = 0;
     for (size_t i = 0; i < l->len; i++) {
-        if (strcmp(l->items[i], s) == 0) {
-            free(l->items[i]);
-        } else {
+        if (strcmp(l->items[i], s) != 0) {
             l->items[write++] = l->items[i];
         }
     }
@@ -829,10 +819,7 @@ static void chant_text_list_add(ChantTextList l, const char *s) {
             }
             if self.usage.uses_text_list_clear {
                 self.out.push_str(
-                    r#"static void chant_text_list_clear(ChantTextList l) {
-    for (size_t i = 0; i < l->len; i++) {
-        free(l->items[i]);
-    }
+                    r#"static inline void chant_text_list_clear(ChantTextList l) {
     l->len = 0;
 }
 
@@ -844,18 +831,19 @@ static void chant_text_list_add(ChantTextList l, const char *s) {
         if self.usage.uses_num_list {
             self.out.push_str(
                 r#"static ChantNumList chant_num_list_new(void) {
-    ChantNumList l = (ChantNumList)chant_xmalloc(sizeof(ChantNumListData));
+    ChantNumList l = (ChantNumList)chant_arena_alloc(sizeof(ChantNumListData));
     l->items = NULL;
     l->len = 0;
     l->cap = 0;
-    chant_track_alloc(l, 1);
     return l;
 }
 
 static void chant_num_list_add(ChantNumList l, double v) {
     if (l->len == l->cap) {
-        size_t next = l->cap == 0 ? 4 : l->cap * 2;
-        l->items = (double *)chant_xrealloc(l->items, next * sizeof(double));
+        size_t next = l->cap == 0 ? 8 : l->cap * 2;
+        double *new_items = (double *)chant_arena_alloc(next * sizeof(double));
+        if (l->len > 0) memcpy(new_items, l->items, l->len * sizeof(double));
+        l->items = new_items;
         l->cap = next;
     }
     l->items[l->len++] = v;
@@ -883,18 +871,19 @@ static void chant_num_list_add(ChantNumList l, double v) {
         if self.usage.uses_flag_list {
             self.out.push_str(
                 r#"static ChantFlagList chant_flag_list_new(void) {
-    ChantFlagList l = (ChantFlagList)chant_xmalloc(sizeof(ChantFlagListData));
+    ChantFlagList l = (ChantFlagList)chant_arena_alloc(sizeof(ChantFlagListData));
     l->items = NULL;
     l->len = 0;
     l->cap = 0;
-    chant_track_alloc(l, 2);
     return l;
 }
 
 static void chant_flag_list_add(ChantFlagList l, bool v) {
     if (l->len == l->cap) {
-        size_t next = l->cap == 0 ? 4 : l->cap * 2;
-        l->items = (bool *)chant_xrealloc(l->items, next * sizeof(bool));
+        size_t next = l->cap == 0 ? 8 : l->cap * 2;
+        bool *new_items = (bool *)chant_arena_alloc(next * sizeof(bool));
+        if (l->len > 0) memcpy(new_items, l->items, l->len * sizeof(bool));
+        l->items = new_items;
         l->cap = next;
     }
     l->items[l->len++] = v;
@@ -1016,11 +1005,12 @@ static void chant_flag_list_add(ChantFlagList l, bool v) {
         stack_argv[l->len] = NULL;
         return chant_exec(stack_argv);
     }
-    char **heap_argv = (char **)chant_xmalloc((l->len + 1) * sizeof(char *));
+    ChantArenaMark m = chant_arena_mark();
+    char **heap_argv = (char **)chant_arena_alloc((l->len + 1) * sizeof(char *));
     for (size_t i = 0; i < l->len; i++) heap_argv[i] = l->items[i];
     heap_argv[l->len] = NULL;
     int ok = chant_exec(heap_argv);
-    free(heap_argv);
+    chant_arena_reset(m);
     return ok;
 }
 
@@ -1031,30 +1021,47 @@ static void chant_flag_list_add(ChantFlagList l, bool v) {
         if self.usage.needs_stream_lines() {
             self.out.push_str(
                 r#"static void chant_read_stream_lines(FILE *fp, ChantTextList out) {
-    size_t cap = 256;
-    size_t len = 0;
-    char *line = (char *)chant_xmalloc(cap);
-    int ch;
-    while ((ch = fgetc(fp)) != EOF) {
-        if (ch == '\n') {
-            if (len > 0 && line[len - 1] == '\r') len--;
-            line[len] = '\0';
-            chant_text_list_add(out, line);
-            len = 0;
+    char sbuf[4096];
+    char *long_buf = NULL;
+    size_t long_len = 0;
+    size_t long_cap = 0;
+    while (fgets(sbuf, (int)sizeof(sbuf), fp)) {
+        size_t slen = strlen(sbuf);
+        int has_nl = (slen > 0 && sbuf[slen - 1] == '\n');
+        if (has_nl) {
+            slen--;
+            if (slen > 0 && sbuf[slen - 1] == '\r') slen--;
+            sbuf[slen] = '\0';
+        }
+        if (!long_buf && has_nl) {
+            chant_text_list_add(out, sbuf);
         } else {
-            if (len + 1 >= cap) {
-                cap *= 2;
-                line = (char *)chant_xrealloc(line, cap);
+            if (long_len + slen + 1 > long_cap) {
+                size_t ncap = long_cap == 0 ? 8192 : long_cap * 2;
+                while (ncap < long_len + slen + 1) ncap *= 2;
+                char *nb = (char *)realloc(long_buf, ncap);
+                if (!nb) {
+                    free(long_buf);
+                    chant_stop("Out of memory");
+                }
+                long_buf = nb;
+                long_cap = ncap;
             }
-            line[len++] = (char)ch;
+            memcpy(long_buf + long_len, sbuf, slen);
+            long_len += slen;
+            long_buf[long_len] = '\0';
+            if (has_nl) {
+                if (long_len > 0 && long_buf[long_len - 1] == '\r') long_buf[--long_len] = '\0';
+                chant_text_list_add(out, long_buf);
+                long_len = 0;
+            }
         }
     }
-    if (len > 0) {
-        if (line[len - 1] == '\r') len--;
-        line[len] = '\0';
-        chant_text_list_add(out, line);
+    if (long_len > 0 && long_buf) {
+        if (long_buf[long_len - 1] == '\r') long_buf[--long_len] = '\0';
+        chant_text_list_add(out, long_buf);
     }
-    free(line);
+    free(long_buf);
 }
 
 "#,
