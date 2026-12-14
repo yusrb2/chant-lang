@@ -753,3 +753,44 @@ fn e2e_cli_eval_oneliner_and_dry_run() {
     assert!(dry_out.contains("arg=alpha"));
     assert!(dry_out.contains("arg=beta"));
 }
+
+#[test]
+fn e2e_example_log_extract_map() {
+    let tmp = TempDirGuard::new("ex_log_extract_map");
+    let bin = tmp.path.join("log_extract_map");
+    let src = repo_root().join("examples/log_extract_map.chs");
+
+    let build = Command::new(CHANT_BIN)
+        .args(["build", &src.to_string_lossy(), "-o", &bin.to_string_lossy()])
+        .output()
+        .expect("build log_extract_map");
+    assert!(
+        build.status.success(),
+        "build failed: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let size = fs::metadata(&bin).expect("stat log_extract_map").len();
+    assert!(size < 26 * 1024, "binary ({size} bytes) exceeded 26 KB");
+
+    let log_file = tmp.path.join("access.log");
+    fs::write(
+        &log_file,
+        "2026-12-14 IP=192.168.1.10 status=200\n\
+         # ignore comment line\n\
+         2026-12-14 IP=192.168.1.20 status=502\n\
+         2026-12-14 IP=192.168.1.10 status=200\n",
+    )
+    .expect("write access.log");
+
+    let run = Command::new(&bin)
+        .arg(&log_file)
+        .output()
+        .expect("run log_extract_map");
+    assert!(run.status.success());
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(stdout.contains("Matched 3 records across 2 unique IPs:"));
+    assert!(stdout.contains("IP 192.168.1.10: 2"));
+    assert!(stdout.contains("IP 192.168.1.20: 1"));
+    assert!(stdout.contains("HTTP 200: 2"));
+    assert!(stdout.contains("HTTP 502: 1"));
+}

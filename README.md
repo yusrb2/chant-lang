@@ -41,9 +41,10 @@ chant check app.chs
 # Simulate execution safely (virtual FS, no OS commands run)
 chant run app.chs --dry-run
 
-# Run with content-addressed FNV-1a cache (${XDG_CACHE_HOME:-~/.cache}/chant/)
+# Run cached script or instant one-liner without creating a file
 chant run app.chs --verbose
 chant run app.chs --no-cache -- arg1 arg2
+chant -e 'mut m = map of NUMBER; set m["ok"] = 1; get m["ok"] or 0 into [n]; show "ok=[n]"'
 
 # Compile to a stripped native Linux binary (~14 KB dynamic, or portable static)
 chant build app.chs -o app
@@ -97,6 +98,20 @@ Run `chant check examples/guard_demo.chs` to see all diagnostics in action.
 | Bash (builtin loop)    | `465 B` + bash        | `256.60 ms` | `5748 KB` |
 
 Reproduce locally: `./benchmarks/run_bench.sh`
+
+## V1.1 Highlights: `MAP`, `extract` & `-e` One-Liners
+
+```chant
+mut counts = map of NUMBER
+read lines from "/var/log/app.log" into [rows] or stop "Missing log"
+each row in [rows]:
+    extract "IP={ip} status={code}" from [row] into [fields] or:
+        skip
+    get fields["ip"] or "unknown" into [ip]
+    get counts[[ip]] or 0 into [cur]
+    calc [cur] + 1 -> [next_n]
+    set counts[[ip]] = [next_n]
+```
 
 ## V1.0 Stability Guarantee
 

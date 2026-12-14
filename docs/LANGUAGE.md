@@ -250,7 +250,45 @@ chant peek examples/ir_opt_demo.chs --to ir         # After optimization
 
 ---
 
-## 14. Chant V1.0 Stability Guarantee
+## 14. Typed `MAP`, Linear `extract` & One-Liner `-e` (`V1.1`)
+
+### Arena-Backed `MAP<TEXT, TEXT>` & `MAP<TEXT, NUMBER>`
+```chant
+mut counts = map of NUMBER
+mut cfg = map of TEXT
+
+set counts["ERROR"] = 1
+set cfg["HOST"] = "127.0.0.1"
+
+get counts["ERROR"] or 0 into [err_count]
+get cfg["HOST"] into [host] or stop "Missing HOST"
+
+calc count of [counts] -> [total_keys]
+if [counts] has "ERROR":
+    show "Errors: [err_count], Total keys: [total_keys]"
+
+each key in [counts]:
+    get counts[[key]] or 0 into [v]
+    show "[key] => [v]"
+```
+
+### Linear-Time Structured `extract` ($O(n)$, zero ReDoS)
+```chant
+extract "IP={ip} status={code}" from [line] into [fields] or skip
+get fields["ip"] or "0.0.0.0" into [client_ip]
+```
+- `{placeholder}` patterns are validated at compile time (`P041`) and extracted via linear `strstr` scans inside `ChantArena`.
+- `<target>` is locked as `MAP<TEXT, TEXT>` and inherits taint from `<text>` (`E006`).
+
+### Cached CLI One-Liner Mode (`-e` / `--eval`)
+```bash
+chant -e 'mut m = map of NUMBER; set m["ok"] = 7; get m["ok"] or 0 into [n]; show "val=[n]"'
+chant -e 'each a in args: show "[a]"' --dry-run -- hello world
+```
+
+---
+
+## 15. Chant V1.0 Stability Guarantee
 
 As of `v1.0.0`, the following surface is frozen across the `v1.x` release series:
 
