@@ -663,7 +663,7 @@ impl<'a, 'src> DryRunner<'a, 'src> {
                 let mut out = String::new();
                 for part in parts {
                     match part {
-                        InterpPart::Lit(l) => out.push_str(l),
+                        InterpPart::Lit(l) => push_unescaped_lit(&mut out, l),
                         InterpPart::Var(v, _) => {
                             if let Some(val) = self.env.get(v) {
                                 out.push_str(&val.display());
@@ -722,6 +722,28 @@ impl<'a, 'src> DryRunner<'a, 'src> {
                     _ => SimVal::Flag(false),
                 }
             }
+        }
+    }
+}
+
+fn push_unescaped_lit(out: &mut String, raw: &str) {
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some('\\') => out.push('\\'),
+                Some('"') => out.push('"'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
         }
     }
 }
