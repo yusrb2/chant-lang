@@ -39,6 +39,7 @@ struct UsageFlags {
     uses_fmt_text_list: bool,
     uses_fmt_num_list: bool,
     uses_fmt_flag_list: bool,
+    uses_text_copy: bool,
 }
 
 impl UsageFlags {
@@ -368,10 +369,16 @@ fn analyze_block_usage(instrs: &[IrInstr], inline_exec_lists: &HashSet<u32>, u: 
                 }
             }
             IrInstr::DeclVar { ty, val, .. } => {
+                if *ty == Type::Text {
+                    u.uses_text_copy = true;
+                }
                 mark_list_type(*ty, u);
                 check_ir_val_args(val, u);
             }
-            IrInstr::AssignVar { val, .. } => {
+            IrInstr::AssignVar { ty, op, val, .. } => {
+                if *ty == Type::Text && *op == AssignOp::Set {
+                    u.uses_text_copy = true;
+                }
                 if let Some(v) = val {
                     check_ir_val_args(v, u);
                 }
@@ -1244,6 +1251,21 @@ static void chant_flag_list_add(ChantFlagList l, bool v) {
             );
         }
 
+        if self.usage.uses_text_copy {
+            self.out.push_str(
+                r#"static inline void chant_copy_text(char * restrict dst, size_t cap, const char * restrict src) {
+    if (!dst || cap == 0) return;
+    if (!src) { dst[0] = '\0'; return; }
+    size_t n = strlen(src);
+    if (n >= cap) n = cap - 1;
+    memcpy(dst, src, n);
+    dst[n] = '\0';
+}
+
+"#,
+            );
+        }
+
         if self.usage.uses_fmt_num {
             self.out.push_str(
                 r#"static const char *chant_fmt_num(double v) {
@@ -1346,7 +1368,7 @@ static void chant_flag_list_add(ChantFlagList l, bool v) {
                         self.indent(level);
                         let _ = writeln!(
                             self.out,
-                            "snprintf({c_name}, sizeof({c_name}), \"%s\", {val_c});"
+                            "chant_copy_text({c_name}, sizeof({c_name}), {val_c});"
                         );
                     }
                     Type::Number => {
@@ -1385,7 +1407,7 @@ static void chant_flag_list_add(ChantFlagList l, bool v) {
                             Type::Text => {
                                 let _ = writeln!(
                                     self.out,
-                                    "snprintf({c_name}, sizeof({c_name}), \"%s\", {val_c});"
+                                    "chant_copy_text({c_name}, sizeof({c_name}), {val_c});"
                                 );
                             }
                             _ => {
