@@ -330,3 +330,46 @@ fn e2e_lsp_stdio_diagnostics() {
     assert!(stdout.contains("\"code\":\"E002\""));
     assert!(stdout.contains("\"diagnostics\":[]"));
 }
+
+#[test]
+fn e2e_ir_opt_demo() {
+    let tmp = TempDirGuard::new("ir_opt_demo");
+    let bin = tmp.path.join("ir_opt_bin");
+    let src = repo_root().join("examples/ir_opt_demo.chs");
+    build_example(&src, &bin);
+
+    let out = Command::new(&bin).output().expect("run ir_opt_bin");
+    assert!(out.status.success(), "ir_opt_bin exited non-zero");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Chant IR: 62"));
+    assert!(stdout.contains("Runtime identities: 15, 15, 0"));
+    assert!(!stdout.contains("DEAD DEBUG TRACE"));
+}
+
+#[test]
+fn e2e_peek_ir_raw_vs_optimized() {
+    let src = repo_root().join("examples/ir_opt_demo.chs");
+
+    let raw = Command::new(CHANT_BIN)
+        .args(["peek", &src.to_string_lossy(), "--to", "ir", "--raw"])
+        .output()
+        .expect("run chant peek --to ir --raw");
+    assert!(raw.status.success());
+    let raw_out = String::from_utf8_lossy(&raw.stdout);
+    assert!(raw_out.contains("# Chant IR (raw, unoptimized)"));
+    assert!(raw_out.contains("unused_secret"));
+    assert!(raw_out.contains("DEAD DEBUG TRACE"));
+
+    let opt = Command::new(CHANT_BIN)
+        .args(["peek", &src.to_string_lossy(), "--to", "ir"])
+        .output()
+        .expect("run chant peek --to ir");
+    assert!(opt.status.success());
+    let opt_out = String::from_utf8_lossy(&opt.stdout);
+    assert!(opt_out.contains("# Chant IR (folded:"));
+    assert!(!opt_out.contains("folded: 0 constants"));
+    assert!(!opt_out.contains("eliminated: 0 dead instructions"));
+    assert!(!opt_out.contains("unused_secret"));
+    assert!(!opt_out.contains("DEAD DEBUG TRACE"));
+    assert!(opt_out.contains("\"Chant IR: 62\""));
+}
