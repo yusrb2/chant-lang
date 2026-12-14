@@ -367,6 +367,14 @@ impl<'a, 'src> Parser<'a, 'src> {
             {
                 self.parse_map_get()
             }
+            TokenKind::Ident("extract")
+                if !matches!(
+                    self.peek(1).kind,
+                    TokenKind::Colon | TokenKind::Eq | TokenKind::PlusEq | TokenKind::PlusPlus
+                ) =>
+            {
+                self.parse_extract()
+            }
             TokenKind::Ident(_) => self.parse_ident_stmt(),
             TokenKind::Ask => self.parse_ask(),
             TokenKind::To => self.parse_to_number(),
@@ -1277,6 +1285,88 @@ impl<'a, 'src> Parser<'a, 'src> {
         }))
     }
 
+    fn parse_extract(&mut self) -> Option<StmtId> {
+        let ext_tok = self.advance();
+        let tmpl_tok = self.current();
+        let TokenKind::Str(raw_tmpl) = tmpl_tok.kind else {
+            self.diags.push(Diagnostic::error(
+                "P040",
+                "Expected Template String After `extract`",
+                "Extract syntax is `extract \"key={val}\" from [line] into [fields] or ...`.",
+                "Provide a double-quoted template literal containing `{placeholder}` fields.",
+                tmpl_tok.span,
+            ));
+            return None;
+        };
+        self.advance();
+
+        let (literals, keys) = match parse_extract_template(raw_tmpl, tmpl_tok.span) {
+            Ok(parsed) => parsed,
+            Err(diag) => {
+                self.diags.push(diag);
+                return None;
+            }
+        };
+
+        if !matches!(self.current().kind, TokenKind::Ident("from")) {
+            let t = self.current();
+            self.diags.push(Diagnostic::error(
+                "P042",
+                "Expected `from` in `extract` Statement",
+                "Extract syntax is `extract \"<template>\" from <text> into [map] or ...`.",
+                "Add `from [line]` after the pattern template.",
+                t.span,
+            ));
+            return None;
+        }
+        self.advance();
+
+        let source = self.parse_expr(false)?;
+        if !matches!(self.current().kind, TokenKind::Ident("into")) {
+            let t = self.current();
+            self.diags.push(Diagnostic::error(
+                "P043",
+                "Expected `into` in `extract` Statement",
+                "Extract syntax is `extract \"<template>\" from <text> into [map] or ...`.",
+                "Add `into [fields]` after the source text expression.",
+                t.span,
+            ));
+            return None;
+        }
+        self.advance();
+
+        let (target, target_span) = self.expect_var_target("`extract` target map")?;
+        let guard = match self.parse_optional_guard()? {
+            Ok(g) => g,
+            Err(()) => return None,
+        };
+        let end_span = match &guard {
+            Some(Guard::Stop { span, .. } | Guard::Skip { span } | Guard::Block { span, .. }) => {
+                *span
+            }
+            None => target_span,
+        };
+        if !matches!(guard, Some(Guard::Block { .. }))
+            && !self.expect_line_end("`extract` statement")
+        {
+            return None;
+        }
+
+        Some(self.program.alloc_stmt(Stmt {
+            kind: StmtKind::Extract {
+                template: raw_tmpl,
+                template_span: tmpl_tok.span,
+                literals,
+                keys,
+                source,
+                target,
+                target_span,
+                guard,
+            },
+            span: ext_tok.span.merge(end_span),
+        }))
+    }
+
     fn parse_task(&mut self) -> Option<StmtId> {
         let task_tok = self.advance();
         let name_tok = self.current();
@@ -1857,6 +1947,125 @@ impl<'a, 'src> Parser<'a, 'src> {
             }
         }
     }
+}
+
+fn parse_extract_template<'src>(
+    raw: &'src str,
+    span: Span,
+) -> Result<(Vec<&'src str>, Vec<&'src str>), Diagnostic> {
+    let bytes = raw.as_bytes();
+    let mut literals = Vec::new();
+    let mut keys: Vec<&'src str> = Vec::new();
+    let mut i = 0usize;
+    let mut lit_start = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'}' {
+            return Err(Diagnostic::error(
+                "P041",
+                "Stray `}` in `extract` Template",
+                "Found unmatched `}` inside `extract` pattern template.",
+                "Wrap field names cleanly as `{field_name}`.",
+                span,
+            ));
+        }
+        if bytes[i] == b'{' {
+            let lit = &raw[lit_start..i];
+            if !keys.is_empty() && lit.is_empty() {
+                return Err(Diagnostic::error(
+                    "P041",
+                    "Adjacent Placeholders Require Literal Separator",
+                    "Two `{placeholder}` fields in `extract` cannot appear back-to-back without a literal delimiter.",
+                    "Place a literal separator such as space, `=`, or `:` between `{placeholders}`.",
+                    span,
+                ));
+            }
+            literals.push(lit);
+
+            let key_start = i + 1;
+            let mut close_pos = None;
+            let mut j = key_start;
+            while j < bytes.len() {
+                if bytes[j] == b'}' {
+                    close_pos = Some(j);
+                    break;
+                }
+                if bytes[j] == b'{' {
+                    return Err(Diagnostic::error(
+                        "P041",
+                        "Nested `{` Inside Placeholder",
+                        "Placeholders in `extract` cannot contain nested `{` braces.",
+                        "Close the first `{placeholder}` before starting another.",
+                        span,
+                    ));
+                }
+                j += 1;
+            }
+            let Some(end) = close_pos else {
+                return Err(Diagnostic::error(
+                    "P041",
+                    "Unclosed Placeholder `{` in `extract` Template",
+                    "Found `{` without a matching `}` inside `extract` pattern template.",
+                    "Close the placeholder name like `{ip}` or `{status}`.",
+                    span,
+                ));
+            };
+
+            let key = raw[key_start..end].trim();
+            let valid_ident = !key.is_empty()
+                && key
+                    .bytes()
+                    .enumerate()
+                    .all(|(idx, b)| {
+                        if idx == 0 {
+                            b.is_ascii_alphabetic() || b == b'_'
+                        } else {
+                            b.is_ascii_alphanumeric() || b == b'_'
+                        }
+                    });
+            if !valid_ident {
+                return Err(Diagnostic::error(
+                    "P041",
+                    "Invalid Placeholder Name in `extract` Template",
+                    format!("Placeholder `{{{key}}}` is not a valid identifier."),
+                    "Use an alphanumeric identifier such as `{ip}` or `{status_code}`.",
+                    span,
+                ));
+            }
+            if keys.contains(&key) {
+                return Err(Diagnostic::error(
+                    "P041",
+                    "Duplicate Placeholder in `extract` Template",
+                    format!("Placeholder `{{{key}}}` appears more than once in `extract` template."),
+                    "Give every captured placeholder a unique field name.",
+                    span,
+                ));
+            }
+
+            keys.push(key);
+            i = end + 1;
+            lit_start = i;
+            continue;
+        }
+        i += 1;
+    }
+
+    if keys.is_empty() {
+        return Err(Diagnostic::error(
+            "P041",
+            "No `{placeholder}` Found in `extract` Template",
+            "An `extract` pattern must include at least one `{field}` placeholder to capture.",
+            "Add a placeholder, e.g. `extract \"IP={ip}\" from [line] into [fields] or skip`.",
+            span,
+        ));
+    }
+
+    literals.push(&raw[lit_start..]);
+    Ok((literals, keys))
 }
 
 

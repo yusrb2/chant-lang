@@ -45,6 +45,7 @@ struct UsageFlags {
     uses_num_map: bool,
     uses_fmt_text_map: bool,
     uses_fmt_num_map: bool,
+    uses_extract: bool,
 }
 
 impl UsageFlags {
@@ -195,6 +196,10 @@ fn collect_temp_uses_block(instrs: &[IrInstr], counts: &mut HashMap<u32, usize>,
             IrInstr::EachMap { body, .. } => {
                 collect_temp_uses_block(body, counts, exec_only);
             }
+            IrInstr::Extract { source, guard, .. } => {
+                collect_temp_uses_val(source, counts, exec_only, false);
+                collect_temp_uses_guard(guard, counts, exec_only);
+            }
             IrInstr::Stop { message } => collect_temp_uses_val(message, counts, exec_only, false),
             IrInstr::Ask { prompt, guard, .. } => {
                 collect_temp_uses_val(prompt, counts, exec_only, false);
@@ -269,7 +274,8 @@ fn find_inline_exec_lists(ir: &IrProgram) -> HashSet<u32> {
                 | IrInstr::Env { guard: IrGuard::Block(b), .. }
                 | IrInstr::Arg { guard: IrGuard::Block(b), .. } => scan_make_lists(b, out),
                 IrInstr::MapGet { guard: Some(IrGuard::Block(b)), .. }
-                | IrInstr::EachMap { body: b, .. } => scan_make_lists(b, out),
+                | IrInstr::EachMap { body: b, .. }
+                | IrInstr::Extract { guard: IrGuard::Block(b), .. } => scan_make_lists(b, out),
                 _ => {}
             }
         }
@@ -328,7 +334,8 @@ fn find_inline_show_interps(ir: &IrProgram) -> HashSet<u32> {
                     scan(b, show_uses, interp_temps);
                 }
                 IrInstr::MapGet { guard: Some(IrGuard::Block(b)), .. }
-                | IrInstr::EachMap { body: b, .. } => {
+                | IrInstr::EachMap { body: b, .. }
+                | IrInstr::Extract { guard: IrGuard::Block(b), .. } => {
                     scan(b, show_uses, interp_temps);
                 }
                 _ => {}
@@ -578,6 +585,13 @@ fn analyze_block_usage(instrs: &[IrInstr], inline_exec_lists: &HashSet<u32>, u: 
                     MapValType::Number => u.uses_num_map = true,
                 }
                 analyze_block_usage(body, inline_exec_lists, u);
+            }
+            IrInstr::Extract { source, guard, .. } => {
+                u.uses_extract = true;
+                u.uses_text_map = true;
+                u.uses_text_map_clear = true;
+                check_ir_val_args(source, u);
+                check_ir_guard(guard, inline_exec_lists, u);
             }
             IrInstr::Break | IrInstr::Continue | IrInstr::CallTask { .. } => {}
         }
@@ -1359,7 +1373,7 @@ static void chant_flag_list_add(ChantFlagList l, bool v) {
             );
         }
 
-        if self.usage.uses_text_copy {
+        if self.usage.uses_text_copy || self.usage.uses_text_map {
             self.out.push_str(
                 r#"static inline void chant_copy_text(char * restrict dst, size_t cap, const char * restrict src) {
     if (!dst || cap == 0) return;
@@ -1659,6 +1673,55 @@ CHANT_UNUSED static int chant_num_map_get(ChantNumMap m, const char *k, double *
     }
     snprintf(b + pos, 2048 - pos, "}");
     return b;
+}
+
+"#,
+            );
+        }
+
+        if self.usage.uses_extract {
+            self.out.push_str(
+                r#"static int chant_extract(const char *src, const char *const *lits, const char *const *keys, size_t nkeys, ChantTextMap out) {
+    if (!src || !out || nkeys == 0) return 0;
+    chant_text_map_clear(out);
+    const char *p = src;
+    if (lits[0][0] != '\0') {
+        const char *start = strstr(p, lits[0]);
+        if (!start) return 0;
+        p = start + strlen(lits[0]);
+    }
+    char sbuf[1024];
+    for (size_t i = 0; i < nkeys; i++) {
+        const char *sep = lits[i + 1];
+        size_t cap_len;
+        const char *next_p;
+        if (sep[0] == '\0') {
+            cap_len = strlen(p);
+            next_p = p + cap_len;
+        } else {
+            const char *hit = strstr(p, sep);
+            if (!hit) {
+                chant_text_map_clear(out);
+                return 0;
+            }
+            cap_len = (size_t)(hit - p);
+            next_p = hit + strlen(sep);
+        }
+        if (cap_len < sizeof(sbuf)) {
+            memcpy(sbuf, p, cap_len);
+            sbuf[cap_len] = '\0';
+            chant_text_map_set(out, keys[i], sbuf);
+        } else {
+            char *heap_cap = (char *)malloc(cap_len + 1);
+            if (!heap_cap) chant_stop("Out of memory");
+            memcpy(heap_cap, p, cap_len);
+            heap_cap[cap_len] = '\0';
+            chant_text_map_set(out, keys[i], heap_cap);
+            free(heap_cap);
+        }
+        p = next_p;
+    }
+    return 1;
 }
 
 "#,
@@ -2150,6 +2213,48 @@ CHANT_UNUSED static int chant_num_map_get(ChantNumMap m, const char *k, double *
                 self.pop_scope();
                 self.indent(level);
                 self.out.push_str("}\n");
+            }
+
+            IrInstr::Extract {
+                literals,
+                keys,
+                source,
+                target,
+                guard,
+                ..
+            } => {
+                let src_c = self.val_to_c(source);
+                let target_c = self.ensure_target_var(target, Type::MapText, 0, level);
+                let lits_var = self.next_tmp("lits");
+                let keys_var = self.next_tmp("keys");
+                let ok_var = self.next_tmp("ok");
+                let lit_elems: Vec<String> = literals
+                    .iter()
+                    .map(|l| format!("\"{}\"", escape_c_str(l)))
+                    .collect();
+                let key_elems: Vec<String> = keys
+                    .iter()
+                    .map(|k| format!("\"{}\"", escape_c_str(k)))
+                    .collect();
+                self.indent(level);
+                let _ = writeln!(
+                    self.out,
+                    "static const char *const {lits_var}[] = {{ {} }};",
+                    lit_elems.join(", ")
+                );
+                self.indent(level);
+                let _ = writeln!(
+                    self.out,
+                    "static const char *const {keys_var}[] = {{ {} }};",
+                    key_elems.join(", ")
+                );
+                self.indent(level);
+                let _ = writeln!(
+                    self.out,
+                    "int {ok_var} = chant_extract({src_c}, {lits_var}, {keys_var}, {}, {target_c});",
+                    keys.len()
+                );
+                self.emit_guard(&ok_var, guard, level);
             }
         }
     }

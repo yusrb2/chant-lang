@@ -30,6 +30,7 @@ pub fn emit_rust_from_ir(ir: &IrProgram) -> String {
     });
     let needs_args = any_val_matches(ir, &|v| matches!(v, IrValue::Args))
         || any_instr_matches(ir, &|i| matches!(i, IrInstr::Arg { .. }));
+    let needs_extract_helper = any_instr_matches(ir, &|i| matches!(i, IrInstr::Extract { .. }));
     let needs_map_import = any_instr_matches(ir, &|i| {
         matches!(
             i,
@@ -39,6 +40,7 @@ pub fn emit_rust_from_ir(ir: &IrProgram) -> String {
             } | IrInstr::MapSet { .. }
                 | IrInstr::MapGet { .. }
                 | IrInstr::EachMap { .. }
+                | IrInstr::Extract { .. }
         )
     });
 
@@ -90,6 +92,33 @@ fn ask(prompt: &str) -> Option<String> {
     io::stdin().read_line(&mut buf).ok()?;
     let trimmed = buf.trim_end_matches(&['\r', '\n'][..]).to_string();
     if trimmed.is_empty() { None } else { Some(trimmed) }
+}
+"#,
+        );
+    }
+
+    if needs_extract_helper {
+        emitter.out.push_str(
+            r#"
+fn extract_pattern(src: &str, lits: &[&str], keys: &[&str]) -> Option<HashMap<String, String>> {
+    let mut rest = src;
+    if !lits[0].is_empty() {
+        let pos = rest.find(lits[0])?;
+        rest = &rest[pos + lits[0].len()..];
+    }
+    let mut out = HashMap::with_capacity(keys.len());
+    for (i, key) in keys.iter().enumerate() {
+        let sep = lits[i + 1];
+        if sep.is_empty() {
+            out.insert((*key).to_string(), rest.to_string());
+            rest = "";
+        } else {
+            let hit = rest.find(sep)?;
+            out.insert((*key).to_string(), rest[..hit].to_string());
+            rest = &rest[hit + sep.len()..];
+        }
+    }
+    Some(out)
 }
 "#,
         );
@@ -193,7 +222,8 @@ fn any_instr_matches(ir: &IrProgram, pred: &dyn Fn(&IrInstr) -> bool) -> bool {
                     guard: Some(IrGuard::Block(b)),
                     ..
                 }
-                | IrInstr::EachMap { body: b, .. } => {
+                | IrInstr::EachMap { body: b, .. }
+                | IrInstr::Extract { guard: IrGuard::Block(b), .. } => {
                     if walk(b, pred) {
                         return true;
                     }
@@ -279,6 +309,7 @@ fn any_val_matches(ir: &IrProgram, pred: &dyn Fn(&IrValue) -> bool) -> bool {
                         || guard.as_ref().is_some_and(|g| walk_guard(g, pred))
                 }
                 IrInstr::EachMap { body, .. } => walk(body, pred),
+                IrInstr::Extract { source, guard, .. } => pred(source) || walk_guard(guard, pred),
                 IrInstr::Break | IrInstr::Continue | IrInstr::CallTask { .. } => false,
             };
             if hit {
@@ -410,6 +441,10 @@ fn count_uses_block(instrs: &[IrInstr], uses: &mut HashMap<u32, usize>) {
                 }
             }
             IrInstr::EachMap { body, .. } => count_uses_block(body, uses),
+            IrInstr::Extract { source, guard, .. } => {
+                count_val(source, uses);
+                count_uses_guard(guard, uses);
+            }
             IrInstr::Break | IrInstr::Continue | IrInstr::CallTask { .. } => {}
         }
     }
@@ -881,6 +916,31 @@ impl RustEmitter {
                 self.pop_scope();
                 self.indent(level);
                 self.out.push_str("}\n");
+            }
+
+            IrInstr::Extract {
+                literals,
+                keys,
+                source,
+                target,
+                guard,
+                ..
+            } => {
+                let src_rs = self.val_to_str_arg(source);
+                let lits_rs: Vec<String> = literals
+                    .iter()
+                    .map(|l| format!("\"{}\"", escape_rust_str(l)))
+                    .collect();
+                let keys_rs: Vec<String> = keys
+                    .iter()
+                    .map(|k| format!("\"{}\"", escape_rust_str(k)))
+                    .collect();
+                let call = format!(
+                    "extract_pattern({src_rs}, &[{}], &[{}])",
+                    lits_rs.join(", "),
+                    keys_rs.join(", ")
+                );
+                self.emit_fallible_bind(target, &call, guard, level, "HashMap::new()");
             }
         }
     }
