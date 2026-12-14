@@ -502,3 +502,78 @@ fn e2e_chant_arena_asan_ubsan_zero_leaks() {
         "sanitizer detected issue on early exit: {early_err}"
     );
 }
+
+#[test]
+fn e2e_tool_sysinfo() {
+    let tmp = TempDirGuard::new("tool_sysinfo");
+    let bin = tmp.path.join("sysinfo");
+    let src = repo_root().join("examples/tools/sysinfo.chs");
+    build_example(&src, &bin);
+
+    let out = Command::new(&bin).output().expect("run sysinfo");
+    assert!(out.status.success(), "sysinfo exited non-zero");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("=== Chant System Info ==="));
+    assert!(stdout.contains("Loadavg:"));
+    assert!(stdout.contains("MemTotal:"));
+}
+
+#[test]
+fn e2e_tool_log_audit() {
+    let tmp = TempDirGuard::new("tool_log_audit");
+    let bin = tmp.path.join("log_audit");
+    let src = repo_root().join("examples/tools/log_audit.chs");
+    build_example(&src, &bin);
+
+    let log_file = tmp.path.join("app.log");
+    let report_file = tmp.path.join("report.txt");
+    fs::write(
+        &log_file,
+        "2026-12-14 INFO startup complete\n\n2026-12-14 WARN cache miss\n2026-12-14 ERROR disk timeout\n2026-12-14 INFO healthy\n",
+    )
+    .expect("write app.log");
+
+    let out = Command::new(&bin)
+        .args([&log_file, &report_file])
+        .output()
+        .expect("run log_audit");
+    assert!(
+        out.status.success(),
+        "log_audit failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("4 lines, 1 errors, 1 warnings"));
+
+    let report = fs::read_to_string(&report_file).expect("read report");
+    assert!(report.contains("Lines: 4 | Errors: 1 | Warnings: 1"));
+    assert!(report.contains("WRN: 2026-12-14 WARN cache miss"));
+    assert!(report.contains("ERR: 2026-12-14 ERROR disk timeout"));
+}
+
+#[test]
+fn e2e_tool_safe_backup() {
+    let tmp = TempDirGuard::new("tool_safe_backup");
+    let bin = tmp.path.join("safe_backup");
+    let src = repo_root().join("examples/tools/safe_backup.chs");
+    build_example(&src, &bin);
+
+    let tricky_name = "data; echo pwned.txt";
+    let src_file = tmp.path.join(tricky_name);
+    let marker = tmp.path.join("pwned.txt");
+    let dest_dir = tmp.path.join("backups/nested");
+    fs::write(&src_file, "snapshot=ok\n").expect("write tricky source file");
+
+    let out = Command::new(&bin)
+        .args([&src_file, &dest_dir])
+        .output()
+        .expect("run safe_backup");
+    assert!(
+        out.status.success(),
+        "safe_backup failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!marker.exists(), "shell injection should be impossible");
+    let copied = dest_dir.join(tricky_name);
+    assert_eq!(fs::read_to_string(&copied).expect("read backed-up file"), "snapshot=ok\n");
+}
