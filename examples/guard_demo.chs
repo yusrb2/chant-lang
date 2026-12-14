@@ -35,3 +35,12 @@ add "oops" to [nums]
 # 8. LIST Immutability by Default (mutating non-mut list forbidden)
 frozen: ["a", "b"]
 add "c" to [frozen]
+
+# 9. Mandatory `or` Guard on File I/O & Capture
+read text from "/tmp/missing.txt" into [raw_doc]
+write "data" to "/tmp/out.txt"
+capture lines from "uname -a" into [sys_lines]
+
+# 10. Command Injection Shield on Tainted File Read -> `run`
+read text from "/tmp/untrusted.txt" into [file_cmd] or stop "Read failed"
+run "echo [file_cmd]" or stop "Run failed"

@@ -335,4 +335,21 @@ run \"echo [os]\" or stop \"fail\"
             .iter()
             .any(|d| d.code == "E006"));
     }
+
+    #[test]
+    fn checks_examples_file_and_capture_chs_end_to_end() {
+        let src = include_str!("../../../examples/file_and_capture.chs");
+        let checked =
+            compile_frontend(src).expect("examples/file_and_capture.chs must pass check");
+        assert!(checked
+            .symbols
+            .iter()
+            .any(|s| s.name == "raw_body" && s.ty == ast::Type::Text && s.tainted));
+        assert!(checked.symbols.iter().any(|s| {
+            s.name == "lines" && s.ty == ast::Type::List(Some(ast::ElemType::Text)) && s.tainted
+        }));
+        assert!(checked.symbols.iter().any(|s| {
+            s.name == "captured" && s.ty == ast::Type::List(Some(ast::ElemType::Text)) && s.tainted
+        }));
+    }
 }
