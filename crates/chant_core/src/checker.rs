@@ -1,5 +1,6 @@
 use crate::ast::{
-    AssignOp, BinOp, ElemType, ExprId, ExprKind, Guard, Program, StmtId, StmtKind, Type, UnaryOp,
+    AssignOp, BinOp, ElemType, ExprId, ExprKind, Guard, Program, ReadMode, StmtId, StmtKind, Type,
+    UnaryOp,
 };
 use crate::diagnostics::Diagnostic;
 use crate::lexer::InterpPart;
@@ -134,6 +135,13 @@ impl<'src> Checker<'src> {
                 return;
             }
             if existing.ty != ty {
+                let lock_empty_list = existing.ty == Type::List(None)
+                    && matches!(ty, Type::List(Some(_)));
+                if lock_empty_list {
+                    self.symbols[idx].ty = ty;
+                    self.symbols[idx].tainted = tainted;
+                    return;
+                }
                 self.diags.push(Diagnostic::error(
                     "E001",
                     "Strict Type Lock Violation",
@@ -258,6 +266,34 @@ impl<'src> Checker<'src> {
 
         if allow_lock_empty {
             self.symbols[sym_idx].tainted |= val_eval.tainted;
+        }
+    }
+
+    fn check_shell_command(&mut self, command: ExprId, op_name: &str) {
+        let cmd_eval = self.check_expr(command);
+        if let Some(ty) = cmd_eval.ty {
+            if ty != Type::Text {
+                self.diags.push(Diagnostic::error(
+                    "E001",
+                    "Strict Type Lock Violation",
+                    format!("`{op_name}` command must be TEXT, found {ty}."),
+                    format!("Pass a TEXT command string to `{op_name}`."),
+                    self.program.expr(command).span,
+                ));
+            }
+        }
+        if cmd_eval.tainted {
+            self.diags.push(Diagnostic::error(
+                "E006",
+                "Command Injection Shield Triggered",
+                format!(
+                    "Untrusted external input flows directly into `{op_name}` without sanitization."
+                ),
+                format!(
+                    "Do not interpolate tainted `ask`, `read`, or `capture` variables into `{op_name}` commands; validate with explicit allow-lists or convert to NUMBER first."
+                ),
+                self.program.expr(command).span,
+            ));
         }
     }
 
@@ -679,31 +715,90 @@ impl<'src> Checker<'src> {
                 target,
                 guard,
             } => {
-                let cmd_eval = self.check_expr(command);
-                if let Some(ty) = cmd_eval.ty {
-                    if ty != Type::Text {
-                        self.diags.push(Diagnostic::error(
-                            "E001",
-                            "Strict Type Lock Violation",
-                            format!("`run` command must be TEXT, found {ty}."),
-                            "Pass a TEXT command string to `run`.",
-                            self.program.expr(command).span,
-                        ));
-                    }
-                }
-                if cmd_eval.tainted {
-                    self.diags.push(Diagnostic::error(
-                        "E006",
-                        "Command Injection Shield Triggered",
-                        "Untrusted user input from `ask` flows directly into `run` without sanitization.",
-                        "Do not interpolate raw `ask` variables into `run` commands; validate with explicit allow-lists or convert to NUMBER first.",
-                        self.program.expr(command).span,
-                    ));
-                }
+                self.check_shell_command(command, "run");
                 self.check_guard(&guard, "run", stmt.span, depth);
                 if let Some((name, span)) = target {
                     self.check_arrow_target(name, span, Type::Text, false, "run");
                 }
+            }
+
+            StmtKind::Read {
+                mode,
+                path,
+                target,
+                target_span,
+                guard,
+            } => {
+                let path_eval = self.check_expr(path);
+                if let Some(ty) = path_eval.ty {
+                    if ty != Type::Text {
+                        self.diags.push(Diagnostic::error(
+                            "E001",
+                            "Strict Type Lock Violation",
+                            format!("`read` path must be TEXT, found {ty}."),
+                            "Pass a TEXT file path to `read`.",
+                            self.program.expr(path).span,
+                        ));
+                    }
+                }
+                self.check_guard(&guard, "read", stmt.span, depth);
+                let target_ty = match mode {
+                    ReadMode::Text => Type::Text,
+                    ReadMode::Lines => Type::List(Some(ElemType::Text)),
+                };
+                // External file contents are tainted until validated.
+                self.check_arrow_target(target, target_span, target_ty, true, "read");
+            }
+
+            StmtKind::Write {
+                content,
+                path,
+                append,
+                guard,
+            } => {
+                let op_name = if append { "append" } else { "write" };
+                let content_eval = self.check_expr(content);
+                if let Some(ty) = content_eval.ty {
+                    if ty != Type::Text {
+                        self.diags.push(Diagnostic::error(
+                            "E001",
+                            "Strict Type Lock Violation",
+                            format!("`{op_name}` content must be TEXT, found {ty}."),
+                            format!("Provide a TEXT value to `{op_name}`."),
+                            self.program.expr(content).span,
+                        ));
+                    }
+                }
+                let path_eval = self.check_expr(path);
+                if let Some(ty) = path_eval.ty {
+                    if ty != Type::Text {
+                        self.diags.push(Diagnostic::error(
+                            "E001",
+                            "Strict Type Lock Violation",
+                            format!("`{op_name}` path must be TEXT, found {ty}."),
+                            format!("Provide a TEXT file path to `{op_name}`."),
+                            self.program.expr(path).span,
+                        ));
+                    }
+                }
+                self.check_guard(&guard, op_name, stmt.span, depth);
+            }
+
+            StmtKind::Capture {
+                mode,
+                command,
+                target,
+                target_span,
+                guard,
+            } => {
+                self.check_shell_command(command, "capture");
+                self.check_guard(&guard, "capture", stmt.span, depth);
+                let target_ty = match mode {
+                    ReadMode::Text => Type::Text,
+                    ReadMode::Lines => Type::List(Some(ElemType::Text)),
+                };
+                // Captured command output is external untrusted data.
+                self.check_arrow_target(target, target_span, target_ty, true, "capture");
             }
         }
     }
