@@ -40,6 +40,7 @@ fn main() {
         "fmt" => cmd_fmt(&args[1..]),
         "lsp" => lsp::run_stdio(),
         "watch" => cmd_watch(&args[1..]),
+        "-e" | "--eval" => cmd_eval(&args[1..]),
         other => {
             eprintln!("Unknown subcommand `{other}`.\n");
             print_usage();
@@ -62,6 +63,7 @@ fn print_usage() {
          \tcheck <file.chs>                       Validate syntax, types, and Mentor Guardrails\n\
          \tbuild <file.chs> [--static] [-o <out>] Compile to stripped native C99 binary (~14 KB)\n\
          \trun <file.chs> [--dry-run|--no-cache]  Run cached binary (or simulate safely)\n\
+         \t-e, --eval '<code; ...>'               Execute inline Chant snippet via cache\n\
          \tpeek <file.chs> --to rust|ir [--raw]   Show side-by-side Rust or lowered/optimized IR\n\
          \tfmt [--check] <file.chs>...            Format .chs files to canonical 4-space style\n\
          \twatch <file.chs> [--run]               Re-check (or run) automatically on save\n\
@@ -485,16 +487,128 @@ fn cmd_run(args: &[String]) -> i32 {
         return 1;
     };
 
-    if dry_run {
-        let Ok((_, checked)) = read_and_check(path) else {
+    let source = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("Failed to read `{path}`: {e}");
             return 1;
+        }
+    };
+
+    execute_chant_source(&source, path, dry_run, no_cache, verbose, &script_args)
+}
+
+fn cmd_eval(args: &[String]) -> i32 {
+    let mut snippet: Option<&str> = None;
+    let mut dry_run = false;
+    let mut no_cache = false;
+    let mut verbose = false;
+    let mut script_args: Vec<&str> = Vec::new();
+    let mut passthrough = false;
+
+    for arg in args {
+        if passthrough {
+            script_args.push(arg);
+            continue;
+        }
+        match arg.as_str() {
+            "--" => passthrough = true,
+            "--dry-run" => dry_run = true,
+            "--no-cache" => no_cache = true,
+            "--verbose" | "-v" => verbose = true,
+            a if a.starts_with('-') => {
+                eprintln!("Unknown flag `{a}` for `-e/--eval`.");
+                return 1;
+            }
+            a => {
+                if snippet.is_some() {
+                    eprintln!("Unexpected extra argument `{a}`.");
+                    return 1;
+                }
+                snippet = Some(a);
+            }
+        }
+    }
+
+    let Some(raw) = snippet else {
+        eprintln!("Usage: chant -e '<snippet>' [--dry-run] [--no-cache] [--verbose] [-- args...]");
+        return 1;
+    };
+
+    let normalized = normalize_eval_snippet(raw);
+    execute_chant_source(&normalized, "<eval>", dry_run, no_cache, verbose, &script_args)
+}
+
+fn normalize_eval_snippet(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 4);
+    let mut in_str = false;
+    let mut escaped = false;
+    let mut chars = raw.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        if in_str {
+            out.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        if c == '"' {
+            in_str = true;
+            out.push(c);
+        } else if c == ';' {
+            out.push('\n');
+            while matches!(chars.peek(), Some(' ' | '\t')) {
+                chars.next();
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
+fn execute_chant_source(
+    source: &str,
+    display_name: &str,
+    dry_run: bool,
+    no_cache: bool,
+    verbose: bool,
+    script_args: &[&str],
+) -> i32 {
+    if dry_run {
+        let leaked: &'static str = Box::leak(source.to_string().into_boxed_str());
+        let checked = match compile_frontend(leaked) {
+            Ok(c) => c,
+            Err(diags) => {
+                for d in &diags {
+                    eprintln!("{}", d.render(source, display_name));
+                }
+                eprintln!("Found {} error(s) in `{display_name}`.", diags.len());
+                return 1;
+            }
         };
-        return simulate_dry_run(&checked);
+        return simulate_dry_run(&checked, script_args);
     }
 
     if no_cache {
-        let Ok((_, checked)) = read_and_check(path) else {
-            return 1;
+        let leaked: &'static str = Box::leak(source.to_string().into_boxed_str());
+        let checked = match compile_frontend(leaked) {
+            Ok(c) => c,
+            Err(diags) => {
+                for d in &diags {
+                    eprintln!("{}", d.render(source, display_name));
+                }
+                eprintln!("Found {} error(s) in `{display_name}`.", diags.len());
+                return 1;
+            }
         };
         let t0 = Instant::now();
         let pid = process::id();
@@ -510,7 +624,7 @@ fn cmd_run(args: &[String]) -> i32 {
             );
         }
         let run_res = Command::new(&tmp_bin)
-            .args(&script_args)
+            .args(script_args)
             .stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())
@@ -525,15 +639,7 @@ fn cmd_run(args: &[String]) -> i32 {
         };
     }
 
-    let source = match fs::read_to_string(path) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("Failed to read `{path}`: {e}");
-            return 1;
-        }
-    };
-
-    let hash = fnv1a_64_chant(&source);
+    let hash = fnv1a_64_chant(source);
     let cache_dir = resolve_cache_dir();
     let cached_bin = cache_dir.join(format!("bin-{hash:016x}"));
 
@@ -543,14 +649,14 @@ fn cmd_run(args: &[String]) -> i32 {
         }
     } else {
         let t0 = Instant::now();
-        let leaked: &'static str = Box::leak(source.clone().into_boxed_str());
+        let leaked: &'static str = Box::leak(source.to_string().into_boxed_str());
         let checked = match compile_frontend(leaked) {
             Ok(c) => c,
             Err(diags) => {
                 for d in &diags {
-                    eprintln!("{}", d.render(&source, path));
+                    eprintln!("{}", d.render(source, display_name));
                 }
-                eprintln!("Found {} error(s) in `{path}`.", diags.len());
+                eprintln!("Found {} error(s) in `{display_name}`.", diags.len());
                 return 1;
             }
         };
@@ -582,7 +688,7 @@ fn cmd_run(args: &[String]) -> i32 {
     }
 
     let run_res = Command::new(&cached_bin)
-        .args(&script_args)
+        .args(script_args)
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
@@ -939,7 +1045,7 @@ struct DryRunner<'a, 'src> {
     numeric_ask_vars: HashSet<&'src str>,
 }
 
-fn simulate_dry_run(checked: &CheckedProgram<'_>) -> i32 {
+fn simulate_dry_run(checked: &CheckedProgram<'_>, script_args: &[&str]) -> i32 {
     let mut numeric_ask_vars = HashSet::new();
     for stmt in &checked.program.stmts {
         if let StmtKind::ToNumber { source, .. } = stmt.kind {
@@ -954,12 +1060,18 @@ fn simulate_dry_run(checked: &CheckedProgram<'_>) -> i32 {
         }
     }
 
+    let sim_args = if script_args.is_empty() {
+        vec!["sample.log".to_string(), "ERROR".to_string()]
+    } else {
+        script_args.iter().map(|s| (*s).to_string()).collect()
+    };
+
     let mut runner = DryRunner {
         checked,
         env: HashMap::new(),
         vfs: HashMap::new(),
         tasks,
-        sim_args: vec!["sample.log".to_string(), "ERROR".to_string()],
+        sim_args,
         numeric_ask_vars,
     };
 
@@ -1506,5 +1618,12 @@ if [ok] is true:
         let h3 = fnv1a_64_chant("show \"world\"\n");
         assert_eq!(h1, h2);
         assert_ne!(h1, h3);
+    }
+
+    #[test]
+    fn normalizes_eval_snippet_preserving_quoted_semicolons() {
+        let snippet = "msg: \"a; b\"; mut c = 1; show \"[msg]:[c]\"";
+        let norm = normalize_eval_snippet(snippet);
+        assert_eq!(norm, "msg: \"a; b\"\nmut c = 1\nshow \"[msg]:[c]\"\n");
     }
 }
