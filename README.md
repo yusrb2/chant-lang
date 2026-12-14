@@ -12,7 +12,7 @@ show "Hello [user] from [app]!"
 
 ## Why Chant?
 
-- **~14 KB Native Binaries:** Lowers validated ASTs to Typed Chant IR (`chant_ir`), applies constant folding, constant propagation, and dead code elimination, then emits minimal portable C99 (`gcc -Os -s`).
+- **~14 KB Native Binaries:** Lowers validated ASTs to Typed Chant IR (`chant_ir`), applies constant folding, constant propagation, and dead code elimination, then emits minimal portable C99 backed by a chunked `ChantArena` region allocator (`gcc -Os -s`).
 - **Zero External Core Dependencies:** `chant_core` uses Rust `std` only — zero-copy lexing (`&'src str`), an 8-byte `Span`, a flat arena AST, and an explicit typed IR (`ir` + `ir_opt`).
 - **Safety & Taint Guardrails by Default:** Immutability by default, strict type locking (`TEXT`, `NUMBER`, `LIST`, `FLAG`), mandatory `or` failure handlers, bounded nesting depth, static taint tracking from `ask`/`read`/`capture`/`arg`/`env` into shell sinks, and shell-free `run exec [...]` via `execvp`.
 - **Inspect Every Stage:** Compare idiomatic Rust side-by-side (`chant peek <file.chs> --to rust`) or inspect raw vs. optimized IR (`chant peek <file.chs> --to ir [--raw]`).
@@ -98,8 +98,18 @@ Run `chant check examples/guard_demo.chs` to see all diagnostics in action.
 
 Reproduce locally: `./benchmarks/run_bench.sh`
 
-## Documentation & Editors
+## V1.0 Stability Guarantee
 
+Starting with `v1.0.0`, Chant locks the following core contracts across `v1.x`:
+
+- **Core Language:** The `.chs` syntax, `[var]` interpolation, `->` flow arrows, mandatory `or` failure guards, and 4 strictly locked core types (`TEXT`, `NUMBER`, `LIST`, `FLAG`).
+- **Compiler & Runtime Pipeline:** Zero-dependency `chant_core` (`Zero-Copy Lexer -> Flat AST -> Strict Checker -> Typed IR -> Optimizer -> ChantArena C99`) with guaranteed leak-free cleanup via `atexit(chant_arena_destroy)`.
+- **Mentor Guardrails (`E001`–`E010`):** Existing diagnostic codes and security guarantees (including taint propagation and shell-free `run exec`) remain stable.
+- **CLI & Tooling:** `new`, `check`, `build [--static]`, `run [--dry-run|--no-cache]`, `peek --to rust|ir`, `fmt [--check]`, `watch`, and `lsp`.
+
+## Documentation, Tools & Editors
+
+- [Production CLI Tools (`sysinfo`, `log_audit`, `safe_backup`)](examples/tools/)
 - [Language Cheat Sheet & Guardrails Reference](docs/LANGUAGE.md)
 - [Micro Editor Syntax](editors/micro/chant.yaml)
 - [VS Code / TextMate Grammar](editors/vscode/chant.tmLanguage.json)

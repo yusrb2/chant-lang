@@ -25,11 +25,11 @@ jobs:
         run: cargo build --release --bin chant
 
       - name: Verify canonical formatting on examples
-        run: ./target/release/chant fmt --check examples/*.chs
+        run: ./target/release/chant fmt --check examples/*.chs examples/tools/*.chs benchmarks/log_bench.chs
 
       - name: Check & build valid examples under 32 KB budget
         run: |
-          for file in examples/hello.chs examples/list_ops.chs examples/file_and_capture.chs examples/log_filter.chs examples/safe_exec.chs examples/ir_opt_demo.chs; do
+          for file in examples/hello.chs examples/list_ops.chs examples/file_and_capture.chs examples/log_filter.chs examples/safe_exec.chs examples/ir_opt_demo.chs examples/tools/sysinfo.chs examples/tools/log_audit.chs examples/tools/safe_backup.chs benchmarks/log_bench.chs; do
             echo "==> Checking and building $file"
             ./target/release/chant check "$file"
             out="/tmp/chant_ci_$(basename "$file" .chs)"
