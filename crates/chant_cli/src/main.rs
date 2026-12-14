@@ -1279,6 +1279,61 @@ impl<'a, 'src> DryRunner<'a, 'src> {
                     return self.exec_guard(guard.as_ref());
                 }
             }
+            StmtKind::Extract {
+                literals,
+                keys,
+                source,
+                target,
+                guard,
+                ..
+            } => {
+                let src = self.eval_expr(source).display();
+                let lits_unescaped: Vec<String> = literals
+                    .iter()
+                    .map(|raw| {
+                        let mut s = String::new();
+                        push_unescaped_lit(&mut s, raw);
+                        s
+                    })
+                    .collect();
+                let mut captured: Option<HashMap<String, String>> = None;
+                let mut rest_idx = 0usize;
+                let mut matched = true;
+                if let Some(first_lit) = lits_unescaped.first() {
+                    if !first_lit.is_empty() {
+                        if let Some(pos) = src.find(first_lit.as_str()) {
+                            rest_idx = pos + first_lit.len();
+                        } else {
+                            matched = false;
+                        }
+                    }
+                }
+                if matched {
+                    let mut map = HashMap::new();
+                    for (i, k) in keys.iter().enumerate() {
+                        let sep = &lits_unescaped[i + 1];
+                        if sep.is_empty() {
+                            map.insert((*k).to_string(), src[rest_idx..].to_string());
+                            rest_idx = src.len();
+                        } else if let Some(hit) = src[rest_idx..].find(sep.as_str()) {
+                            map.insert((*k).to_string(), src[rest_idx..rest_idx + hit].to_string());
+                            rest_idx += hit + sep.len();
+                        } else {
+                            matched = false;
+                            break;
+                        }
+                    }
+                    if matched {
+                        captured = Some(map);
+                    }
+                }
+                if let Some(map) = captured {
+                    self.env.insert(target, SimVal::TextMap(map));
+                } else {
+                    self.env.insert(target, SimVal::TextMap(HashMap::new()));
+                    return self.exec_guard(guard.as_ref());
+                }
+            }
         }
         SimFlow::Next
     }

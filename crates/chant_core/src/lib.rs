@@ -654,4 +654,53 @@ run \"echo [extracted]\" or stop \"fail\"
             .iter()
             .any(|d| d.code == "E006"));
     }
+
+    #[test]
+    fn enforces_extract_template_guards_and_taint() {
+        let valid = "\
+line: \"INFO IP=10.0.0.1 status=200\"
+extract \"IP={ip} status={code}\" from [line] into [fields] or skip
+get fields[\"ip\"] or \"0.0.0.0\" into [ip]
+show \"[ip]\"
+";
+        let checked = compile_frontend(valid).expect("valid extract should pass");
+        assert!(checked
+            .symbols
+            .iter()
+            .any(|s| s.name == "fields" && s.ty == ast::Type::MapText));
+
+        // Malformed template cases -> P041
+        assert!(compile_frontend("l: \"abc\"\nextract \"no_fields\" from [l] into [m] or skip\n")
+            .unwrap_err()
+            .iter()
+            .any(|d| d.code == "P041"));
+        assert!(compile_frontend("l: \"abc\"\nextract \"{a}{b}\" from [l] into [m] or skip\n")
+            .unwrap_err()
+            .iter()
+            .any(|d| d.code == "P041"));
+        assert!(compile_frontend("l: \"abc\"\nextract \"{a}\" from [l] into [m]\n")
+            .unwrap_err()
+            .iter()
+            .any(|d| d.code == "E004"));
+
+        // Taint from read lines -> extract -> get -> shell run blocked (E006), run exec allowed
+        let taint_shell = "\
+read text from \"/tmp/log.txt\" into [raw] or stop \"err\"
+extract \"user={u}\" from [raw] into [fields] or skip
+get fields[\"u\"] or \"anon\" into [u]
+run \"id [u]\" or stop \"fail\"
+";
+        assert!(compile_frontend(taint_shell)
+            .unwrap_err()
+            .iter()
+            .any(|d| d.code == "E006"));
+
+        let safe_exec = "\
+read text from \"/tmp/log.txt\" into [raw] or stop \"err\"
+extract \"user={u}\" from [raw] into [fields] or skip
+get fields[\"u\"] or \"anon\" into [u]
+run exec [\"echo\", [u]] or stop \"fail\"
+";
+        assert!(compile_frontend(safe_exec).is_ok());
+    }
 }

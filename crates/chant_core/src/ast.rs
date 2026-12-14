@@ -396,4 +396,14 @@ pub enum StmtKind<'src> {
         default_val: Option<ExprId>,
         guard: Option<Guard>,
     },
+    Extract {
+        template: &'src str,
+        template_span: Span,
+        literals: Vec<&'src str>,
+        keys: Vec<&'src str>,
+        source: ExprId,
+        target: &'src str,
+        target_span: Span,
+        guard: Option<Guard>,
+    },
 }

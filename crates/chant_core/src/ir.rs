@@ -214,6 +214,14 @@ pub enum IrInstr {
         val_ty: MapValType,
         body: Vec<IrInstr>,
     },
+    Extract {
+        literals: Vec<String>,
+        keys: Vec<String>,
+        source: IrValue,
+        target: String,
+        target_is_decl: bool,
+        guard: IrGuard,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -725,6 +733,27 @@ impl<'a, 'src> Lowerer<'a, 'src> {
                     target: target.to_string(),
                     target_is_decl,
                     default_val: def_ir,
+                    guard: guard_ir,
+                });
+            }
+
+            StmtKind::Extract {
+                literals,
+                keys,
+                source,
+                target,
+                guard,
+                ..
+            } => {
+                let src_val = self.lower_expr(source, out);
+                let target_is_decl = self.bind_target(target, Type::MapText);
+                let guard_ir = self.lower_guard(guard);
+                out.push(IrInstr::Extract {
+                    literals: literals.into_iter().map(unescape_chant_str).collect(),
+                    keys: keys.into_iter().map(str::to_string).collect(),
+                    source: src_val,
+                    target: target.to_string(),
+                    target_is_decl,
                     guard: guard_ir,
                 });
             }
@@ -1307,6 +1336,16 @@ fn format_instr(instr: &IrInstr, level: usize, out: &mut String) {
         } => {
             let _ = writeln!(out, "each_key {item} in {map}<{}>:", val_ty.to_type());
             format_block(body, level + 1, out);
+        }
+        IrInstr::Extract {
+            keys,
+            source,
+            target,
+            guard,
+            ..
+        } => {
+            let _ = write!(out, "extract {{{}}} from {source} -> {target}", keys.join(", "));
+            format_guard(guard, level, out);
         }
     }
 }

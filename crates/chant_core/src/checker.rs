@@ -1081,6 +1081,30 @@ impl<'src> Checker<'src> {
                     self.check_arrow_target(target, target_span, val_ty, map_tainted, "get");
                 }
             }
+
+            StmtKind::Extract {
+                template_span,
+                source,
+                target,
+                target_span,
+                guard,
+                ..
+            } => {
+                let src_eval = self.check_expr(source);
+                if let Some(ty) = src_eval.ty {
+                    if ty != Type::Text {
+                        self.diags.push(Diagnostic::error(
+                            "E001",
+                            "Strict Type Lock Violation",
+                            format!("`extract` source must be TEXT, found {ty}."),
+                            "Pass a TEXT expression after `from`, e.g. `extract \"IP={ip}\" from [line] into [fields] or skip`.",
+                            self.program.expr(source).span,
+                        ));
+                    }
+                }
+                self.check_guard(&guard, "extract", template_span, depth);
+                self.check_arrow_target(target, target_span, Type::MapText, src_eval.tainted, "extract");
+            }
         }
     }
 

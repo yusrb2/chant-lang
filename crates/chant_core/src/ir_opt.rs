@@ -549,6 +549,27 @@ fn fold_block(
                 });
             }
 
+            IrInstr::Extract {
+                literals,
+                keys,
+                source,
+                target,
+                target_is_decl,
+                guard,
+            } => {
+                let source = resolve_val(&source, const_temps, const_vars, stats);
+                let guard = fold_guard(guard, const_temps, const_vars, not_origins, stats);
+                const_vars.remove(&target);
+                out.push(IrInstr::Extract {
+                    literals,
+                    keys,
+                    source,
+                    target,
+                    target_is_decl,
+                    guard,
+                });
+            }
+
             other @ (IrInstr::Break | IrInstr::Continue | IrInstr::CallTask { .. }) => {
                 out.push(other);
             }
@@ -1415,6 +1436,29 @@ fn dce_block(
                     map,
                     val_ty,
                     body: body_dce,
+                });
+            }
+
+            IrInstr::Extract {
+                literals,
+                keys,
+                source,
+                target,
+                target_is_decl,
+                guard,
+            } => {
+                let guard = dce_guard(guard, live_temps, live_vars, eliminated);
+                if target_is_decl {
+                    live_vars.remove(&target);
+                }
+                mark_val_live(&source, live_temps, live_vars);
+                kept_rev.push(IrInstr::Extract {
+                    literals,
+                    keys,
+                    source,
+                    target,
+                    target_is_decl,
+                    guard,
                 });
             }
 
