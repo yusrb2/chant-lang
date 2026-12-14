@@ -44,10 +44,11 @@ const MAX_NESTING_DEPTH: usize = 3;
 /// Type-checks and enforces Chant architectural guardrails in a single pass.
 pub fn check<'src>(program: Program<'src>) -> Result<CheckedProgram<'src>, Vec<Diagnostic>> {
     let expr_len = program.exprs.len();
+    let sym_cap = (program.stmts.len() / 3).max(8);
     let mut checker = Checker {
         program,
-        symbols: Vec::new(),
-        scopes: vec![Vec::new()],
+        symbols: Vec::with_capacity(sym_cap),
+        scopes: vec![Vec::with_capacity(sym_cap)],
         tasks: Vec::new(),
         expr_types: vec![Type::Text; expr_len],
         diags: Vec::new(),
@@ -885,6 +886,58 @@ impl<'src> Checker<'src> {
                     ));
                 }
             }
+
+            StmtKind::RunExec { args, guard } => {
+                let args_eval = self.check_expr(args);
+                let args_span = self.program.expr(args).span;
+                if let ExprKind::List(items) = &self.program.expr(args).kind {
+                    if items.is_empty() {
+                        self.diags.push(Diagnostic::error(
+                            "E001",
+                            "Empty `run exec` Argument List",
+                            "`run exec` requires at least one command element in its LIST<TEXT>.",
+                            "Provide a program and optional arguments, e.g. `run exec [\"ls\", \"-la\"] or stop \"Failed\"`.",
+                            args_span,
+                        ));
+                    }
+                }
+                if let Some(ty) = args_eval.ty {
+                    if ty != Type::List(Some(ElemType::Text)) {
+                        self.diags.push(Diagnostic::error(
+                            "E001",
+                            "Strict Type Lock Violation",
+                            format!("`run exec` requires LIST<TEXT>, found {ty}."),
+                            "Pass a LIST<TEXT> such as `[\"echo\", [user_input]]` to `run exec`.",
+                            args_span,
+                        ));
+                    }
+                }
+                // Tainted LIST<TEXT> values are explicitly permitted here because execvp bypasses the shell.
+                self.check_guard(&guard, "run exec", stmt.span, depth);
+            }
+
+            StmtKind::Env {
+                name,
+                target,
+                target_span,
+                guard,
+            } => {
+                let name_eval = self.check_expr(name);
+                if let Some(ty) = name_eval.ty {
+                    if ty != Type::Text {
+                        self.diags.push(Diagnostic::error(
+                            "E001",
+                            "Strict Type Lock Violation",
+                            format!("`env` variable name must be TEXT, found {ty}."),
+                            "Pass a TEXT variable name, e.g. `env \"HOME\" into [home] or stop \"Unset\"`.",
+                            self.program.expr(name).span,
+                        ));
+                    }
+                }
+                self.check_guard(&guard, "env", stmt.span, depth);
+                // Environment variables are external untrusted input.
+                self.check_arrow_target(target, target_span, Type::Text, true, "env");
+            }
         }
     }
 
@@ -1090,6 +1143,37 @@ impl<'src> Checker<'src> {
                             "Strict Type Lock Violation",
                             format!("`count of` requires a LIST, found {other}."),
                             "Pass a LIST variable to `count of`.",
+                            expr.span,
+                        ));
+                        ExprEval {
+                            ty: None,
+                            tainted: false,
+                        }
+                    }
+                    None => ExprEval {
+                        ty: None,
+                        tainted: false,
+                    },
+                }
+            }
+            ExprKind::Exists(inner_id) | ExprKind::NotExists(inner_id) => {
+                let inner = self.check_expr(inner_id);
+                let label = if matches!(expr.kind, ExprKind::Exists(_)) {
+                    "exists"
+                } else {
+                    "does not exist"
+                };
+                match inner.ty {
+                    Some(Type::Text) => ExprEval {
+                        ty: Some(Type::Flag),
+                        tainted: false,
+                    },
+                    Some(other) => {
+                        self.diags.push(Diagnostic::error(
+                            "E001",
+                            "Strict Type Lock Violation",
+                            format!("`{label}` requires a TEXT path, found {other}."),
+                            format!("Pass a TEXT file path to `{label}`."),
                             expr.span,
                         ));
                         ExprEval {

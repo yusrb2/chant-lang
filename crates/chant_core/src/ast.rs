@@ -89,10 +89,15 @@ pub struct Program<'src> {
 impl<'src> Program<'src> {
     /// Creates an empty program arena.
     pub fn new() -> Self {
+        Self::with_capacity(0, 0)
+    }
+
+    /// Creates an empty program arena pre-sized for expected expression and statement counts.
+    pub fn with_capacity(expr_cap: usize, stmt_cap: usize) -> Self {
         Self {
-            exprs: Vec::new(),
-            stmts: Vec::new(),
-            root: Vec::new(),
+            exprs: Vec::with_capacity(expr_cap),
+            stmts: Vec::with_capacity(stmt_cap),
+            root: Vec::with_capacity(stmt_cap),
         }
     }
 
@@ -195,6 +200,8 @@ pub enum ExprKind<'src> {
     IsEmpty(ExprId),
     IsNotEmpty(ExprId),
     CountOf(ExprId),
+    Exists(ExprId),
+    NotExists(ExprId),
 }
 
 /// Statement AST node.
@@ -302,6 +309,16 @@ pub enum StmtKind<'src> {
     Run {
         command: ExprId,
         target: Option<(&'src str, Span)>,
+        guard: Option<Guard>,
+    },
+    RunExec {
+        args: ExprId,
+        guard: Option<Guard>,
+    },
+    Env {
+        name: ExprId,
+        target: &'src str,
+        target_span: Span,
         guard: Option<Guard>,
     },
     Read {
