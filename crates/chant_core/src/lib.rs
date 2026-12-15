@@ -829,4 +829,35 @@ call safe_proc(u)
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn enforces_map_remove_and_count_of_rules() {
+        let valid = r#"
+mut counts = map of NUMBER
+set counts["ERROR"] = 2
+set counts["WARN"] = 1
+remove counts["ERROR"]
+calc total_keys = count of counts
+show "[total_keys]"
+"#;
+        let checked = compile_frontend(valid).expect("valid map remove and count of must pass");
+        assert!(checked
+            .symbols
+            .iter()
+            .any(|s| s.name == "total_keys" && s.ty == ast::Type::Number));
+
+        // Removing from immutable map -> E002
+        let immut_rem = "counts: map of NUMBER\nremove counts[\"ERROR\"]\n";
+        assert!(compile_frontend(immut_rem)
+            .unwrap_err()
+            .iter()
+            .any(|d| d.code == "E002"));
+
+        // Non-TEXT key in remove -> E001
+        let bad_key = "mut counts = map of NUMBER\nremove counts[123]\n";
+        assert!(compile_frontend(bad_key)
+            .unwrap_err()
+            .iter()
+            .any(|d| d.code == "E001"));
+    }
 }

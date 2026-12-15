@@ -72,13 +72,30 @@ fn print_usage() {
          \t-V, --version                    Print version information\n"
     );
 }
-
 fn cmd_new(args: &[String]) -> i32 {
-    if args.len() != 1 {
-        eprintln!("Usage: chant new <file.chs>");
-        return 1;
+    let mut raw_path: Option<&String> = None;
+    let mut full = false;
+
+    for arg in args {
+        match arg.as_str() {
+            "--full" | "--example" => full = true,
+            _ if arg.starts_with('-') => {
+                eprintln!("Unknown flag `{arg}`.\nUsage: chant new <file.chs> [--full]");
+                return 1;
+            }
+            _ if raw_path.is_none() => raw_path = Some(arg),
+            _ => {
+                eprintln!("Usage: chant new <file.chs> [--full]");
+                return 1;
+            }
+        }
     }
-    let raw_path = &args[0];
+
+    let Some(raw_path) = raw_path else {
+        eprintln!("Usage: chant new <file.chs> [--full]");
+        return 1;
+    };
+
     let path = Path::new(raw_path);
     if path.exists() {
         eprintln!("Refusing to overwrite existing file `{raw_path}`.");
@@ -93,27 +110,47 @@ fn cmd_new(args: &[String]) -> i32 {
         }
     }
 
-    let template = r#"# Chant Starter Script (V0.2)
-# Run `chant check <file>` or `chant build <file>` to compile to a native binary.
+    let template = if full {
+        r#"# Chant Full Starter Script
+# Run: chant run <file> | Build: chant build <file>
+
+task format_badge(label is TEXT, count is NUMBER) -> TEXT:
+    return "[label] ([count] items)"
 
 app: "Chant"
-version: 0.2
-ready: true
-
-# Mutable list locked to TEXT elements
-mut tasks: ["check", "compile"]
+version: "1.2.0"
 
 ask "Your name:" -> [user] or stop "Name is required"
 if [user] is empty -> stop "Name cannot be empty"
 
+mut tasks: ["check", "compile"]
 add "run" to [tasks]
 calc count of [tasks] -> [total]
 
-if [tasks] is not empty and [ready] is true:
-    show "Welcome [user] to [app] V[version] ([total] tasks queued):"
-    each task in [tasks]:
-        show " - [task]"
-"#;
+mut meta: map of TEXT
+set [meta]["author"] = [user]
+set [meta]["started_at"] = now
+
+calc format_badge([app], [total]) -> [badge]
+get [meta]["started_at"] -> [ts] or "unknown"
+
+show "Welcome [user] to [badge] v[version] (started: [ts])"
+each [item] in [tasks]:
+    show " - [item]"
+
+exit 0
+"#
+    } else {
+        r#"# Chant Starter Script — run: `chant run <file>` | full example: `chant new <file> --full`
+# Syntax cheat-sheet: `name: "val"` (const) | `mut count: 0` | `calc [a] + 1 -> [b]` | `[var]` in text
+
+app: "Chant"
+mut count: 1
+
+calc [count] + 1 -> [next]
+show "Hello from [app]! Step [count] -> [next]"
+"#
+    };
 
     if let Err(e) = fs::write(path, template) {
         eprintln!("Failed to write `{raw_path}`: {e}");
@@ -1473,6 +1510,19 @@ impl<'a, 'src> DryRunner<'a, 'src> {
                     }
                     (Some(SimVal::NumMap(m)), SimVal::Number(n)) => {
                         m.insert(k, n);
+                    }
+                    _ => {}
+                }
+            }
+            StmtKind::MapRemove { map, key, .. } => {
+                let k = self.eval_expr(key).display();
+                println!("[DRY-RUN] remove {map}[\"{k}\"]");
+                match self.env.get_mut(map) {
+                    Some(SimVal::TextMap(m)) => {
+                        m.remove(&k);
+                    }
+                    Some(SimVal::NumMap(m)) => {
+                        m.remove(&k);
                     }
                     _ => {}
                 }

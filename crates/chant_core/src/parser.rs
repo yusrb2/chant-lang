@@ -781,14 +781,50 @@ impl<'a, 'src> Parser<'a, 'src> {
 
     fn parse_remove(&mut self) -> Option<StmtId> {
         let rem_tok = self.advance();
+        let is_bare_map_idx = matches!(self.current().kind, TokenKind::Ident(_))
+            && self.peek(1).kind == TokenKind::LBracket;
+        let is_bracket_map_idx = self.current().kind == TokenKind::LBracket
+            && matches!(self.peek(1).kind, TokenKind::Ident(_))
+            && self.peek(2).kind == TokenKind::RBracket
+            && self.peek(3).kind == TokenKind::LBracket;
+
+        if is_bare_map_idx || is_bracket_map_idx {
+            let (map, map_span) = self.expect_var_target("`remove` target map")?;
+            self.advance(); // consume `[`
+            let key = self.parse_expr(true)?;
+            if !self.at(TokenKind::RBracket) {
+                let t = self.current();
+                self.diags.push(Diagnostic::error(
+                    "P004",
+                    "Unclosed Key Bracket",
+                    "Expected closing `]` after map key expression.",
+                    "Add `]` after the map key.",
+                    t.span,
+                ));
+                return None;
+            }
+            let close_tok = self.advance();
+            if !self.expect_line_end("`remove` statement") {
+                return None;
+            }
+            return Some(self.program.alloc_stmt(Stmt {
+                kind: StmtKind::MapRemove {
+                    map,
+                    map_span,
+                    key,
+                },
+                span: rem_tok.span.merge(close_tok.span),
+            }));
+        }
+
         let value = self.parse_expr(false)?;
         if !matches!(self.current().kind, TokenKind::Ident("from")) {
             let t = self.current();
             self.diags.push(Diagnostic::error(
                 "P022",
                 "Expected `from` in `remove` Statement",
-                "List removal syntax is `remove <expr> from [list]`.",
-                "Write `remove \"item\" from [my_list]`.",
+                "Removal syntax is `remove <expr> from [list]` or `remove <map>[<key>]`.",
+                "Write `remove \"item\" from [my_list]` or `remove counts[\"ERROR\"]`.",
                 t.span,
             ));
             return None;
@@ -1896,15 +1932,20 @@ impl<'a, 'src> Parser<'a, 'src> {
         self.skip_newlines();
         let else_body = if self.at(TokenKind::Else) {
             self.advance();
-            let body = self.parse_block("`else` branch")?;
-            if let Some(last_id) = body.last() {
-                end_span = self.program.stmt(*last_id).span;
+            if self.at(TokenKind::If) {
+                let nested_if = self.parse_if()?;
+                end_span = self.program.stmt(nested_if).span;
+                Some(vec![nested_if])
+            } else {
+                let body = self.parse_block("`else` branch")?;
+                if let Some(last_id) = body.last() {
+                    end_span = self.program.stmt(*last_id).span;
+                }
+                Some(body)
             }
-            Some(body)
         } else {
             None
         };
-
         Some(self.program.alloc_stmt(Stmt {
             kind: StmtKind::If {
                 cond,

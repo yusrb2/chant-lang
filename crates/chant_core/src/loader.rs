@@ -597,6 +597,15 @@ fn rebase_stmt<'src>(stmt: &Stmt<'src>, expr_offset: u32, stmt_offset: u32) -> S
             key: re(*key),
             value: re(*value),
         },
+        StmtKind::MapRemove {
+            map,
+            map_span,
+            key,
+        } => StmtKind::MapRemove {
+            map,
+            map_span: *map_span,
+            key: re(*key),
+        },
         StmtKind::MapGet {
             map,
             map_span,

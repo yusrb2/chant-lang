@@ -1295,6 +1295,55 @@ impl<'src> Checker<'src> {
                 self.symbols[sym_idx].tainted |= key_eval.tainted || val_eval.tainted;
             }
 
+            StmtKind::MapRemove {
+                map,
+                map_span,
+                key,
+            } => {
+                let key_eval = self.check_expr(key);
+                if let Some(kt) = key_eval.ty {
+                    if kt != Type::Text {
+                        self.diags.push(Diagnostic::error(
+                            "E001",
+                            "Strict Type Lock Violation",
+                            format!("Map keys must be TEXT, found {kt}."),
+                            "Pass a TEXT key inside `remove map[key]`.",
+                            self.program.expr(key).span,
+                        ));
+                    }
+                }
+                let Some(sym_idx) = self.lookup(map) else {
+                    self.diags.push(Diagnostic::error(
+                        "E007",
+                        "Undefined Variable",
+                        format!("Map variable `{map}` has not been declared yet."),
+                        format!("Declare it first, e.g. `mut {map}: map of NUMBER`."),
+                        map_span,
+                    ));
+                    return;
+                };
+                if !self.symbols[sym_idx].mutable {
+                    self.diags.push(Diagnostic::error(
+                        "E002",
+                        "Immutability Violation",
+                        format!("Cannot remove from `{map}` because maps are immutable by default."),
+                        format!("Change the declaration to `mut {map}: map of ...`."),
+                        map_span,
+                    ));
+                    return;
+                }
+                if !matches!(self.symbols[sym_idx].ty, Type::MapText | Type::MapNumber) {
+                    let other = self.symbols[sym_idx].ty;
+                    self.diags.push(Diagnostic::error(
+                        "E001",
+                        "Strict Type Lock Violation",
+                        format!("`remove map[key]` requires a MAP variable, but `{map}` is {other}."),
+                        "Use `remove <item> from [list]` for LISTs, or pass a MAP to `remove map[key]`.",
+                        map_span,
+                    ));
+                }
+            }
+
             StmtKind::MapGet {
                 map,
                 map_span,

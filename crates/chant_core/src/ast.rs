@@ -417,6 +417,11 @@ pub enum StmtKind<'src> {
         key: ExprId,
         value: ExprId,
     },
+    MapRemove {
+        map: &'src str,
+        map_span: Span,
+        key: ExprId,
+    },
     MapGet {
         map: &'src str,
         map_span: Span,

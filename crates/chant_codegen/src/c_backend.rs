@@ -42,8 +42,10 @@ struct UsageFlags {
     uses_text_copy: bool,
     uses_text_return: bool,
     uses_text_map: bool,
+    uses_text_map_remove: bool,
     uses_text_map_clear: bool,
     uses_num_map: bool,
+    uses_num_map_remove: bool,
     uses_fmt_text_map: bool,
     uses_fmt_num_map: bool,
     uses_extract: bool,
@@ -183,6 +185,9 @@ fn collect_temp_uses_block(instrs: &[IrInstr], counts: &mut HashMap<u32, usize>,
             IrInstr::MapSet { key, val, .. } => {
                 collect_temp_uses_val(key, counts, exec_only, false);
                 collect_temp_uses_val(val, counts, exec_only, false);
+            }
+            IrInstr::MapRemove { key, .. } => {
+                collect_temp_uses_val(key, counts, exec_only, false);
             }
             IrInstr::MapGet {
                 key,
@@ -575,6 +580,19 @@ fn analyze_block_usage(instrs: &[IrInstr], inline_exec_lists: &HashSet<u32>, u: 
                 check_ir_val_args(key, u);
                 check_ir_val_args(val, u);
             }
+            IrInstr::MapRemove { val_ty, key, .. } => {
+                match val_ty {
+                    MapValType::Text => {
+                        u.uses_text_map = true;
+                        u.uses_text_map_remove = true;
+                    }
+                    MapValType::Number => {
+                        u.uses_num_map = true;
+                        u.uses_num_map_remove = true;
+                    }
+                }
+                check_ir_val_args(key, u);
+            }
             IrInstr::MapGet {
                 val_ty,
                 key,
@@ -727,6 +745,10 @@ fn collect_vars_in_block(instrs: &[IrInstr], out: &mut HashSet<String>) {
                 out.insert(map.clone());
                 collect_vars_in_val(key, out);
                 collect_vars_in_val(val, out);
+            }
+            IrInstr::MapRemove { map, key, .. } => {
+                out.insert(map.clone());
+                collect_vars_in_val(key, out);
             }
             IrInstr::MapGet {
                 map,
@@ -1015,14 +1037,19 @@ impl CEmitter {
                 "typedef struct {\n    bool *items;\n    size_t len;\n    size_t cap;\n} ChantFlagListData;\ntypedef ChantFlagListData *ChantFlagList;\n\n",
             );
         }
+        if self.usage.uses_text_map || self.usage.uses_num_map {
+            self.out.push_str(
+                "static char CHANT_TOMB_SENTINEL = 0;\n#define CHANT_TOMBSTONE (&CHANT_TOMB_SENTINEL)\n#define CHANT_KEY_VALID(k) ((k) != NULL && (k) != CHANT_TOMBSTONE)\n\n",
+            );
+        }
         if self.usage.uses_text_map {
             self.out.push_str(
-                "typedef struct {\n    char **keys;\n    char **vals;\n    size_t len;\n    size_t cap;\n} ChantTextMapData;\ntypedef ChantTextMapData *ChantTextMap;\n\n",
+                "typedef struct {\n    char **keys;\n    char **vals;\n    size_t len;\n    size_t used;\n    size_t cap;\n} ChantTextMapData;\ntypedef ChantTextMapData *ChantTextMap;\n\n",
             );
         }
         if self.usage.uses_num_map {
             self.out.push_str(
-                "typedef struct {\n    char **keys;\n    double *vals;\n    size_t len;\n    size_t cap;\n} ChantNumMapData;\ntypedef ChantNumMapData *ChantNumMap;\n\n",
+                "typedef struct {\n    char **keys;\n    double *vals;\n    size_t len;\n    size_t used;\n    size_t cap;\n} ChantNumMapData;\ntypedef ChantNumMapData *ChantNumMap;\n\n",
             );
         }
 
@@ -1700,6 +1727,7 @@ static void chant_flag_list_add(ChantFlagList l, bool v) {
     ChantTextMap m = (ChantTextMap)chant_arena_alloc(sizeof(ChantTextMapData));
     m->cap = 16;
     m->len = 0;
+    m->used = 0;
     m->keys = (char **)chant_arena_alloc(m->cap * sizeof(char *));
     m->vals = (char **)chant_arena_alloc(m->cap * sizeof(char *));
     memset(m->keys, 0, m->cap * sizeof(char *));
@@ -1707,7 +1735,7 @@ static void chant_flag_list_add(ChantFlagList l, bool v) {
 }
 
 static void chant_text_map_set(ChantTextMap m, const char *k, const char *v) {
-    if ((m->len + 1) * 10 >= m->cap * 7) {
+    if ((m->used + 1) * 10 >= m->cap * 7) {
         size_t ocap = m->cap;
         char **okeys = m->keys;
         char **ovals = m->vals;
@@ -1716,7 +1744,7 @@ static void chant_text_map_set(ChantTextMap m, const char *k, const char *v) {
         char **nvals = (char **)chant_arena_alloc(ncap * sizeof(char *));
         memset(nkeys, 0, ncap * sizeof(char *));
         for (size_t i = 0; i < ocap; i++) {
-            if (!okeys[i]) continue;
+            if (!CHANT_KEY_VALID(okeys[i])) continue;
             size_t idx = (size_t)(chant_hash_str(okeys[i]) & (ncap - 1));
             while (nkeys[idx]) idx = (idx + 1) & (ncap - 1);
             nkeys[idx] = okeys[i];
@@ -1725,24 +1753,31 @@ static void chant_text_map_set(ChantTextMap m, const char *k, const char *v) {
         m->keys = nkeys;
         m->vals = nvals;
         m->cap = ncap;
+        m->used = m->len;
     }
     size_t idx = (size_t)(chant_hash_str(k) & (m->cap - 1));
-    while (m->keys[idx]) {
-        if (strcmp(m->keys[idx], k) == 0) {
+    size_t tomb_idx = 0;
+    bool has_tomb = false;
+    while (m->keys[idx] != NULL) {
+        if (m->keys[idx] == CHANT_TOMBSTONE) {
+            if (!has_tomb) { tomb_idx = idx; has_tomb = true; }
+        } else if (strcmp(m->keys[idx], k) == 0) {
             m->vals[idx] = chant_arena_strdup(v);
             return;
         }
         idx = (idx + 1) & (m->cap - 1);
     }
-    m->keys[idx] = chant_arena_strdup(k);
-    m->vals[idx] = chant_arena_strdup(v);
+    size_t dst = has_tomb ? tomb_idx : idx;
+    if (!has_tomb) m->used++;
+    m->keys[dst] = chant_arena_strdup(k);
+    m->vals[dst] = chant_arena_strdup(v);
     m->len++;
 }
 
 CHANT_UNUSED static bool chant_text_map_has(ChantTextMap m, const char *k) {
     size_t idx = (size_t)(chant_hash_str(k) & (m->cap - 1));
-    while (m->keys[idx]) {
-        if (strcmp(m->keys[idx], k) == 0) return true;
+    while (m->keys[idx] != NULL) {
+        if (m->keys[idx] != CHANT_TOMBSTONE && strcmp(m->keys[idx], k) == 0) return true;
         idx = (idx + 1) & (m->cap - 1);
     }
     return false;
@@ -1750,8 +1785,8 @@ CHANT_UNUSED static bool chant_text_map_has(ChantTextMap m, const char *k) {
 
 CHANT_UNUSED static int chant_text_map_get(ChantTextMap m, const char *k, char *out, size_t cap) {
     size_t idx = (size_t)(chant_hash_str(k) & (m->cap - 1));
-    while (m->keys[idx]) {
-        if (strcmp(m->keys[idx], k) == 0) {
+    while (m->keys[idx] != NULL) {
+        if (m->keys[idx] != CHANT_TOMBSTONE && strcmp(m->keys[idx], k) == 0) {
             chant_copy_text(out, cap, m->vals[idx]);
             return 1;
         }
@@ -1762,11 +1797,29 @@ CHANT_UNUSED static int chant_text_map_get(ChantTextMap m, const char *k, char *
 
 "#,
             );
+            if self.usage.uses_text_map_remove {
+                self.out.push_str(
+                    r#"static void chant_text_map_remove(ChantTextMap m, const char *k) {
+    size_t idx = (size_t)(chant_hash_str(k) & (m->cap - 1));
+    while (m->keys[idx] != NULL) {
+        if (m->keys[idx] != CHANT_TOMBSTONE && strcmp(m->keys[idx], k) == 0) {
+            m->keys[idx] = CHANT_TOMBSTONE;
+            m->len--;
+            return;
+        }
+        idx = (idx + 1) & (m->cap - 1);
+    }
+}
+
+"#,
+                );
+            }
             if self.usage.uses_text_map_clear {
                 self.out.push_str(
                     r#"static inline void chant_text_map_clear(ChantTextMap m) {
     memset(m->keys, 0, m->cap * sizeof(char *));
     m->len = 0;
+    m->used = 0;
 }
 
 "#,
@@ -1780,6 +1833,7 @@ CHANT_UNUSED static int chant_text_map_get(ChantTextMap m, const char *k, char *
     ChantNumMap m = (ChantNumMap)chant_arena_alloc(sizeof(ChantNumMapData));
     m->cap = 16;
     m->len = 0;
+    m->used = 0;
     m->keys = (char **)chant_arena_alloc(m->cap * sizeof(char *));
     m->vals = (double *)chant_arena_alloc(m->cap * sizeof(double));
     memset(m->keys, 0, m->cap * sizeof(char *));
@@ -1787,7 +1841,7 @@ CHANT_UNUSED static int chant_text_map_get(ChantTextMap m, const char *k, char *
 }
 
 static void chant_num_map_set(ChantNumMap m, const char *k, double v) {
-    if ((m->len + 1) * 10 >= m->cap * 7) {
+    if ((m->used + 1) * 10 >= m->cap * 7) {
         size_t ocap = m->cap;
         char **okeys = m->keys;
         double *ovals = m->vals;
@@ -1796,7 +1850,7 @@ static void chant_num_map_set(ChantNumMap m, const char *k, double v) {
         double *nvals = (double *)chant_arena_alloc(ncap * sizeof(double));
         memset(nkeys, 0, ncap * sizeof(char *));
         for (size_t i = 0; i < ocap; i++) {
-            if (!okeys[i]) continue;
+            if (!CHANT_KEY_VALID(okeys[i])) continue;
             size_t idx = (size_t)(chant_hash_str(okeys[i]) & (ncap - 1));
             while (nkeys[idx]) idx = (idx + 1) & (ncap - 1);
             nkeys[idx] = okeys[i];
@@ -1805,24 +1859,31 @@ static void chant_num_map_set(ChantNumMap m, const char *k, double v) {
         m->keys = nkeys;
         m->vals = nvals;
         m->cap = ncap;
+        m->used = m->len;
     }
     size_t idx = (size_t)(chant_hash_str(k) & (m->cap - 1));
-    while (m->keys[idx]) {
-        if (strcmp(m->keys[idx], k) == 0) {
+    size_t tomb_idx = 0;
+    bool has_tomb = false;
+    while (m->keys[idx] != NULL) {
+        if (m->keys[idx] == CHANT_TOMBSTONE) {
+            if (!has_tomb) { tomb_idx = idx; has_tomb = true; }
+        } else if (strcmp(m->keys[idx], k) == 0) {
             m->vals[idx] = v;
             return;
         }
         idx = (idx + 1) & (m->cap - 1);
     }
-    m->keys[idx] = chant_arena_strdup(k);
-    m->vals[idx] = v;
+    size_t dst = has_tomb ? tomb_idx : idx;
+    if (!has_tomb) m->used++;
+    m->keys[dst] = chant_arena_strdup(k);
+    m->vals[dst] = v;
     m->len++;
 }
 
 CHANT_UNUSED static bool chant_num_map_has(ChantNumMap m, const char *k) {
     size_t idx = (size_t)(chant_hash_str(k) & (m->cap - 1));
-    while (m->keys[idx]) {
-        if (strcmp(m->keys[idx], k) == 0) return true;
+    while (m->keys[idx] != NULL) {
+        if (m->keys[idx] != CHANT_TOMBSTONE && strcmp(m->keys[idx], k) == 0) return true;
         idx = (idx + 1) & (m->cap - 1);
     }
     return false;
@@ -1830,8 +1891,8 @@ CHANT_UNUSED static bool chant_num_map_has(ChantNumMap m, const char *k) {
 
 CHANT_UNUSED static int chant_num_map_get(ChantNumMap m, const char *k, double *out) {
     size_t idx = (size_t)(chant_hash_str(k) & (m->cap - 1));
-    while (m->keys[idx]) {
-        if (strcmp(m->keys[idx], k) == 0) {
+    while (m->keys[idx] != NULL) {
+        if (m->keys[idx] != CHANT_TOMBSTONE && strcmp(m->keys[idx], k) == 0) {
             *out = m->vals[idx];
             return 1;
         }
@@ -1842,6 +1903,23 @@ CHANT_UNUSED static int chant_num_map_get(ChantNumMap m, const char *k, double *
 
 "#,
             );
+            if self.usage.uses_num_map_remove {
+                self.out.push_str(
+                    r#"static void chant_num_map_remove(ChantNumMap m, const char *k) {
+    size_t idx = (size_t)(chant_hash_str(k) & (m->cap - 1));
+    while (m->keys[idx] != NULL) {
+        if (m->keys[idx] != CHANT_TOMBSTONE && strcmp(m->keys[idx], k) == 0) {
+            m->keys[idx] = CHANT_TOMBSTONE;
+            m->len--;
+            return;
+        }
+        idx = (idx + 1) & (m->cap - 1);
+    }
+}
+
+"#,
+                );
+            }
         }
 
         if self.usage.uses_fmt_text_map {
@@ -1855,7 +1933,7 @@ CHANT_UNUSED static int chant_num_map_get(ChantNumMap m, const char *k, double *
     pos += (size_t)snprintf(b + pos, 2048 - pos, "{");
     int first = 1;
     for (size_t i = 0; i < m->cap && pos + 16 < 2048; i++) {
-        if (!m->keys[i]) continue;
+        if (!CHANT_KEY_VALID(m->keys[i])) continue;
         if (!first) pos += (size_t)snprintf(b + pos, 2048 - pos, ", ");
         first = 0;
         pos += (size_t)snprintf(b + pos, 2048 - pos, "%s: %s", m->keys[i], m->vals[i]);
@@ -1879,7 +1957,7 @@ CHANT_UNUSED static int chant_num_map_get(ChantNumMap m, const char *k, double *
     pos += (size_t)snprintf(b + pos, 2048 - pos, "{");
     int first = 1;
     for (size_t i = 0; i < m->cap && pos + 16 < 2048; i++) {
-        if (!m->keys[i]) continue;
+        if (!CHANT_KEY_VALID(m->keys[i])) continue;
         if (!first) pos += (size_t)snprintf(b + pos, 2048 - pos, ", ");
         first = 0;
         pos += (size_t)snprintf(b + pos, 2048 - pos, "%s: %s", m->keys[i], chant_fmt_num(m->vals[i]));
@@ -2389,6 +2467,17 @@ CHANT_UNUSED static int chant_num_map_get(ChantNumMap m, const char *k, double *
                 let _ = writeln!(self.out, "{fn_name}({map_c}, {key_c}, {val_c});");
             }
 
+            IrInstr::MapRemove { map, val_ty, key } => {
+                let map_c = self.lookup_c_var(map);
+                let key_c = self.val_to_c(key);
+                let fn_name = match val_ty {
+                    MapValType::Text => "chant_text_map_remove",
+                    MapValType::Number => "chant_num_map_remove",
+                };
+                self.indent(level);
+                let _ = writeln!(self.out, "{fn_name}({map_c}, {key_c});");
+            }
+
             IrInstr::MapGet {
                 map,
                 val_ty,
@@ -2447,7 +2536,10 @@ CHANT_UNUSED static int chant_num_map_get(ChantNumMap m, const char *k, double *
                     "for (size_t {idx_var} = 0; {idx_var} < {map_c}->cap; {idx_var}++) {{"
                 );
                 self.indent(level + 1);
-                let _ = writeln!(self.out, "if (!{map_c}->keys[{idx_var}]) continue;");
+                let _ = writeln!(
+                    self.out,
+                    "if (!CHANT_KEY_VALID({map_c}->keys[{idx_var}])) continue;"
+                );
                 self.push_scope();
                 let item_c = self.declare_c_var(item, Type::Text);
                 self.indent(level + 1);

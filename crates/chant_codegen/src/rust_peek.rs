@@ -38,6 +38,7 @@ pub fn emit_rust_from_ir(ir: &IrProgram) -> String {
                 op: IrOp::MakeMap(_),
                 ..
             } | IrInstr::MapSet { .. }
+                | IrInstr::MapRemove { .. }
                 | IrInstr::MapGet { .. }
                 | IrInstr::EachMap { .. }
                 | IrInstr::Extract { .. }
@@ -298,6 +299,7 @@ fn any_val_matches(ir: &IrProgram, pred: &dyn Fn(&IrValue) -> bool) -> bool {
                 IrInstr::Env { name, guard, .. } => pred(name) || walk_guard(guard, pred),
                 IrInstr::Arg { index, guard, .. } => pred(index) || walk_guard(guard, pred),
                 IrInstr::MapSet { key, val, .. } => pred(key) || pred(val),
+                IrInstr::MapRemove { key, .. } => pred(key),
                 IrInstr::MapGet {
                     key,
                     default_val,
@@ -428,6 +430,7 @@ fn count_uses_block(instrs: &[IrInstr], uses: &mut HashMap<u32, usize>) {
                 count_val(key, uses);
                 count_val(val, uses);
             }
+            IrInstr::MapRemove { key, .. } => count_val(key, uses),
             IrInstr::MapGet {
                 key,
                 default_val,
@@ -892,6 +895,12 @@ impl RustEmitter {
                 let v_rs = self.val_to_rust(val);
                 self.indent(level);
                 let _ = writeln!(self.out, "{map}.insert({k_rs}, {v_rs});");
+            }
+
+            IrInstr::MapRemove { map, key, .. } => {
+                let k_rs = self.val_to_str_arg(key);
+                self.indent(level);
+                let _ = writeln!(self.out, "{map}.remove({k_rs});");
             }
 
             IrInstr::MapGet {

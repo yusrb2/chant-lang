@@ -210,6 +210,11 @@ pub enum IrInstr {
         key: IrValue,
         val: IrValue,
     },
+    MapRemove {
+        map: String,
+        val_ty: MapValType,
+        key: IrValue,
+    },
     MapGet {
         map: String,
         val_ty: MapValType,
@@ -758,6 +763,19 @@ impl<'a, 'src> Lowerer<'a, 'src> {
                     val_ty,
                     key: key_val,
                     val: val_val,
+                });
+            }
+
+            StmtKind::MapRemove { map, key, .. } => {
+                let val_ty = match self.lookup_var(map).map(|v| v.ty) {
+                    Some(Type::MapNumber) => MapValType::Number,
+                    _ => MapValType::Text,
+                };
+                let key_val = self.lower_expr(key, out);
+                out.push(IrInstr::MapRemove {
+                    map: map.to_string(),
+                    val_ty,
+                    key: key_val,
                 });
             }
 
@@ -1406,6 +1424,9 @@ fn format_instr(instr: &IrInstr, level: usize, out: &mut String) {
             val,
         } => {
             let _ = writeln!(out, "map_set<{}> {map}[{key}] = {val}", val_ty.to_type());
+        }
+        IrInstr::MapRemove { map, val_ty, key } => {
+            let _ = writeln!(out, "map_remove<{}> {map}[{key}]", val_ty.to_type());
         }
         IrInstr::MapGet {
             map,

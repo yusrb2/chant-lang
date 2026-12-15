@@ -511,6 +511,12 @@ fn fold_block(
                 });
             }
 
+            IrInstr::MapRemove { map, val_ty, key } => {
+                let key = resolve_val(&key, const_temps, const_vars, stats);
+                const_vars.remove(&map);
+                out.push(IrInstr::MapRemove { map, val_ty, key });
+            }
+
             IrInstr::MapGet {
                 map,
                 val_ty,
@@ -1406,6 +1412,12 @@ fn dce_block(
                     key,
                     val,
                 });
+            }
+
+            IrInstr::MapRemove { map, val_ty, key } => {
+                live_vars.insert(map.clone());
+                mark_val_live(&key, live_temps, live_vars);
+                kept_rev.push(IrInstr::MapRemove { map, val_ty, key });
             }
 
             IrInstr::MapGet {
