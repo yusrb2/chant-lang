@@ -227,6 +227,20 @@ pub enum ExprKind<'src> {
     CountOf(ExprId),
     Exists(ExprId),
     NotExists(ExprId),
+    Call {
+        name: &'src str,
+        name_span: Span,
+        args: Vec<ExprId>,
+    },
+}
+
+/// Typed parameter inside a `task` definition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskParam<'src> {
+    pub name: &'src str,
+    pub name_span: Span,
+    pub ty: Type,
+    pub ty_span: Span,
 }
 
 /// Statement AST node.
@@ -302,6 +316,7 @@ pub enum StmtKind<'src> {
         expr: ExprId,
         target: &'src str,
         target_span: Span,
+        allow_any_type: bool,
     },
     If {
         cond: ExprId,
@@ -375,11 +390,26 @@ pub enum StmtKind<'src> {
     Task {
         name: &'src str,
         name_span: Span,
+        params: Vec<TaskParam<'src>>,
+        return_ty: Option<Type>,
+        return_span: Option<Span>,
         body: Vec<StmtId>,
     },
     Do {
         name: &'src str,
         name_span: Span,
+    },
+    Call {
+        name: &'src str,
+        name_span: Span,
+        args: Vec<ExprId>,
+    },
+    Return {
+        value: Option<ExprId>,
+    },
+    Import {
+        path: &'src str,
+        path_span: Span,
     },
     MapSet {
         map: &'src str,

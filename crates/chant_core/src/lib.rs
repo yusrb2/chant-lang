@@ -4,12 +4,14 @@ pub mod diagnostics;
 pub mod ir;
 pub mod ir_opt;
 pub mod lexer;
+pub mod loader;
 pub mod parser;
 pub mod span;
 
 use crate::checker::CheckedProgram;
 use crate::diagnostics::Diagnostic;
 use crate::ir::IrProgram;
+pub use loader::{compile_loaded, load_sources, FileDiagnostic, LoadedFile, LoadedSources};
 
 /// Runs the full Chant frontend pipeline (`lex -> parse -> check`).
 pub fn compile_frontend<'src>(source: &'src str) -> Result<CheckedProgram<'src>, Vec<Diagnostic>> {
@@ -702,5 +704,129 @@ get fields[\"u\"] or \"anon\" into [u]
 run exec [\"echo\", [u]] or stop \"fail\"
 ";
         assert!(compile_frontend(safe_exec).is_ok());
+    }
+
+    #[test]
+    fn enforces_parameterized_tasks_return_types_and_taint() {
+        let valid = r#"
+task add(a is NUMBER, b is NUMBER) -> NUMBER:
+    return a + b
+
+task log_msg(level is TEXT, msg is TEXT):
+    show "[level]: [msg]"
+
+task ping:
+    show "pong"
+
+calc sum = add(10, 20)
+call log_msg("INFO", "Ready")
+ping
+"#;
+        let checked = compile_frontend(valid).expect("valid parameterized tasks must pass");
+        assert!(checked
+            .symbols
+            .iter()
+            .any(|s| s.name == "sum" && s.ty == ast::Type::Number));
+
+        // Argument type mismatch -> E001
+        let bad_arg_ty = r#"
+task add(a is NUMBER, b is NUMBER) -> NUMBER:
+    return a + b
+calc x = add("ten", 20)
+"#;
+        assert!(compile_frontend(bad_arg_ty)
+            .unwrap_err()
+            .iter()
+            .any(|d| d.code == "E001"));
+
+        // Missing return on branch -> E001
+        let missing_ret = r#"
+task classify(n is NUMBER) -> TEXT:
+    if n > 0:
+        return "pos"
+calc c = classify(5)
+"#;
+        assert!(compile_frontend(missing_ret)
+            .unwrap_err()
+            .iter()
+            .any(|d| d.code == "E001"));
+
+        // Taint propagates through task return into shell sink -> E006
+        let taint_ret = r#"
+task wrap(s is TEXT) -> TEXT:
+    return "cmd-" + s
+arg 1 into u or stop "missing"
+calc wrapped = wrap(u)
+run "echo [wrapped]" or stop "fail"
+"#;
+        assert!(compile_frontend(taint_ret)
+            .unwrap_err()
+            .iter()
+            .any(|d| d.code == "E006"));
+
+        // Taint passed into task parameter that reaches shell sink -> E006
+        let taint_sink_param = r#"
+task dangerous(x is TEXT):
+    run "echo [x]" or stop "fail"
+arg 1 into u or stop "missing"
+call dangerous(u)
+"#;
+        assert!(compile_frontend(taint_sink_param)
+            .unwrap_err()
+            .iter()
+            .any(|d| d.code == "E006"));
+
+        // Safe untainted call to same task or tainted call to run exec task -> OK
+        let safe_sink_param = r#"
+task dangerous(x is TEXT):
+    run "echo [x]" or stop "fail"
+task safe_proc(x is TEXT):
+    run exec ["echo", x] or stop "fail"
+arg 1 into u or stop "missing"
+call dangerous("constant")
+call safe_proc(u)
+"#;
+        assert!(compile_frontend(safe_sink_param).is_ok());
+    }
+
+    #[test]
+    fn resolves_imports_deduplicates_diamonds_and_detects_cycles() {
+        let dir = std::env::temp_dir().join(format!("chant_import_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+
+        let base_p = dir.join("base.chs");
+        let mid_p = dir.join("mid.chs");
+        let main_p = dir.join("main.chs");
+
+        std::fs::write(
+            &base_p,
+            "calc BASE_OFFSET = 100\ntask with_offset(n is NUMBER) -> NUMBER:\n    return n + BASE_OFFSET\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &mid_p,
+            "import \"base.chs\"\ntask double_offset(n is NUMBER) -> NUMBER:\n    return with_offset(n) * 2\n",
+        )
+        .unwrap();
+        let main_src = "import \"base.chs\"\nimport \"mid.chs\"\ncalc ans = double_offset(5)\nshow \"[ans]\"\n".to_string();
+        std::fs::write(&main_p, &main_src).unwrap();
+
+        let loaded = load_sources(main_src, Some(&main_p)).expect("diamond import should load");
+        assert_eq!(loaded.files.len(), 3, "base.chs must be deduplicated");
+        let checked = compile_loaded(&loaded).expect("merged program should type-check");
+        let ir = compile_to_ir(&checked);
+        assert_eq!(ir.tasks.len(), 2);
+
+        // Circular import A -> B -> A -> E011
+        let cyc_a = dir.join("cyc_a.chs");
+        let cyc_b = dir.join("cyc_b.chs");
+        std::fs::write(&cyc_a, "import \"cyc_b.chs\"\n").unwrap();
+        std::fs::write(&cyc_b, "import \"cyc_a.chs\"\n").unwrap();
+        let cyc_err = load_sources("import \"cyc_b.chs\"\n".to_string(), Some(&cyc_a))
+            .expect_err("circular import must fail");
+        assert!(cyc_err.iter().any(|fd| fd.diag.code == "E011"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

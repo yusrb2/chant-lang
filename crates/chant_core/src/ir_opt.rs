@@ -36,10 +36,33 @@ pub fn optimize_ir(program: &mut IrProgram) {
     for _ in 0..8 {
         let mut stats = OptStats::default();
 
+        let mut main_const_temps = HashMap::new();
+        let mut main_const_vars = HashMap::new();
+        let mut main_not_origins = HashMap::new();
+        let mut folded_main = Vec::with_capacity(program.main.len());
+        fold_block(
+            std::mem::take(&mut program.main),
+            &mut main_const_temps,
+            &mut main_const_vars,
+            &mut main_not_origins,
+            &mut folded_main,
+            &mut stats,
+        );
+
+        let mut task_free_vars = HashSet::new();
         for task in &mut program.tasks {
-            optimize_task(task, &mut stats);
+            let free = optimize_task(task, &main_const_vars, &mut stats);
+            task_free_vars.extend(free);
         }
-        optimize_main(&mut program.main, &mut stats);
+
+        let mut main_live_temps = HashSet::new();
+        let mut main_live_vars = task_free_vars;
+        program.main = dce_block(
+            folded_main,
+            &mut main_live_temps,
+            &mut main_live_vars,
+            &mut stats.eliminated,
+        );
 
         program.folded_constants += stats.folded;
         program.eliminated_instrs += stats.eliminated;
@@ -50,9 +73,16 @@ pub fn optimize_ir(program: &mut IrProgram) {
     }
 }
 
-fn optimize_task(task: &mut IrTask, stats: &mut OptStats) {
+fn optimize_task(
+    task: &mut IrTask,
+    global_consts: &HashMap<String, ConstInfo>,
+    stats: &mut OptStats,
+) -> HashSet<String> {
     let mut const_temps = HashMap::new();
-    let mut const_vars = HashMap::new();
+    let mut const_vars = global_consts.clone();
+    for (p_name, _) in &task.params {
+        const_vars.remove(p_name);
+    }
     let mut not_origins = HashMap::new();
     let mut folded_body = Vec::with_capacity(task.body.len());
     fold_block(
@@ -66,29 +96,10 @@ fn optimize_task(task: &mut IrTask, stats: &mut OptStats) {
     let mut live_temps = HashSet::new();
     let mut live_vars = HashSet::new();
     task.body = dce_block(folded_body, &mut live_temps, &mut live_vars, &mut stats.eliminated);
-}
-
-fn optimize_main(main: &mut Vec<IrInstr>, stats: &mut OptStats) {
-    let mut const_temps = HashMap::new();
-    let mut const_vars = HashMap::new();
-    let mut not_origins = HashMap::new();
-    let mut folded_main = Vec::with_capacity(main.len());
-    fold_block(
-        std::mem::take(main),
-        &mut const_temps,
-        &mut const_vars,
-        &mut not_origins,
-        &mut folded_main,
-        stats,
-    );
-    let mut live_temps = HashSet::new();
-    let mut live_vars = HashSet::new();
-    *main = dce_block(
-        folded_main,
-        &mut live_temps,
-        &mut live_vars,
-        &mut stats.eliminated,
-    );
+    for (p_name, _) in &task.params {
+        live_vars.remove(p_name);
+    }
+    live_vars
 }
 
 fn resolve_val(
@@ -570,7 +581,20 @@ fn fold_block(
                 });
             }
 
-            other @ (IrInstr::Break | IrInstr::Continue | IrInstr::CallTask { .. }) => {
+            IrInstr::CallTask { name, args } => {
+                let args = args
+                    .into_iter()
+                    .map(|a| resolve_val(&a, const_temps, const_vars, stats))
+                    .collect();
+                out.push(IrInstr::CallTask { name, args });
+            }
+
+            IrInstr::Return { val, ty } => {
+                let val = val.map(|v| resolve_val(&v, const_temps, const_vars, stats));
+                out.push(IrInstr::Return { val, ty });
+            }
+
+            other @ (IrInstr::Break | IrInstr::Continue) => {
                 out.push(other);
             }
         }
@@ -755,6 +779,14 @@ fn fold_op(
             IrOp::NotExists(resolve_val(&val, const_temps, const_vars, stats)),
             false,
         ),
+
+        IrOp::Call { name, args } => {
+            let args = args
+                .into_iter()
+                .map(|a| resolve_val(&a, const_temps, const_vars, stats))
+                .collect();
+            (IrOp::Call { name, args }, false)
+        }
     }
 }
 
@@ -1020,6 +1052,11 @@ fn mark_op_live(op: &IrOp, live_temps: &mut HashSet<u32>, live_vars: &mut HashSe
                 mark_val_live(item, live_temps, live_vars);
             }
         }
+        IrOp::Call { args, .. } => {
+            for arg in args {
+                mark_val_live(arg, live_temps, live_vars);
+            }
+        }
     }
 }
 
@@ -1057,7 +1094,7 @@ fn dce_block(
     for instr in instrs.into_iter().rev() {
         match instr {
             IrInstr::AssignTemp { dst, ty, op } => {
-                if !live_temps.contains(&dst) {
+                if !live_temps.contains(&dst) && !matches!(op, IrOp::Call { .. }) {
                     *eliminated += 1;
                     continue;
                 }
@@ -1462,7 +1499,21 @@ fn dce_block(
                 });
             }
 
-            other @ (IrInstr::Break | IrInstr::Continue | IrInstr::CallTask { .. }) => {
+            IrInstr::CallTask { name, args } => {
+                for a in &args {
+                    mark_val_live(a, live_temps, live_vars);
+                }
+                kept_rev.push(IrInstr::CallTask { name, args });
+            }
+
+            IrInstr::Return { val, ty } => {
+                if let Some(ref v) = val {
+                    mark_val_live(v, live_temps, live_vars);
+                }
+                kept_rev.push(IrInstr::Return { val, ty });
+            }
+
+            other @ (IrInstr::Break | IrInstr::Continue) => {
                 kept_rev.push(other);
             }
         }

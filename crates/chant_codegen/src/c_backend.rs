@@ -40,6 +40,7 @@ struct UsageFlags {
     uses_fmt_num_list: bool,
     uses_fmt_flag_list: bool,
     uses_text_copy: bool,
+    uses_text_return: bool,
     uses_text_map: bool,
     uses_text_map_clear: bool,
     uses_num_map: bool,
@@ -71,10 +72,14 @@ impl UsageFlags {
             || self.uses_exec_list
             || self.uses_text_map
             || self.uses_num_map
+            || self.uses_text_return
     }
 
     fn needs_strdup(&self) -> bool {
-        self.uses_text_list || self.uses_text_map || self.uses_num_map
+        self.uses_text_list
+            || self.uses_text_map
+            || self.uses_num_map
+            || self.uses_text_return
     }
 }
 
@@ -136,7 +141,7 @@ fn collect_temp_uses_op(op: &IrOp, counts: &mut HashMap<u32, usize>, exec_only: 
                 }
             }
         }
-        IrOp::MakeList { items, .. } => {
+        IrOp::MakeList { items, .. } | IrOp::Call { args: items, .. } => {
             for it in items {
                 collect_temp_uses_val(it, counts, exec_only, false);
             }
@@ -235,7 +240,15 @@ fn collect_temp_uses_block(instrs: &[IrInstr], counts: &mut HashMap<u32, usize>,
                 collect_temp_uses_val(index, counts, exec_only, false);
                 collect_temp_uses_guard(guard, counts, exec_only);
             }
-            IrInstr::Break | IrInstr::Continue | IrInstr::CallTask { .. } => {}
+            IrInstr::CallTask { args, .. } => {
+                for a in args {
+                    collect_temp_uses_val(a, counts, exec_only, false);
+                }
+            }
+            IrInstr::Return { val: Some(v), .. } => {
+                collect_temp_uses_val(v, counts, exec_only, false);
+            }
+            IrInstr::Break | IrInstr::Continue | IrInstr::Return { val: None, .. } => {}
         }
     }
 }
@@ -425,6 +438,11 @@ fn analyze_block_usage(instrs: &[IrInstr], inline_exec_lists: &HashSet<u32>, u: 
                         MapValType::Text => u.uses_text_map = true,
                         MapValType::Number => u.uses_num_map = true,
                     },
+                    IrOp::Call { args, .. } => {
+                        for a in args {
+                            check_ir_val_args(a, u);
+                        }
+                    }
                 }
             }
             IrInstr::DeclVar { ty, val, .. } => {
@@ -593,7 +611,15 @@ fn analyze_block_usage(instrs: &[IrInstr], inline_exec_lists: &HashSet<u32>, u: 
                 check_ir_val_args(source, u);
                 check_ir_guard(guard, inline_exec_lists, u);
             }
-            IrInstr::Break | IrInstr::Continue | IrInstr::CallTask { .. } => {}
+            IrInstr::CallTask { args, .. } => {
+                for a in args {
+                    check_ir_val_args(a, u);
+                }
+            }
+            IrInstr::Return { val: Some(v), .. } => {
+                check_ir_val_args(v, u);
+            }
+            IrInstr::Break | IrInstr::Continue | IrInstr::Return { val: None, .. } => {}
         }
     }
 }
@@ -601,6 +627,15 @@ fn analyze_block_usage(instrs: &[IrInstr], inline_exec_lists: &HashSet<u32>, u: 
 fn analyze_usage(ir: &IrProgram, inline_exec_lists: &HashSet<u32>) -> UsageFlags {
     let mut u = UsageFlags::default();
     for task in &ir.tasks {
+        if task.return_ty == Some(Type::Text) {
+            u.uses_text_return = true;
+        }
+        if let Some(rt) = task.return_ty {
+            mark_list_type(rt, &mut u);
+        }
+        for (_, pt) in &task.params {
+            mark_list_type(*pt, &mut u);
+        }
         analyze_block_usage(&task.body, inline_exec_lists, &mut u);
     }
     analyze_block_usage(&ir.main, inline_exec_lists, &mut u);
@@ -618,8 +653,141 @@ struct CEmitter {
     deferred_interp: HashMap<u32, Vec<IrInterpPart>>,
     out: String,
     declared_vars: Vec<HashMap<String, (String, Type)>>,
+    global_vars: HashSet<String>,
     temp_types: HashMap<u32, Type>,
     tmp_counter: usize,
+}
+
+fn collect_vars_in_val(val: &IrValue, out: &mut HashSet<String>) {
+    if let IrValue::Var(v) = val {
+        out.insert(v.clone());
+    }
+}
+
+fn collect_vars_in_block(instrs: &[IrInstr], out: &mut HashSet<String>) {
+    for instr in instrs {
+        match instr {
+            IrInstr::AssignTemp { op, .. } => match op {
+                IrOp::Value(v)
+                | IrOp::Unary { val: v, .. }
+                | IrOp::IsEmpty { val: v, .. }
+                | IrOp::IsNotEmpty { val: v, .. }
+                | IrOp::CountOf { val: v, .. }
+                | IrOp::Exists(v)
+                | IrOp::NotExists(v) => collect_vars_in_val(v, out),
+                IrOp::Binary { lhs, rhs, .. } => {
+                    collect_vars_in_val(lhs, out);
+                    collect_vars_in_val(rhs, out);
+                }
+                IrOp::Interpolate { parts } => {
+                    for p in parts {
+                        if let IrInterpPart::Val { val, .. } = p {
+                            collect_vars_in_val(val, out);
+                        }
+                    }
+                }
+                IrOp::MakeList { items, .. } | IrOp::Call { args: items, .. } => {
+                    for it in items {
+                        collect_vars_in_val(it, out);
+                    }
+                }
+                IrOp::MakeMap(_) => {}
+            },
+            IrInstr::DeclVar { val, .. } => collect_vars_in_val(val, out),
+            IrInstr::AssignVar { val: Some(v), .. } | IrInstr::Return { val: Some(v), .. } => {
+                collect_vars_in_val(v, out);
+            }
+            IrInstr::Show { val, .. } | IrInstr::Stop { message: val } => {
+                collect_vars_in_val(val, out);
+            }
+            IrInstr::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                collect_vars_in_val(cond, out);
+                collect_vars_in_block(then_body, out);
+                collect_vars_in_block(else_body, out);
+            }
+            IrInstr::Each { list, body, .. } => {
+                collect_vars_in_val(list, out);
+                collect_vars_in_block(body, out);
+            }
+            IrInstr::EachMap { map, body, .. } => {
+                out.insert(map.clone());
+                collect_vars_in_block(body, out);
+            }
+            IrInstr::ListAdd { list, val, .. } | IrInstr::ListRemove { list, val, .. } => {
+                out.insert(list.clone());
+                collect_vars_in_val(val, out);
+            }
+            IrInstr::MapSet {
+                map, key, val, ..
+            } => {
+                out.insert(map.clone());
+                collect_vars_in_val(key, out);
+                collect_vars_in_val(val, out);
+            }
+            IrInstr::MapGet {
+                map,
+                key,
+                default_val,
+                guard,
+                ..
+            } => {
+                out.insert(map.clone());
+                collect_vars_in_val(key, out);
+                if let Some(d) = default_val {
+                    collect_vars_in_val(d, out);
+                }
+                if let Some(IrGuard::Block(b)) = guard {
+                    collect_vars_in_block(b, out);
+                }
+            }
+            IrInstr::CallTask { args, .. } => {
+                for a in args {
+                    collect_vars_in_val(a, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn find_shared_globals(ir: &IrProgram) -> Vec<(String, Type)> {
+    if ir.tasks.is_empty() {
+        return Vec::new();
+    }
+    let mut task_refs = HashSet::new();
+    for t in &ir.tasks {
+        let mut refs = HashSet::new();
+        collect_vars_in_block(&t.body, &mut refs);
+        for (p, _) in &t.params {
+            refs.remove(p);
+        }
+        for instr in &t.body {
+            if let IrInstr::DeclVar { name, .. } = instr {
+                refs.remove(name);
+            }
+        }
+        task_refs.extend(refs);
+    }
+    let mut globals = Vec::new();
+    let mut seen = HashSet::new();
+    for instr in &ir.main {
+        if let IrInstr::DeclVar {
+            name,
+            ty,
+            mutable: false,
+            ..
+        } = instr
+        {
+            if task_refs.contains(name) && seen.insert(name.clone()) {
+                globals.push((name.clone(), *ty));
+            }
+        }
+    }
+    globals
 }
 
 /// Compiles a validated Chant AST via optimized IR into minimal dependency-free C99 source.
@@ -633,6 +801,7 @@ pub fn emit_c_from_ir(ir: &IrProgram) -> String {
     let inline_exec_lists = find_inline_exec_lists(ir);
     let inline_show_interp = find_inline_show_interps(ir);
     let usage = analyze_usage(ir, &inline_exec_lists);
+    let shared_globals = find_shared_globals(ir);
     let mut emitter = CEmitter {
         usage,
         inline_exec_lists,
@@ -641,14 +810,52 @@ pub fn emit_c_from_ir(ir: &IrProgram) -> String {
         deferred_interp: HashMap::new(),
         out: String::with_capacity(2048),
         declared_vars: vec![HashMap::new()],
+        global_vars: HashSet::new(),
         temp_types: HashMap::new(),
         tmp_counter: 0,
     };
 
     emitter.emit_prelude();
 
+    for (g_name, g_ty) in &shared_globals {
+        let c_name = format!("v_{g_name}");
+        emitter.declared_vars[0].insert(g_name.clone(), (c_name.clone(), *g_ty));
+        emitter.global_vars.insert(g_name.clone());
+        match g_ty {
+            Type::Text => {
+                let _ = writeln!(emitter.out, "CHANT_UNUSED static char {c_name}[1024] = \"\";");
+            }
+            Type::Number => {
+                let _ = writeln!(emitter.out, "CHANT_UNUSED static double {c_name} = 0.0;");
+            }
+            Type::Flag => {
+                let _ = writeln!(emitter.out, "CHANT_UNUSED static bool {c_name} = false;");
+            }
+            Type::List(elem_opt) => {
+                let c_ty = c_list_type(elem_opt.unwrap_or(ElemType::Text));
+                let _ = writeln!(emitter.out, "CHANT_UNUSED static {c_ty} {c_name} = NULL;");
+            }
+            Type::MapText => {
+                let _ = writeln!(
+                    emitter.out,
+                    "CHANT_UNUSED static ChantTextMap {c_name} = NULL;"
+                );
+            }
+            Type::MapNumber => {
+                let _ = writeln!(
+                    emitter.out,
+                    "CHANT_UNUSED static ChantNumMap {c_name} = NULL;"
+                );
+            }
+        }
+    }
+    if !shared_globals.is_empty() {
+        emitter.out.push('\n');
+    }
+
     for task in &ir.tasks {
-        let _ = writeln!(emitter.out, "static void chant_task_{}(void);", task.name);
+        let sig = c_task_signature(task);
+        let _ = writeln!(emitter.out, "static {sig};");
     }
     if !ir.tasks.is_empty() {
         emitter.out.push('\n');
@@ -678,8 +885,14 @@ pub fn emit_c_from_ir(ir: &IrProgram) -> String {
 
 impl CEmitter {
     fn emit_task(&mut self, task: &IrTask) {
-        let _ = writeln!(self.out, "static void chant_task_{}(void) {{", task.name);
+        let sig = c_task_signature(task);
+        let _ = writeln!(self.out, "static {sig} {{");
         self.push_scope();
+        for (p_name, p_ty) in &task.params {
+            let c_name = self.declare_c_var(p_name, *p_ty);
+            self.indent(1);
+            let _ = writeln!(self.out, "(void){c_name};");
+        }
         self.emit_block(&task.body, 1);
         self.pop_scope();
         self.out.push_str("}\n\n");
@@ -1743,45 +1956,63 @@ CHANT_UNUSED static int chant_num_map_get(ChantNumMap m, const char *k, double *
             }
 
             IrInstr::DeclVar { name, ty, val, .. } => {
-                let c_name = self.declare_c_var(name, *ty);
+                let is_hoisted_global =
+                    self.declared_vars.len() == 1 && self.global_vars.contains(name);
+                let c_name = if is_hoisted_global {
+                    format!("v_{name}")
+                } else {
+                    self.declare_c_var(name, *ty)
+                };
                 let val_c = self.val_to_c(val);
-                match ty {
-                    Type::Text => {
-                        self.indent(level);
-                        let _ = writeln!(self.out, "CHANT_UNUSED char {c_name}[1024] = \"\";");
-                        self.indent(level);
+                if is_hoisted_global {
+                    self.indent(level);
+                    if *ty == Type::Text {
                         let _ = writeln!(
                             self.out,
                             "chant_copy_text({c_name}, sizeof({c_name}), {val_c});"
                         );
+                    } else {
+                        let _ = writeln!(self.out, "{c_name} = {val_c};");
                     }
-                    Type::Number => {
-                        self.indent(level);
-                        let _ = writeln!(self.out, "CHANT_UNUSED double {c_name} = {val_c};");
-                    }
-                    Type::Flag => {
-                        self.indent(level);
-                        let _ = writeln!(self.out, "CHANT_UNUSED bool {c_name} = {val_c};");
-                    }
-                    Type::List(elem_opt) => {
-                        let elem = elem_opt.unwrap_or(ElemType::Text);
-                        let c_ty = c_list_type(elem);
-                        self.indent(level);
-                        let _ = writeln!(self.out, "CHANT_UNUSED {c_ty} {c_name} = {val_c};");
-                    }
-                    Type::MapText => {
-                        self.indent(level);
-                        let _ = writeln!(
-                            self.out,
-                            "CHANT_UNUSED ChantTextMap {c_name} = {val_c};"
-                        );
-                    }
-                    Type::MapNumber => {
-                        self.indent(level);
-                        let _ = writeln!(
-                            self.out,
-                            "CHANT_UNUSED ChantNumMap {c_name} = {val_c};"
-                        );
+                } else {
+                    match ty {
+                        Type::Text => {
+                            self.indent(level);
+                            let _ = writeln!(self.out, "CHANT_UNUSED char {c_name}[1024] = \"\";");
+                            self.indent(level);
+                            let _ = writeln!(
+                                self.out,
+                                "chant_copy_text({c_name}, sizeof({c_name}), {val_c});"
+                            );
+                        }
+                        Type::Number => {
+                            self.indent(level);
+                            let _ = writeln!(self.out, "CHANT_UNUSED double {c_name} = {val_c};");
+                        }
+                        Type::Flag => {
+                            self.indent(level);
+                            let _ = writeln!(self.out, "CHANT_UNUSED bool {c_name} = {val_c};");
+                        }
+                        Type::List(elem_opt) => {
+                            let elem = elem_opt.unwrap_or(ElemType::Text);
+                            let c_ty = c_list_type(elem);
+                            self.indent(level);
+                            let _ = writeln!(self.out, "CHANT_UNUSED {c_ty} {c_name} = {val_c};");
+                        }
+                        Type::MapText => {
+                            self.indent(level);
+                            let _ = writeln!(
+                                self.out,
+                                "CHANT_UNUSED ChantTextMap {c_name} = {val_c};"
+                            );
+                        }
+                        Type::MapNumber => {
+                            self.indent(level);
+                            let _ = writeln!(
+                                self.out,
+                                "CHANT_UNUSED ChantNumMap {c_name} = {val_c};"
+                            );
+                        }
                     }
                 }
             }
@@ -1974,9 +2205,24 @@ CHANT_UNUSED static int chant_num_map_get(ChantNumMap m, const char *k, double *
                 self.out.push_str("continue;\n");
             }
 
-            IrInstr::CallTask { name } => {
+            IrInstr::CallTask { name, args } => {
+                let args_c: Vec<String> = args.iter().map(|a| self.val_to_c(a)).collect();
                 self.indent(level);
-                let _ = writeln!(self.out, "chant_task_{name}();");
+                let _ = writeln!(self.out, "chant_task_{name}({});", args_c.join(", "));
+            }
+
+            IrInstr::Return { val, ty } => {
+                self.indent(level);
+                if let Some(v) = val {
+                    let v_c = self.val_to_c(v);
+                    if *ty == Some(Type::Text) {
+                        let _ = writeln!(self.out, "return chant_arena_strdup({v_c});");
+                    } else {
+                        let _ = writeln!(self.out, "return {v_c};");
+                    }
+                } else {
+                    self.out.push_str("return;\n");
+                }
             }
 
             IrInstr::ListAdd { list, elem_ty, val } => {
@@ -2392,6 +2638,10 @@ CHANT_UNUSED static int chant_num_map_get(ChantNumMap m, const char *k, double *
             }
             IrOp::MakeMap(MapValType::Text) => "chant_text_map_new()".to_string(),
             IrOp::MakeMap(MapValType::Number) => "chant_num_map_new()".to_string(),
+            IrOp::Call { name, args } => {
+                let args_c: Vec<String> = args.iter().map(|a| self.val_to_c(a)).collect();
+                format!("chant_task_{name}({})", args_c.join(", "))
+            }
             IrOp::Interpolate { .. } | IrOp::MakeList { .. } => unreachable!(),
         };
 
@@ -2536,6 +2786,34 @@ CHANT_UNUSED static int chant_num_map_get(ChantNumMap m, const char *k, double *
             }
         }
     }
+}
+
+fn c_value_type(ty: Type) -> &'static str {
+    match ty {
+        Type::Text => "const char *",
+        Type::Number => "double",
+        Type::Flag => "bool",
+        Type::List(et) => c_list_type(et.unwrap_or(ElemType::Text)),
+        Type::MapText => "ChantTextMap",
+        Type::MapNumber => "ChantNumMap",
+    }
+}
+
+fn c_task_signature(task: &IrTask) -> String {
+    let ret = match task.return_ty {
+        Some(rt) => c_value_type(rt),
+        None => "void",
+    };
+    let params = if task.params.is_empty() {
+        "void".to_string()
+    } else {
+        task.params
+            .iter()
+            .map(|(n, ty)| format!("{} v_{n}", c_value_type(*ty)))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    format!("{ret} chant_task_{}({params})", task.name)
 }
 
 fn c_list_type(elem: ElemType) -> &'static str {

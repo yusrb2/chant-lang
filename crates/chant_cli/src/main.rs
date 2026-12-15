@@ -14,9 +14,8 @@ use chant_core::ast::{
     AssignOp, BinOp, ExprId, ExprKind, Guard, MapValType, ReadMode, StmtId, StmtKind, UnaryOp,
 };
 use chant_core::checker::CheckedProgram;
-use chant_core::compile_frontend;
 use chant_core::lexer::{self, InterpPart};
-use chant_core::parser;
+use chant_core::{compile_loaded, load_sources, parser, LoadedSources};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -124,6 +123,34 @@ if [tasks] is not empty and [ready] is true:
     0
 }
 
+fn load_and_check(
+    source: String,
+    display_name: &str,
+    entry_path: Option<&Path>,
+) -> Result<(&'static LoadedSources, CheckedProgram<'static>), i32> {
+    let loaded = match load_sources(source, entry_path) {
+        Ok(l) => l,
+        Err(file_diags) => {
+            for fd in &file_diags {
+                eprintln!("{}", fd.render());
+            }
+            eprintln!("Found {} error(s) in `{display_name}`.", file_diags.len());
+            return Err(1);
+        }
+    };
+    let leaked: &'static LoadedSources = Box::leak(Box::new(loaded));
+    match compile_loaded(leaked) {
+        Ok(checked) => Ok((leaked, checked)),
+        Err(file_diags) => {
+            for fd in &file_diags {
+                eprintln!("{}", fd.render());
+            }
+            eprintln!("Found {} error(s) in `{display_name}`.", file_diags.len());
+            Err(1)
+        }
+    }
+}
+
 fn read_and_check(path: &str) -> Result<(String, CheckedProgram<'static>), i32> {
     let source = match fs::read_to_string(path) {
         Ok(s) => s,
@@ -132,18 +159,8 @@ fn read_and_check(path: &str) -> Result<(String, CheckedProgram<'static>), i32> 
             return Err(1);
         }
     };
-    // Leak the single CLI source buffer for 'static zero-copy AST lifetime in the short-lived CLI process.
-    let leaked: &'static str = Box::leak(source.clone().into_boxed_str());
-    match compile_frontend(leaked) {
-        Ok(checked) => Ok((source, checked)),
-        Err(diags) => {
-            for d in &diags {
-                eprintln!("{}", d.render(&source, path));
-            }
-            eprintln!("Found {} error(s) in `{path}`.", diags.len());
-            Err(1)
-        }
-    }
+    let (_, checked) = load_and_check(source.clone(), path, Some(Path::new(path)))?;
+    Ok((source, checked))
 }
 
 fn cmd_check(args: &[String]) -> i32 {
@@ -419,19 +436,38 @@ fn compile_to_native_static(
     ))
 }
 
+#[cfg(test)]
 fn fnv1a_64_chant(source: &str) -> u64 {
+    let loaded = LoadedSources {
+        files: vec![chant_core::LoadedFile {
+            path: PathBuf::from("<input>"),
+            source: source.to_string(),
+        }],
+    };
+    fnv1a_64_loaded(&loaded)
+}
+
+fn fnv1a_64_loaded(loaded: &LoadedSources) -> u64 {
     const OFFSET: u64 = 0xcbf29ce484222325;
-    const PRIME: u64 = 0x100000001b3;
+    const PRIME: u64 = 0x00000100000001b3;
     let mut hash = OFFSET;
     for &b in VERSION.as_bytes() {
         hash ^= b as u64;
         hash = hash.wrapping_mul(PRIME);
     }
-    hash ^= 0u64;
-    hash = hash.wrapping_mul(PRIME);
-    for &b in source.as_bytes() {
-        hash ^= b as u64;
+    for file in &loaded.files {
+        hash ^= 0xffu64;
         hash = hash.wrapping_mul(PRIME);
+        for &b in file.path.to_string_lossy().as_bytes() {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(PRIME);
+        }
+        hash ^= 0u64;
+        hash = hash.wrapping_mul(PRIME);
+        for &b in file.source.as_bytes() {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(PRIME);
+        }
     }
     hash
 }
@@ -495,7 +531,15 @@ fn cmd_run(args: &[String]) -> i32 {
         }
     };
 
-    execute_chant_source(&source, path, dry_run, no_cache, verbose, &script_args)
+    execute_chant_source(
+        &source,
+        path,
+        Some(Path::new(path)),
+        dry_run,
+        no_cache,
+        verbose,
+        &script_args,
+    )
 }
 
 fn cmd_eval(args: &[String]) -> i32 {
@@ -536,7 +580,15 @@ fn cmd_eval(args: &[String]) -> i32 {
     };
 
     let normalized = normalize_eval_snippet(raw);
-    execute_chant_source(&normalized, "<eval>", dry_run, no_cache, verbose, &script_args)
+    execute_chant_source(
+        &normalized,
+        "<eval>",
+        None,
+        dry_run,
+        no_cache,
+        verbose,
+        &script_args,
+    )
 }
 
 fn normalize_eval_snippet(raw: &str) -> String {
@@ -578,37 +630,22 @@ fn normalize_eval_snippet(raw: &str) -> String {
 fn execute_chant_source(
     source: &str,
     display_name: &str,
+    entry_path: Option<&Path>,
     dry_run: bool,
     no_cache: bool,
     verbose: bool,
     script_args: &[&str],
 ) -> i32 {
     if dry_run {
-        let leaked: &'static str = Box::leak(source.to_string().into_boxed_str());
-        let checked = match compile_frontend(leaked) {
-            Ok(c) => c,
-            Err(diags) => {
-                for d in &diags {
-                    eprintln!("{}", d.render(source, display_name));
-                }
-                eprintln!("Found {} error(s) in `{display_name}`.", diags.len());
-                return 1;
-            }
+        let Ok((_, checked)) = load_and_check(source.to_string(), display_name, entry_path) else {
+            return 1;
         };
         return simulate_dry_run(&checked, script_args);
     }
 
     if no_cache {
-        let leaked: &'static str = Box::leak(source.to_string().into_boxed_str());
-        let checked = match compile_frontend(leaked) {
-            Ok(c) => c,
-            Err(diags) => {
-                for d in &diags {
-                    eprintln!("{}", d.render(source, display_name));
-                }
-                eprintln!("Found {} error(s) in `{display_name}`.", diags.len());
-                return 1;
-            }
+        let Ok((_, checked)) = load_and_check(source.to_string(), display_name, entry_path) else {
+            return 1;
         };
         let t0 = Instant::now();
         let pid = process::id();
@@ -639,7 +676,18 @@ fn execute_chant_source(
         };
     }
 
-    let hash = fnv1a_64_chant(source);
+    let loaded = match load_sources(source.to_string(), entry_path) {
+        Ok(l) => l,
+        Err(file_diags) => {
+            for fd in &file_diags {
+                eprintln!("{}", fd.render());
+            }
+            eprintln!("Found {} error(s) in `{display_name}`.", file_diags.len());
+            return 1;
+        }
+    };
+
+    let hash = fnv1a_64_loaded(&loaded);
     let cache_dir = resolve_cache_dir();
     let cached_bin = cache_dir.join(format!("bin-{hash:016x}"));
 
@@ -649,14 +697,14 @@ fn execute_chant_source(
         }
     } else {
         let t0 = Instant::now();
-        let leaked: &'static str = Box::leak(source.to_string().into_boxed_str());
-        let checked = match compile_frontend(leaked) {
+        let leaked: &'static LoadedSources = Box::leak(Box::new(loaded));
+        let checked = match compile_loaded(leaked) {
             Ok(c) => c,
-            Err(diags) => {
-                for d in &diags {
-                    eprintln!("{}", d.render(source, display_name));
+            Err(file_diags) => {
+                for fd in &file_diags {
+                    eprintln!("{}", fd.render());
                 }
-                eprintln!("Found {} error(s) in `{display_name}`.", diags.len());
+                eprintln!("Found {} error(s) in `{display_name}`.", file_diags.len());
                 return 1;
             }
         };
@@ -731,30 +779,52 @@ fn cmd_watch(args: &[String]) -> i32 {
         return 1;
     };
 
-    let Ok(initial_meta) = fs::metadata(path) else {
+    if fs::metadata(path).is_err() {
         eprintln!("Cannot watch `{path}`: file does not exist or is unreadable.");
         return 1;
-    };
+    }
 
-    let mut last_stamp: (Option<SystemTime>, u64) =
-        (initial_meta.modified().ok(), initial_meta.len());
+    let mut watched_paths = collect_watched_paths(path);
+    let mut last_stamps = snapshot_watched_files(&watched_paths);
     run_watch_action(path, auto_run, verbose);
 
     loop {
         thread::sleep(Duration::from_millis(150));
-        let Ok(meta) = fs::metadata(path) else {
+        let stamps = snapshot_watched_files(&watched_paths);
+        if stamps.is_empty() {
             // Editors often perform atomic rename saves; wait for next poll.
             continue;
-        };
-        let stamp = (meta.modified().ok(), meta.len());
-        if stamp != last_stamp {
-            last_stamp = stamp;
+        }
+        if stamps != last_stamps {
+            watched_paths = collect_watched_paths(path);
+            last_stamps = snapshot_watched_files(&watched_paths);
             print!("\x1b[2J\x1b[H");
             let _ = std::io::stdout().flush();
             println!("[chant watch] Change detected: {path}");
             run_watch_action(path, auto_run, verbose);
         }
     }
+}
+
+fn collect_watched_paths(entry_path: &str) -> Vec<PathBuf> {
+    let mut paths = vec![PathBuf::from(entry_path)];
+    if let Ok(src) = fs::read_to_string(entry_path) {
+        if let Ok(loaded) = load_sources(src, Some(Path::new(entry_path))) {
+            paths = loaded.files.into_iter().map(|f| f.path).collect();
+        }
+    }
+    paths
+}
+
+fn snapshot_watched_files(paths: &[PathBuf]) -> Vec<(PathBuf, Option<SystemTime>, u64)> {
+    let mut out = Vec::with_capacity(paths.len());
+    for p in paths {
+        let Ok(meta) = fs::metadata(p) else {
+            return Vec::new();
+        };
+        out.push((p.clone(), meta.modified().ok(), meta.len()));
+    }
+    out
 }
 
 fn run_watch_action(path: &str, auto_run: bool, verbose: bool) {
@@ -1033,16 +1103,25 @@ enum SimFlow {
     Next,
     Break,
     Continue,
+    Return(Option<SimVal>),
     Stop(String),
+}
+
+#[derive(Clone)]
+struct SimTask<'src> {
+    params: Vec<&'src str>,
+    body: Vec<StmtId>,
 }
 
 struct DryRunner<'a, 'src> {
     checked: &'a CheckedProgram<'src>,
     env: HashMap<&'src str, SimVal>,
+    global_consts: HashSet<&'src str>,
     vfs: HashMap<String, String>,
-    tasks: HashMap<&'src str, Vec<StmtId>>,
+    tasks: HashMap<&'src str, SimTask<'src>>,
     sim_args: Vec<String>,
     numeric_ask_vars: HashSet<&'src str>,
+    stopped: Option<String>,
 }
 
 fn simulate_dry_run(checked: &CheckedProgram<'_>, script_args: &[&str]) -> i32 {
@@ -1054,9 +1133,28 @@ fn simulate_dry_run(checked: &CheckedProgram<'_>, script_args: &[&str]) -> i32 {
     }
 
     let mut tasks = HashMap::new();
+    let mut global_consts = HashSet::new();
     for &id in &checked.program.root {
-        if let StmtKind::Task { name, body, .. } = &checked.program.stmt(id).kind {
-            tasks.insert(*name, body.clone());
+        match &checked.program.stmt(id).kind {
+            StmtKind::Task {
+                name, params, body, ..
+            } => {
+                tasks.insert(
+                    *name,
+                    SimTask {
+                        params: params.iter().map(|p| p.name).collect(),
+                        body: body.clone(),
+                    },
+                );
+            }
+            StmtKind::Decl {
+                mutable: false,
+                name,
+                ..
+            } => {
+                global_consts.insert(*name);
+            }
+            _ => {}
         }
     }
 
@@ -1069,10 +1167,12 @@ fn simulate_dry_run(checked: &CheckedProgram<'_>, script_args: &[&str]) -> i32 {
     let mut runner = DryRunner {
         checked,
         env: HashMap::new(),
+        global_consts,
         vfs: HashMap::new(),
         tasks,
         sim_args,
         numeric_ask_vars,
+        stopped: None,
     };
 
     println!("[DRY-RUN] Simulating execution safely (no OS mutations)");
@@ -1219,13 +1319,13 @@ impl<'a, 'src> DryRunner<'a, 'src> {
                     match self.exec_block(&body) {
                         SimFlow::Next | SimFlow::Continue => {}
                         SimFlow::Break => break,
-                        stop @ SimFlow::Stop(_) => {
+                        early @ (SimFlow::Stop(_) | SimFlow::Return(_)) => {
                             if let Some(old) = prev {
                                 self.env.insert(item, old);
                             } else {
                                 self.env.remove(item);
                             }
-                            return stop;
+                            return early;
                         }
                     }
                 }
@@ -1326,16 +1426,25 @@ impl<'a, 'src> DryRunner<'a, 'src> {
                     return self.exec_guard(guard.as_ref());
                 }
             }
-            StmtKind::Task { .. } => {}
+            StmtKind::Task { .. } | StmtKind::Import { .. } => {}
             StmtKind::Do { name, .. } => {
-                if let Some(body) = self.tasks.get(name).cloned() {
-                    let saved_env = self.env.clone();
-                    let flow = self.exec_block(&body);
-                    self.env = saved_env;
-                    if let SimFlow::Stop(_) = flow {
-                        return flow;
-                    }
+                let (_, flow) = self.invoke_sim_task(name, &[]);
+                if let SimFlow::Stop(_) = flow {
+                    return flow;
                 }
+            }
+            StmtKind::Call { name, args, .. } => {
+                let (_, flow) = self.invoke_sim_task(name, &args);
+                if let SimFlow::Stop(_) = flow {
+                    return flow;
+                }
+            }
+            StmtKind::Return { value } => {
+                let ret = value.map(|v| self.eval_expr(v));
+                if let Some(msg) = self.stopped.take() {
+                    return SimFlow::Stop(msg);
+                }
+                return SimFlow::Return(ret);
             }
             StmtKind::RunExec { args, .. } => {
                 let argv = match self.eval_expr(args) {
@@ -1447,7 +1556,41 @@ impl<'a, 'src> DryRunner<'a, 'src> {
                 }
             }
         }
+        if let Some(msg) = self.stopped.take() {
+            return SimFlow::Stop(msg);
+        }
         SimFlow::Next
+    }
+
+    fn invoke_sim_task(
+        &mut self,
+        name: &'src str,
+        args: &[ExprId],
+    ) -> (Option<SimVal>, SimFlow) {
+        let arg_vals: Vec<SimVal> = args.iter().map(|&a| self.eval_expr(a)).collect();
+        if let Some(msg) = self.stopped.take() {
+            return (None, SimFlow::Stop(msg));
+        }
+        let Some(task) = self.tasks.get(name).cloned() else {
+            return (None, SimFlow::Next);
+        };
+        let mut call_env = HashMap::new();
+        for &g in &self.global_consts {
+            if let Some(v) = self.env.get(g) {
+                call_env.insert(g, v.clone());
+            }
+        }
+        for (p_name, val) in task.params.into_iter().zip(arg_vals.into_iter()) {
+            call_env.insert(p_name, val);
+        }
+        let saved_env = std::mem::replace(&mut self.env, call_env);
+        let flow = self.exec_block(&task.body);
+        self.env = saved_env;
+        match flow {
+            SimFlow::Return(val) => (val, SimFlow::Next),
+            SimFlow::Stop(msg) => (None, SimFlow::Stop(msg)),
+            _ => (None, SimFlow::Next),
+        }
     }
 
     fn exec_guard(&mut self, guard: Option<&Guard>) -> SimFlow {
@@ -1458,7 +1601,7 @@ impl<'a, 'src> DryRunner<'a, 'src> {
         }
     }
 
-    fn eval_expr(&self, id: ExprId) -> SimVal {
+    fn eval_expr(&mut self, id: ExprId) -> SimVal {
         let expr = self.checked.program.expr(id);
         match &expr.kind {
             ExprKind::Str { parts, .. } => {
@@ -1529,11 +1672,21 @@ impl<'a, 'src> DryRunner<'a, 'src> {
                 let p = self.eval_expr(*inner).display();
                 SimVal::Flag(!self.vfs.contains_key(&p))
             }
+            ExprKind::Call { name, args, .. } => {
+                let (ret, flow) = self.invoke_sim_task(name, args);
+                if let SimFlow::Stop(msg) = flow {
+                    self.stopped = Some(msg);
+                }
+                ret.unwrap_or_else(|| SimVal::Text(String::new()))
+            }
             ExprKind::Binary { op, lhs, rhs } => {
                 let l = self.eval_expr(*lhs);
                 let r = self.eval_expr(*rhs);
                 match (op, l, r) {
                     (BinOp::Add, SimVal::Number(a), SimVal::Number(b)) => SimVal::Number(a + b),
+                    (BinOp::Add, SimVal::Text(a), SimVal::Text(b)) => {
+                        SimVal::Text(format!("{a}{b}"))
+                    }
                     (BinOp::Sub, SimVal::Number(a), SimVal::Number(b)) => SimVal::Number(a - b),
                     (BinOp::Mul, SimVal::Number(a), SimVal::Number(b)) => SimVal::Number(a * b),
                     (BinOp::Div, SimVal::Number(a), SimVal::Number(b)) => SimVal::Number(a / b),

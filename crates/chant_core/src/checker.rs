@@ -29,14 +29,25 @@ struct ExprEval {
     tainted: bool,
 }
 
+struct TaskSig<'src> {
+    name: &'src str,
+    span: Span,
+    params: Vec<(&'src str, Type, Span)>,
+    return_ty: Option<Type>,
+    returns_tainted_from_body: bool,
+    shell_sink_param_mask: u64,
+}
+
 struct Checker<'src> {
     program: Program<'src>,
     symbols: Vec<Symbol<'src>>,
     scopes: Vec<Vec<usize>>,
-    tasks: Vec<(&'src str, Span)>,
+    tasks: Vec<TaskSig<'src>>,
     expr_types: Vec<Type>,
     diags: Vec<Diagnostic>,
     loop_depth: usize,
+    current_task_return: Option<(Option<Type>, Span)>,
+    current_task_tainted_return: bool,
 }
 
 const MAX_NESTING_DEPTH: usize = 3;
@@ -53,11 +64,88 @@ pub fn check<'src>(program: Program<'src>) -> Result<CheckedProgram<'src>, Vec<D
         expr_types: vec![Type::Text; expr_len],
         diags: Vec::new(),
         loop_depth: 0,
+        current_task_return: None,
+        current_task_tainted_return: false,
     };
 
     let root_ids = checker.program.root.clone();
     checker.register_tasks(&root_ids);
-    checker.check_block(&root_ids, 0);
+
+    // Collect names declared as `mut` at top level so `calc` reassignments stay ordered.
+    let mut root_mut_names: Vec<&'src str> = Vec::new();
+    for &id in &root_ids {
+        if let StmtKind::Decl {
+            mutable: true,
+            name,
+            ..
+        } = checker.program.stmt(id).kind
+        {
+            root_mut_names.push(name);
+        }
+    }
+
+    // Pre-check pure top-level immutable constants (whose dependencies are already resolved)
+    // so `task` bodies (including imported tasks) can reference module/file constants safely.
+    let mut prechecked_consts: Vec<StmtId> = Vec::new();
+    let mut seen_imperative_targets: Vec<&'src str> = root_mut_names;
+    for &id in &root_ids {
+        match checker.program.stmt(id).kind {
+            StmtKind::Decl {
+                mutable: false,
+                name,
+                value,
+                ..
+            } if !seen_imperative_targets.contains(&name)
+                && expr_is_precheckable(&checker, value) =>
+            {
+                checker.check_stmt(id, 0);
+                prechecked_consts.push(id);
+            }
+            StmtKind::Calc {
+                expr,
+                target,
+                ..
+            } if !seen_imperative_targets.contains(&target)
+                && checker.lookup(target).is_none()
+                && expr_is_precheckable(&checker, expr) =>
+            {
+                checker.check_stmt(id, 0);
+                prechecked_consts.push(id);
+            }
+            StmtKind::Decl { name: t, .. }
+            | StmtKind::Ask { target: t, .. }
+            | StmtKind::ToNumber { target: t, .. }
+            | StmtKind::Calc { target: t, .. }
+            | StmtKind::Read { target: t, .. }
+            | StmtKind::Capture { target: t, .. }
+            | StmtKind::Arg { target: t, .. }
+            | StmtKind::Env { target: t, .. }
+            | StmtKind::MapGet { target: t, .. }
+            | StmtKind::Extract { target: t, .. } => {
+                seen_imperative_targets.push(t);
+            }
+            StmtKind::Run {
+                target: Some((t, _)),
+                ..
+            } => {
+                seen_imperative_targets.push(t);
+            }
+            _ => {}
+        }
+    }
+
+    for &id in &root_ids {
+        if matches!(checker.program.stmt(id).kind, StmtKind::Task { .. }) {
+            checker.check_stmt(id, 0);
+        }
+    }
+    for &id in &root_ids {
+        if !matches!(checker.program.stmt(id).kind, StmtKind::Task { .. })
+            && !prechecked_consts.contains(&id)
+        {
+            checker.check_stmt(id, 0);
+        }
+    }
 
     if checker.diags.is_empty() {
         Ok(CheckedProgram {
@@ -74,11 +162,15 @@ impl<'src> Checker<'src> {
     fn register_tasks(&mut self, root_ids: &[StmtId]) {
         for &id in root_ids {
             if let StmtKind::Task {
-                name, name_span, ..
+                name,
+                name_span,
+                params,
+                return_ty,
+                ..
             } = &self.program.stmt(id).kind
             {
-                if let Some((_, prev_span)) = self.tasks.iter().find(|(n, _)| n == name) {
-                    let prev_line = prev_span.line;
+                if let Some(prev) = self.tasks.iter().find(|t| t.name == *name) {
+                    let prev_line = prev.span.line;
                     self.diags.push(Diagnostic::error(
                         "E008",
                         "Duplicate Task Definition",
@@ -87,7 +179,16 @@ impl<'src> Checker<'src> {
                         *name_span,
                     ));
                 } else {
-                    self.tasks.push((name, *name_span));
+                    let sig_params: Vec<(&'src str, Type, Span)> =
+                        params.iter().map(|p| (p.name, p.ty, p.name_span)).collect();
+                    self.tasks.push(TaskSig {
+                        name,
+                        span: *name_span,
+                        params: sig_params,
+                        return_ty: *return_ty,
+                        returns_tainted_from_body: false,
+                        shell_sink_param_mask: 0,
+                    });
                 }
             }
         }
@@ -562,20 +663,26 @@ impl<'src> Checker<'src> {
                 expr,
                 target,
                 target_span,
+                allow_any_type,
             } => {
                 let eval = self.check_expr(expr);
-                if let Some(ty) = eval.ty {
-                    if ty != Type::Number {
-                        self.diags.push(Diagnostic::error(
-                            "E001",
-                            "Strict Type Lock Violation",
-                            format!("`calc` expression must evaluate to NUMBER, found {ty}."),
-                            "Use arithmetic on NUMBER values in `calc`.",
-                            self.program.expr(expr).span,
-                        ));
+                let bound_ty = if allow_any_type {
+                    eval.ty.unwrap_or(Type::Number)
+                } else {
+                    if let Some(ty) = eval.ty {
+                        if ty != Type::Number {
+                            self.diags.push(Diagnostic::error(
+                                "E001",
+                                "Strict Type Lock Violation",
+                                format!("`calc` expression must evaluate to NUMBER, found {ty}."),
+                                "Use arithmetic on NUMBER values in `calc`.",
+                                self.program.expr(expr).span,
+                            ));
+                        }
                     }
-                }
-                self.check_arrow_target(target, target_span, Type::Number, eval.tainted, "calc");
+                    Type::Number
+                };
+                self.check_arrow_target(target, target_span, bound_ty, eval.tainted, "calc");
             }
 
             StmtKind::If {
@@ -854,9 +961,12 @@ impl<'src> Checker<'src> {
             }
 
             StmtKind::Task {
+                name,
                 name_span,
+                params,
+                return_ty,
+                return_span,
                 body,
-                ..
             } => {
                 if depth > 0 {
                     self.diags.push(Diagnostic::error(
@@ -868,24 +978,200 @@ impl<'src> Checker<'src> {
                     ));
                     return;
                 }
-                let saved_scopes = std::mem::replace(&mut self.scopes, vec![Vec::new()]);
+                let global_consts: Vec<usize> = self
+                    .scopes
+                    .first()
+                    .map(|s| {
+                        s.iter()
+                            .copied()
+                            .filter(|&idx| !self.symbols[idx].mutable)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let saved_scopes =
+                    std::mem::replace(&mut self.scopes, vec![global_consts.clone(), Vec::new()]);
                 let saved_loop_depth = self.loop_depth;
+                let saved_task_ret = self.current_task_return.take();
+                let saved_task_taint = self.current_task_tainted_return;
+                let diags_before_task = self.diags.len();
                 self.loop_depth = 0;
+                self.current_task_return = Some((return_ty, return_span.unwrap_or(name_span)));
+                self.current_task_tainted_return = false;
+
+                for p in &params {
+                    if self.lookup_in_current_scope(p.name).is_some() {
+                        self.diags.push(Diagnostic::error(
+                            "E008",
+                            "Duplicate Task Parameter",
+                            format!("Parameter `{}` is declared multiple times in task `{name}`.", p.name),
+                            "Give each task parameter a unique name.",
+                            p.name_span,
+                        ));
+                    } else {
+                        self.declare(Symbol {
+                            name: p.name,
+                            ty: p.ty,
+                            mutable: false,
+                            tainted: false,
+                            span: p.name_span,
+                        });
+                    }
+                }
+
                 self.check_block(&body, 1);
+
+                if return_ty.is_some() && !block_definitely_returns(&self.program, &body) {
+                    self.diags.push(Diagnostic::error(
+                        "E001",
+                        "Missing Return Statement",
+                        format!("Task `{name}` declares a return type but does not return a value on all code paths."),
+                        format!("Ensure every path in task `{name}` ends with `return <expr>`."),
+                        return_span.unwrap_or(name_span),
+                    ));
+                }
+
+                let task_had_errors = self.diags.len() > diags_before_task;
+                let mut sink_mask = 0u64;
+                if !task_had_errors && !params.is_empty() {
+                    let sym_snap = self.symbols.len();
+                    let diag_snap = self.diags.len();
+                    for (idx, _) in params.iter().enumerate().take(64) {
+                        self.scopes = vec![global_consts.clone(), Vec::new()];
+                        self.loop_depth = 0;
+                        for (j, p) in params.iter().enumerate() {
+                            self.declare(Symbol {
+                                name: p.name,
+                                ty: p.ty,
+                                mutable: false,
+                                tainted: j == idx,
+                                span: p.name_span,
+                            });
+                        }
+                        self.check_block(&body, 1);
+                        if self.diags[diag_snap..].iter().any(|d| d.code == "E006") {
+                            sink_mask |= 1u64 << idx;
+                        }
+                        self.diags.truncate(diag_snap);
+                        self.symbols.truncate(sym_snap);
+                    }
+                }
+
+                if let Some(sig) = self.tasks.iter_mut().find(|t| t.name == name) {
+                    sig.returns_tainted_from_body = self.current_task_tainted_return;
+                    sig.shell_sink_param_mask = sink_mask;
+                }
+
+                self.current_task_tainted_return = saved_task_taint;
+                self.current_task_return = saved_task_ret;
                 self.loop_depth = saved_loop_depth;
                 self.scopes = saved_scopes;
             }
 
             StmtKind::Do { name, name_span } => {
-                if !self.tasks.iter().any(|(n, _)| *n == name) {
-                    self.diags.push(Diagnostic::error(
-                        "E007",
-                        "Undefined Task",
-                        format!("Task `{name}` has not been defined."),
-                        format!("Define `task {name}:` at the top level before calling `do {name}`."),
-                        name_span,
-                    ));
+                let sig = self.tasks.iter().find(|t| t.name == name);
+                match sig {
+                    None => {
+                        self.diags.push(Diagnostic::error(
+                            "E007",
+                            "Undefined Task",
+                            format!("Task `{name}` has not been defined."),
+                            format!("Define `task {name}:` at the top level before calling `do {name}`."),
+                            name_span,
+                        ));
+                    }
+                    Some(t) if !t.params.is_empty() => {
+                        let expected = t.params.len();
+                        self.diags.push(Diagnostic::error(
+                            "E001",
+                            "Task Expects Arguments",
+                            format!("Task `{name}` requires {expected} argument(s), so it cannot be invoked with `do {name}`."),
+                            format!("Use `call {name}(...)` with {expected} argument(s)."),
+                            name_span,
+                        ));
+                    }
+                    Some(t) if t.return_ty.is_some() => {
+                        self.diags.push(Diagnostic::error(
+                            "E001",
+                            "Returning Task Must Capture Result",
+                            format!("Task `{name}` returns a value and cannot be invoked with `do {name}`."),
+                            format!("Assign the return value, e.g. `calc res = {name}()`."),
+                            name_span,
+                        ));
+                    }
+                    Some(_) => {}
                 }
+            }
+
+            StmtKind::Call {
+                name,
+                name_span,
+                args,
+            } => {
+                let _ = self.check_task_call(name, name_span, &args, false);
+            }
+
+            StmtKind::Return { value } => {
+                let Some((expected_opt, task_span)) = self.current_task_return else {
+                    self.diags.push(Diagnostic::error(
+                        "E001",
+                        "`return` Outside Task",
+                        "`return` can only appear inside a `task` body.",
+                        "Move this `return` inside a `task` or use `stop` to terminate the script.",
+                        stmt.span,
+                    ));
+                    if let Some(v) = value {
+                        self.check_expr(v);
+                    }
+                    return;
+                };
+                let _ = task_span;
+                match (expected_opt, value) {
+                    (None, None) => {}
+                    (None, Some(v)) => {
+                        let _ = self.check_expr(v);
+                        self.diags.push(Diagnostic::error(
+                            "E001",
+                            "Void Task Cannot Return a Value",
+                            "This `task` has no `-> TYPE` return declaration, so `return` must not take a value.",
+                            "Either remove the value after `return`, or add `-> TYPE` to the `task` signature.",
+                            stmt.span,
+                        ));
+                    }
+                    (Some(exp_ty), None) => {
+                        self.diags.push(Diagnostic::error(
+                            "E001",
+                            "Expected Return Value",
+                            format!("This `task` declares return type {exp_ty}, so `return` must provide a value."),
+                            format!("Write `return <{exp_ty} expr>`."),
+                            stmt.span,
+                        ));
+                    }
+                    (Some(exp_ty), Some(v)) => {
+                        let eval = self.check_expr(v);
+                        self.current_task_tainted_return |= eval.tainted;
+                        if let Some(got_ty) = eval.ty {
+                            if got_ty != exp_ty {
+                                self.diags.push(Diagnostic::error(
+                                    "E001",
+                                    "Return Type Mismatch",
+                                    format!("Task expects return type {exp_ty}, but `return` evaluated to {got_ty}."),
+                                    format!("Return a {exp_ty} expression or update the task's `-> {got_ty}` annotation."),
+                                    self.program.expr(v).span,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+
+            StmtKind::Import { path_span, .. } => {
+                self.diags.push(Diagnostic::error(
+                    "E011",
+                    "Unresolved `import` Statement",
+                    "`import` statements require file-based compilation (`chant check`/`build`/`run`).",
+                    "Compile from a `.chs` file on disk instead of an isolated snippet.",
+                    path_span,
+                ));
             }
 
             StmtKind::RunExec { args, guard } => {
@@ -1363,6 +1649,11 @@ impl<'src> Checker<'src> {
                     },
                 }
             }
+            ExprKind::Call {
+                name,
+                name_span,
+                args,
+            } => self.check_task_call(name, name_span, &args, true),
             ExprKind::Binary { op, lhs, rhs } => {
                 let l = self.check_expr(lhs);
                 let r = self.check_expr(rhs);
@@ -1485,5 +1776,160 @@ impl<'src> Checker<'src> {
             self.expr_types[expr_id.0 as usize] = ty;
         }
         eval
+    }
+
+    fn check_task_call(
+        &mut self,
+        name: &'src str,
+        name_span: Span,
+        args: &[ExprId],
+        expect_value: bool,
+    ) -> ExprEval {
+        let mut arg_evals = Vec::with_capacity(args.len());
+        let mut any_tainted = false;
+        for &arg_id in args {
+            let ev = self.check_expr(arg_id);
+            any_tainted |= ev.tainted;
+            arg_evals.push((arg_id, ev));
+        }
+
+        let Some(sig_idx) = self.tasks.iter().position(|t| t.name == name) else {
+            self.diags.push(Diagnostic::error(
+                "E007",
+                "Undefined Task",
+                format!("Task `{name}` has not been defined."),
+                format!("Define `task {name}(...)` at the top level or `import` it before calling it."),
+                name_span,
+            ));
+            return ExprEval {
+                ty: None,
+                tainted: false,
+            };
+        };
+
+        let expected_params = self.tasks[sig_idx].params.clone();
+        let return_ty = self.tasks[sig_idx].return_ty;
+        let body_tainted = self.tasks[sig_idx].returns_tainted_from_body;
+        let sink_mask = self.tasks[sig_idx].shell_sink_param_mask;
+
+        if arg_evals.len() != expected_params.len() {
+            self.diags.push(Diagnostic::error(
+                "E001",
+                "Task Argument Count Mismatch",
+                format!(
+                    "Task `{name}` expects {} argument(s), but got {}.",
+                    expected_params.len(),
+                    arg_evals.len()
+                ),
+                format!("Pass {} argument(s) to `{name}(...)`.", expected_params.len()),
+                name_span,
+            ));
+        } else {
+            for (idx, ((arg_id, ev), (p_name, p_ty, _))) in
+                arg_evals.iter().zip(expected_params.iter()).enumerate()
+            {
+                if let Some(got_ty) = ev.ty {
+                    if got_ty != *p_ty {
+                        self.diags.push(Diagnostic::error(
+                            "E001",
+                            "Task Argument Type Mismatch",
+                            format!(
+                                "Parameter `{p_name}` of task `{name}` expects {p_ty}, got {got_ty}."
+                            ),
+                            format!("Pass a {p_ty} expression for `{p_name}`."),
+                            self.program.expr(*arg_id).span,
+                        ));
+                    }
+                }
+                if idx < 64 && ev.tainted && (sink_mask & (1u64 << idx)) != 0 {
+                    self.diags.push(Diagnostic::error(
+                        "E006",
+                        "Command Injection Shield Triggered",
+                        format!(
+                            "Tainted argument passed to parameter `{p_name}` of task `{name}`, which executes it inside a shell command."
+                        ),
+                        "Use shell-free `run exec [...]` inside the task, or pass a validated untainted value.",
+                        self.program.expr(*arg_id).span,
+                    ));
+                }
+            }
+        }
+
+        if expect_value {
+            let Some(ret_ty) = return_ty else {
+                self.diags.push(Diagnostic::error(
+                    "E001",
+                    "Void Task Cannot Be Used as Expression",
+                    format!("Task `{name}` does not return a value (`-> TYPE`)."),
+                    format!("Invoke it with `call {name}(...)` instead of assigning its result."),
+                    name_span,
+                ));
+                return ExprEval {
+                    ty: None,
+                    tainted: false,
+                };
+            };
+            ExprEval {
+                ty: Some(ret_ty),
+                tainted: any_tainted || body_tainted,
+            }
+        } else {
+            if return_ty.is_some() {
+                self.diags.push(Diagnostic::error(
+                    "E001",
+                    "Returning Task Result Must Be Used",
+                    format!("Task `{name}` returns a value and cannot be discarded with `call`."),
+                    format!("Store its return value, e.g. `calc result = {name}(...)`."),
+                    name_span,
+                ));
+            }
+            ExprEval {
+                ty: None,
+                tainted: any_tainted,
+            }
+        }
+    }
+}
+
+fn block_definitely_returns<'src>(program: &Program<'src>, stmts: &[StmtId]) -> bool {
+    for &id in stmts {
+        match &program.stmt(id).kind {
+            StmtKind::Return { .. } | StmtKind::Stop { .. } => return true,
+            StmtKind::If {
+                then_body,
+                else_body: Some(eb),
+                ..
+            } => {
+                if block_definitely_returns(program, then_body)
+                    && block_definitely_returns(program, eb)
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn expr_is_precheckable<'src>(checker: &Checker<'src>, id: ExprId) -> bool {
+    match &checker.program.expr(id).kind {
+        ExprKind::Call { .. } | ExprKind::Args => false,
+        ExprKind::Var(name) => checker.lookup(name).is_some(),
+        ExprKind::Str { parts, .. } => parts.iter().all(|p| match p {
+            InterpPart::Lit(_) => true,
+            InterpPart::Var(v, _) => checker.lookup(v).is_some(),
+        }),
+        ExprKind::List(items) => items.iter().all(|&e| expr_is_precheckable(checker, e)),
+        ExprKind::Unary { expr, .. }
+        | ExprKind::IsEmpty(expr)
+        | ExprKind::IsNotEmpty(expr)
+        | ExprKind::CountOf(expr)
+        | ExprKind::Exists(expr)
+        | ExprKind::NotExists(expr) => expr_is_precheckable(checker, *expr),
+        ExprKind::Binary { lhs, rhs, .. } => {
+            expr_is_precheckable(checker, *lhs) && expr_is_precheckable(checker, *rhs)
+        }
+        ExprKind::Num { .. } | ExprKind::Bool(_) | ExprKind::MapInit(_) => true,
     }
 }
