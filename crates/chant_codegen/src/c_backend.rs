@@ -1245,6 +1245,7 @@ pub fn emit_c_from_ir(ir: &IrProgram) -> String {
     for task in &ir.tasks {
         emitter.emit_task(task);
     }
+    emitter.dyn_text_vars.clear();
 
     if emitter.usage.uses_cli_args {
         emitter.out.push_str("int main(int argc, char **argv) {\n");
@@ -1267,6 +1268,7 @@ pub fn emit_c_from_ir(ir: &IrProgram) -> String {
 
 impl CEmitter {
     fn emit_task(&mut self, task: &IrTask) {
+        self.dyn_text_vars.clear();
         let sig = c_task_signature(task);
         let _ = writeln!(self.out, "static {sig} {{");
         self.push_scope();
@@ -2386,8 +2388,8 @@ static ChantTextList chant_files_in(const char * restrict dir) {
 
         if self.usage.uses_text_copy || self.usage.uses_text_map {
             self.out.push_str(
-                r#"static inline void chant_copy_text(char * restrict dst, size_t cap, const char * restrict src) {
-    if (!dst || cap == 0) return;
+                r#"static inline void chant_copy_text(char *dst, size_t cap, const char *src) {
+    if (!dst || cap == 0 || dst == src) return;
     if (!src) { dst[0] = '\0'; return; }
     size_t n = strlen(src);
     if (n >= cap) n = cap - 1;
