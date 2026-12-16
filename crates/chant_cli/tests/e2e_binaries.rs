@@ -794,3 +794,83 @@ fn e2e_example_log_extract_map() {
     assert!(stdout.contains("HTTP 200: 2"));
     assert!(stdout.contains("HTTP 502: 1"));
 }
+
+#[test]
+fn e2e_os_arch_text_transforms_and_files_in() {
+    let chant_bin = env!("CARGO_BIN_EXE_chant");
+    let tmp_dir = std::env::temp_dir().join(format!("chant_e2e_builtins_{}", std::process::id()));
+    let scan_dir = tmp_dir.join("scan");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&scan_dir).expect("create scan dir");
+    std::fs::write(scan_dir.join("alpha.log"), "ok\n").expect("write alpha");
+    std::fs::write(scan_dir.join("beta.log"), "ok\n").expect("write beta");
+
+    let script_path = tmp_dir.join("builtins.chs");
+    let bin_path = tmp_dir.join("builtins_bin");
+    let scan_str = scan_dir.to_string_lossy().replace('\\', "/");
+
+    let script = format!(
+        r#"target_os: os
+target_arch: arch
+if [target_os] is "" or [target_arch] is "":
+    stop "missing platform"
+
+raw: "eth0:UP:1000Mbps"
+cols: split [raw] by ":"
+joined: join [cols] with " | "
+cleaned: replace "1000Mbps" with "1Gbps" in [joined]
+show "[target_os]/[target_arch] -> [cleaned]"
+
+entries: files in "{scan_str}"
+calc count of [entries] -> [total]
+show "count=[total]"
+"#
+    );
+    std::fs::write(&script_path, script).expect("write script");
+
+    let build = std::process::Command::new(chant_bin)
+        .args([
+            "build",
+            script_path.to_str().unwrap(),
+            "-o",
+            bin_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run chant build");
+    assert!(
+        build.status.success(),
+        "build failed: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    let run = std::process::Command::new(&bin_path)
+        .output()
+        .expect("run compiled binary");
+    assert!(run.status.success());
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(stdout.contains(" -> eth0 | UP | 1Gbps\n"), "stdout: {stdout}");
+    assert!(stdout.contains("count=2\n"), "stdout: {stdout}");
+
+    let taint_script = tmp_dir.join("taint_files.chs");
+    std::fs::write(
+        &taint_script,
+        format!(
+            r#"entries: files in "{scan_str}"
+each [f] in [entries]:
+    run "echo [f]" or stop "err"
+"#
+        ),
+    )
+    .expect("write taint script");
+
+    let taint_check = std::process::Command::new(chant_bin)
+        .args(["check", taint_script.to_str().unwrap()])
+        .output()
+        .expect("run chant check");
+    assert!(
+        !taint_check.status.success(),
+        "expected taint error when `files in` output flows into `run`"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

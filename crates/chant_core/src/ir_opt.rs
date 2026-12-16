@@ -2,7 +2,8 @@ use std::collections::{HashMap, HashSet};
 
 use crate::ast::{AssignOp, BinOp, UnaryOp};
 use crate::ir::{
-    normalize_zero, IrGuard, IrInstr, IrInterpPart, IrOp, IrProgram, IrTask, IrValue,
+    normalize_zero, IrGuard, IrInstr, IrInterpPart, IrOp, IrProgram, IrRepeatKind, IrTask,
+    IrValue,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -171,8 +172,7 @@ fn fold_block(
                     IrOp::Value(IrValue::ConstFlag(b)) => {
                         const_temps.insert(dst, ConstInfo::Flag(*b));
                     }
-                    IrOp::MakeMap(_) => {}
-        IrOp::MakeList { items, .. } => {
+                    IrOp::MakeList { items, .. } => {
                         const_temps.insert(dst, ConstInfo::ListLen(items.len()));
                     }
                     IrOp::Unary {
@@ -301,6 +301,29 @@ fn fold_block(
                 }
             }
 
+            IrInstr::Repeat { kind, body } => {
+                let kind = match kind {
+                    IrRepeatKind::Forever => IrRepeatKind::Forever,
+                    IrRepeatKind::Times(c) => {
+                        IrRepeatKind::Times(resolve_val(&c, const_temps, const_vars, stats))
+                    }
+                };
+                let mut child_vars = const_vars.clone();
+                let mut child_body = Vec::with_capacity(body.len());
+                fold_block(
+                    body,
+                    &mut const_temps.clone(),
+                    &mut child_vars,
+                    &mut not_origins.clone(),
+                    &mut child_body,
+                    stats,
+                );
+                out.push(IrInstr::Repeat {
+                    kind,
+                    body: child_body,
+                });
+            }
+
             IrInstr::Each {
                 item,
                 item_ty,
@@ -335,6 +358,16 @@ fn fold_block(
             IrInstr::Stop { message } => {
                 let message = resolve_val(&message, const_temps, const_vars, stats);
                 out.push(IrInstr::Stop { message });
+            }
+
+            IrInstr::Exit { code } => {
+                let code = resolve_val(&code, const_temps, const_vars, stats);
+                out.push(IrInstr::Exit { code });
+            }
+
+            IrInstr::Sleep { duration, unit } => {
+                let duration = resolve_val(&duration, const_temps, const_vars, stats);
+                out.push(IrInstr::Sleep { duration, unit });
             }
 
             IrInstr::Ask {
@@ -746,6 +779,58 @@ fn fold_op(
 
         IrOp::MakeMap(mvt) => (IrOp::MakeMap(mvt), false),
 
+        IrOp::Now => (IrOp::Now, false),
+
+        IrOp::Timestamp => (IrOp::Timestamp, false),
+
+        IrOp::Os => (IrOp::Os, false),
+
+        IrOp::Arch => (IrOp::Arch, false),
+
+        IrOp::Split { text, sep } => (
+            IrOp::Split {
+                text: resolve_val(&text, const_temps, const_vars, stats),
+                sep: resolve_val(&sep, const_temps, const_vars, stats),
+            },
+            false,
+        ),
+
+        IrOp::Join { list, sep } => (
+            IrOp::Join {
+                list: resolve_val(&list, const_temps, const_vars, stats),
+                sep: resolve_val(&sep, const_temps, const_vars, stats),
+            },
+            false,
+        ),
+
+        IrOp::Replace { old, new, text } => (
+            IrOp::Replace {
+                old: resolve_val(&old, const_temps, const_vars, stats),
+                new: resolve_val(&new, const_temps, const_vars, stats),
+                text: resolve_val(&text, const_temps, const_vars, stats),
+            },
+            false,
+        ),
+
+        IrOp::FilesIn(dir) => (
+            IrOp::FilesIn(resolve_val(&dir, const_temps, const_vars, stats)),
+            false,
+        ),
+        IrOp::ListAt {
+            list,
+            elem_ty,
+            index,
+            default,
+        } => (
+            IrOp::ListAt {
+                list: resolve_val(&list, const_temps, const_vars, stats),
+                elem_ty,
+                index: resolve_val(&index, const_temps, const_vars, stats),
+                default: default.map(|d| resolve_val(&d, const_temps, const_vars, stats)),
+            },
+            false,
+        ),
+
         IrOp::IsEmpty { val, ty } => {
             let v = resolve_val(&val, const_temps, const_vars, stats);
             if let IrValue::ConstText(s) = &v {
@@ -1007,7 +1092,9 @@ fn count_instrs(instrs: &[IrInstr]) -> usize {
             } => {
                 count += count_instrs(then_body) + count_instrs(else_body);
             }
-            IrInstr::Each { body, .. } | IrInstr::EachMap { body, .. } => {
+            IrInstr::Each { body, .. }
+            | IrInstr::EachMap { body, .. }
+            | IrInstr::Repeat { body, .. } => {
                 count += count_instrs(body);
             }
             _ => {}
@@ -1052,7 +1139,29 @@ fn mark_op_live(op: &IrOp, live_temps: &mut HashSet<u32>, live_vars: &mut HashSe
                 }
             }
         }
-        IrOp::MakeMap(_) => {}
+        IrOp::MakeMap(_) | IrOp::Now | IrOp::Timestamp | IrOp::Os | IrOp::Arch => {}
+        IrOp::FilesIn(v) => mark_val_live(v, live_temps, live_vars),
+        IrOp::ListAt {
+            list,
+            index,
+            default,
+            ..
+        } => {
+            mark_val_live(list, live_temps, live_vars);
+            mark_val_live(index, live_temps, live_vars);
+            if let Some(d) = default {
+                mark_val_live(d, live_temps, live_vars);
+            }
+        }
+        IrOp::Split { text: a, sep: b } | IrOp::Join { list: a, sep: b } => {
+            mark_val_live(a, live_temps, live_vars);
+            mark_val_live(b, live_temps, live_vars);
+        }
+        IrOp::Replace { old, new, text } => {
+            mark_val_live(old, live_temps, live_vars);
+            mark_val_live(new, live_temps, live_vars);
+            mark_val_live(text, live_temps, live_vars);
+        }
         IrOp::MakeList { items, .. } => {
             for item in items {
                 mark_val_live(item, live_temps, live_vars);
@@ -1175,6 +1284,39 @@ fn dce_block(
                 });
             }
 
+            IrInstr::Repeat { kind, body } => {
+                let mut loop_out_temps = live_temps.clone();
+                let mut loop_out_vars = live_vars.clone();
+                for _ in 0..8 {
+                    let mut iter_temps = loop_out_temps.clone();
+                    let mut iter_vars = loop_out_vars.clone();
+                    let mut dummy_elim = 0usize;
+                    let _ = dce_block(body.clone(), &mut iter_temps, &mut iter_vars, &mut dummy_elim);
+                    if let IrRepeatKind::Times(ref c) = kind {
+                        mark_val_live(c, &mut iter_temps, &mut iter_vars);
+                    }
+                    let prev_t_len = loop_out_temps.len();
+                    let prev_v_len = loop_out_vars.len();
+                    loop_out_temps.extend(iter_temps);
+                    loop_out_vars.extend(iter_vars);
+                    if loop_out_temps.len() == prev_t_len && loop_out_vars.len() == prev_v_len {
+                        break;
+                    }
+                }
+
+                let body_dce = dce_block(body, &mut loop_out_temps, &mut loop_out_vars, eliminated);
+                live_temps.extend(loop_out_temps);
+                live_vars.extend(loop_out_vars);
+                if let IrRepeatKind::Times(ref c) = kind {
+                    mark_val_live(c, live_temps, live_vars);
+                }
+
+                kept_rev.push(IrInstr::Repeat {
+                    kind,
+                    body: body_dce,
+                });
+            }
+
             IrInstr::Each {
                 item,
                 item_ty,
@@ -1223,6 +1365,16 @@ fn dce_block(
             IrInstr::Stop { message } => {
                 mark_val_live(&message, live_temps, live_vars);
                 kept_rev.push(IrInstr::Stop { message });
+            }
+
+            IrInstr::Exit { code } => {
+                mark_val_live(&code, live_temps, live_vars);
+                kept_rev.push(IrInstr::Exit { code });
+            }
+
+            IrInstr::Sleep { duration, unit } => {
+                mark_val_live(&duration, live_temps, live_vars);
+                kept_rev.push(IrInstr::Sleep { duration, unit });
             }
 
             IrInstr::Ask {

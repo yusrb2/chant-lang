@@ -1,10 +1,10 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
-use chant_core::ast::{AssignOp, BinOp, ElemType, MapValType, ReadMode, Type, UnaryOp};
+use chant_core::ast::{AssignOp, BinOp, ElemType, MapValType, ReadMode, SleepUnit, Type, UnaryOp};
 use chant_core::checker::CheckedProgram;
 use chant_core::ir::{
-    normalize_zero, IrGuard, IrInstr, IrInterpPart, IrOp, IrProgram, IrTask, IrValue,
+    normalize_zero, IrGuard, IrInstr, IrInterpPart, IrOp, IrProgram, IrRepeatKind, IrTask, IrValue,
 };
 use chant_core::ir_opt::format_chant_num;
 
@@ -12,11 +12,14 @@ use chant_core::ir_opt::format_chant_num;
 struct UsageFlags {
     uses_cli_args: bool,
     uses_text_list: bool,
+    uses_text_list_at: bool,
     uses_text_list_remove: bool,
     uses_text_list_clear: bool,
     uses_num_list: bool,
+    uses_num_list_at: bool,
     uses_num_list_remove: bool,
     uses_flag_list: bool,
+    uses_flag_list_at: bool,
     uses_flag_list_remove: bool,
     uses_stop: bool,
     uses_ask: bool,
@@ -49,6 +52,15 @@ struct UsageFlags {
     uses_fmt_text_map: bool,
     uses_fmt_num_map: bool,
     uses_extract: bool,
+    uses_now: bool,
+    uses_timestamp: bool,
+    uses_sleep: bool,
+    uses_os: bool,
+    uses_arch: bool,
+    uses_split: bool,
+    uses_join: bool,
+    uses_replace: bool,
+    uses_files_in: bool,
 }
 
 impl UsageFlags {
@@ -58,6 +70,9 @@ impl UsageFlags {
             || self.uses_capture_lines
             || self.uses_exec
             || self.uses_exists
+            || self.uses_sleep
+            || self.uses_timestamp
+            || self.uses_files_in
     }
 
     fn needs_list_alloc(&self) -> bool {
@@ -75,6 +90,12 @@ impl UsageFlags {
             || self.uses_text_map
             || self.uses_num_map
             || self.uses_text_return
+            || self.uses_read_text
+            || self.uses_capture_text
+            || self.uses_split
+            || self.uses_join
+            || self.uses_replace
+            || self.uses_files_in
     }
 
     fn needs_strdup(&self) -> bool {
@@ -82,6 +103,13 @@ impl UsageFlags {
             || self.uses_text_map
             || self.uses_num_map
             || self.uses_text_return
+            || self.needs_stream_lines()
+            || self.uses_split
+            || self.uses_files_in
+    }
+
+    fn needs_strndup(&self) -> bool {
+        self.uses_split
     }
 }
 
@@ -114,7 +142,12 @@ fn mark_fmt_for_type(ty: Type, u: &mut UsageFlags) {
     }
 }
 
-fn collect_temp_uses_val(val: &IrValue, counts: &mut HashMap<u32, usize>, exec_only: &mut HashMap<u32, usize>, in_exec: bool) {
+fn collect_temp_uses_val(
+    val: &IrValue,
+    counts: &mut HashMap<u32, usize>,
+    exec_only: &mut HashMap<u32, usize>,
+    in_exec: bool,
+) {
     if let IrValue::Temp(id) = val {
         *counts.entry(*id).or_insert(0) += 1;
         if in_exec {
@@ -123,7 +156,11 @@ fn collect_temp_uses_val(val: &IrValue, counts: &mut HashMap<u32, usize>, exec_o
     }
 }
 
-fn collect_temp_uses_op(op: &IrOp, counts: &mut HashMap<u32, usize>, exec_only: &mut HashMap<u32, usize>) {
+fn collect_temp_uses_op(
+    op: &IrOp,
+    counts: &mut HashMap<u32, usize>,
+    exec_only: &mut HashMap<u32, usize>,
+) {
     match op {
         IrOp::Value(v)
         | IrOp::Unary { val: v, .. }
@@ -131,10 +168,30 @@ fn collect_temp_uses_op(op: &IrOp, counts: &mut HashMap<u32, usize>, exec_only: 
         | IrOp::IsNotEmpty { val: v, .. }
         | IrOp::CountOf { val: v, .. }
         | IrOp::Exists(v)
-        | IrOp::NotExists(v) => collect_temp_uses_val(v, counts, exec_only, false),
-        IrOp::Binary { lhs, rhs, .. } => {
+        | IrOp::NotExists(v)
+        | IrOp::FilesIn(v) => collect_temp_uses_val(v, counts, exec_only, false),
+        IrOp::Binary { lhs, rhs, .. }
+        | IrOp::Split { text: lhs, sep: rhs }
+        | IrOp::Join { list: lhs, sep: rhs } => {
             collect_temp_uses_val(lhs, counts, exec_only, false);
             collect_temp_uses_val(rhs, counts, exec_only, false);
+        }
+        IrOp::Replace { old, new, text } => {
+            collect_temp_uses_val(old, counts, exec_only, false);
+            collect_temp_uses_val(new, counts, exec_only, false);
+            collect_temp_uses_val(text, counts, exec_only, false);
+        }
+        IrOp::ListAt {
+            list,
+            index,
+            default,
+            ..
+        } => {
+            collect_temp_uses_val(list, counts, exec_only, false);
+            collect_temp_uses_val(index, counts, exec_only, false);
+            if let Some(d) = default {
+                collect_temp_uses_val(d, counts, exec_only, false);
+            }
         }
         IrOp::Interpolate { parts } => {
             for p in parts {
@@ -148,11 +205,15 @@ fn collect_temp_uses_op(op: &IrOp, counts: &mut HashMap<u32, usize>, exec_only: 
                 collect_temp_uses_val(it, counts, exec_only, false);
             }
         }
-        IrOp::MakeMap(_) => {}
+        IrOp::MakeMap(_) | IrOp::Now | IrOp::Timestamp | IrOp::Os | IrOp::Arch => {}
     }
 }
 
-fn collect_temp_uses_guard(guard: &IrGuard, counts: &mut HashMap<u32, usize>, exec_only: &mut HashMap<u32, usize>) {
+fn collect_temp_uses_guard(
+    guard: &IrGuard,
+    counts: &mut HashMap<u32, usize>,
+    exec_only: &mut HashMap<u32, usize>,
+) {
     match guard {
         IrGuard::Stop { message } => collect_temp_uses_val(message, counts, exec_only, false),
         IrGuard::Skip => {}
@@ -160,26 +221,44 @@ fn collect_temp_uses_guard(guard: &IrGuard, counts: &mut HashMap<u32, usize>, ex
     }
 }
 
-fn collect_temp_uses_block(instrs: &[IrInstr], counts: &mut HashMap<u32, usize>, exec_only: &mut HashMap<u32, usize>) {
+fn collect_temp_uses_block(
+    instrs: &[IrInstr],
+    counts: &mut HashMap<u32, usize>,
+    exec_only: &mut HashMap<u32, usize>,
+) {
     for instr in instrs {
         match instr {
             IrInstr::AssignTemp { op, .. } => collect_temp_uses_op(op, counts, exec_only),
             IrInstr::DeclVar { val, .. }
             | IrInstr::Show { val, .. }
+            | IrInstr::Exit { code: val }
+            | IrInstr::Sleep { duration: val, .. }
             | IrInstr::ListAdd { val, .. }
-            | IrInstr::ListRemove { val, .. } => collect_temp_uses_val(val, counts, exec_only, false),
+            | IrInstr::ListRemove { val, .. } => {
+                collect_temp_uses_val(val, counts, exec_only, false);
+            }
             IrInstr::AssignVar { val, .. } => {
                 if let Some(v) = val {
                     collect_temp_uses_val(v, counts, exec_only, false);
                 }
             }
-            IrInstr::If { cond, then_body, else_body } => {
+            IrInstr::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
                 collect_temp_uses_val(cond, counts, exec_only, false);
                 collect_temp_uses_block(then_body, counts, exec_only);
                 collect_temp_uses_block(else_body, counts, exec_only);
             }
             IrInstr::Each { list, body, .. } => {
                 collect_temp_uses_val(list, counts, exec_only, false);
+                collect_temp_uses_block(body, counts, exec_only);
+            }
+            IrInstr::Repeat { kind, body } => {
+                if let IrRepeatKind::Times(c) = kind {
+                    collect_temp_uses_val(c, counts, exec_only, false);
+                }
                 collect_temp_uses_block(body, counts, exec_only);
             }
             IrInstr::MapSet { key, val, .. } => {
@@ -220,11 +299,20 @@ fn collect_temp_uses_block(instrs: &[IrInstr], counts: &mut HashMap<u32, usize>,
                 collect_temp_uses_guard(guard, counts, exec_only);
             }
             IrInstr::Read { path, guard, .. }
-            | IrInstr::Capture { command: path, guard, .. } => {
+            | IrInstr::Capture {
+                command: path,
+                guard,
+                ..
+            } => {
                 collect_temp_uses_val(path, counts, exec_only, false);
                 collect_temp_uses_guard(guard, counts, exec_only);
             }
-            IrInstr::Write { content, path, guard, .. } => {
+            IrInstr::Write {
+                content,
+                path,
+                guard,
+                ..
+            } => {
                 collect_temp_uses_val(content, counts, exec_only, false);
                 collect_temp_uses_val(path, counts, exec_only, false);
                 collect_temp_uses_guard(guard, counts, exec_only);
@@ -277,23 +365,62 @@ fn find_inline_exec_lists(ir: &IrProgram) -> HashSet<u32> {
                 } => {
                     out.insert(*dst);
                 }
-                IrInstr::If { then_body, else_body, .. } => {
+                IrInstr::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
                     scan_make_lists(then_body, out);
                     scan_make_lists(else_body, out);
                 }
-                IrInstr::Each { body, .. } => scan_make_lists(body, out),
-                IrInstr::Ask { guard: IrGuard::Block(b), .. }
-                | IrInstr::ToNumber { guard: IrGuard::Block(b), .. }
-                | IrInstr::Read { guard: IrGuard::Block(b), .. }
-                | IrInstr::Write { guard: IrGuard::Block(b), .. }
-                | IrInstr::Capture { guard: IrGuard::Block(b), .. }
-                | IrInstr::RunShell { guard: IrGuard::Block(b), .. }
-                | IrInstr::RunExec { guard: IrGuard::Block(b), .. }
-                | IrInstr::Env { guard: IrGuard::Block(b), .. }
-                | IrInstr::Arg { guard: IrGuard::Block(b), .. } => scan_make_lists(b, out),
-                IrInstr::MapGet { guard: Some(IrGuard::Block(b)), .. }
+                IrInstr::Each { body, .. } | IrInstr::Repeat { body, .. } => {
+                    scan_make_lists(body, out);
+                }
+                IrInstr::Ask {
+                    guard: IrGuard::Block(b),
+                    ..
+                }
+                | IrInstr::ToNumber {
+                    guard: IrGuard::Block(b),
+                    ..
+                }
+                | IrInstr::Read {
+                    guard: IrGuard::Block(b),
+                    ..
+                }
+                | IrInstr::Write {
+                    guard: IrGuard::Block(b),
+                    ..
+                }
+                | IrInstr::Capture {
+                    guard: IrGuard::Block(b),
+                    ..
+                }
+                | IrInstr::RunShell {
+                    guard: IrGuard::Block(b),
+                    ..
+                }
+                | IrInstr::RunExec {
+                    guard: IrGuard::Block(b),
+                    ..
+                }
+                | IrInstr::Env {
+                    guard: IrGuard::Block(b),
+                    ..
+                }
+                | IrInstr::Arg {
+                    guard: IrGuard::Block(b),
+                    ..
+                } => scan_make_lists(b, out),
+                IrInstr::MapGet {
+                    guard: Some(IrGuard::Block(b)),
+                    ..
+                }
                 | IrInstr::EachMap { body: b, .. }
-                | IrInstr::Extract { guard: IrGuard::Block(b), .. } => scan_make_lists(b, out),
+                | IrInstr::Extract {
+                    guard: IrGuard::Block(b),
+                    ..
+                } => scan_make_lists(b, out),
                 _ => {}
             }
         }
@@ -335,25 +462,64 @@ fn find_inline_show_interps(ir: &IrProgram) -> HashSet<u32> {
                 } => {
                     *show_uses.entry(*id).or_insert(0) += 1;
                 }
-                IrInstr::If { then_body, else_body, .. } => {
+                IrInstr::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
                     scan(then_body, show_uses, interp_temps);
                     scan(else_body, show_uses, interp_temps);
                 }
-                IrInstr::Each { body, .. } => scan(body, show_uses, interp_temps),
-                IrInstr::Ask { guard: IrGuard::Block(b), .. }
-                | IrInstr::ToNumber { guard: IrGuard::Block(b), .. }
-                | IrInstr::Read { guard: IrGuard::Block(b), .. }
-                | IrInstr::Write { guard: IrGuard::Block(b), .. }
-                | IrInstr::Capture { guard: IrGuard::Block(b), .. }
-                | IrInstr::RunShell { guard: IrGuard::Block(b), .. }
-                | IrInstr::RunExec { guard: IrGuard::Block(b), .. }
-                | IrInstr::Env { guard: IrGuard::Block(b), .. }
-                | IrInstr::Arg { guard: IrGuard::Block(b), .. } => {
+                IrInstr::Each { body, .. } | IrInstr::Repeat { body, .. } => {
+                    scan(body, show_uses, interp_temps);
+                }
+                IrInstr::Ask {
+                    guard: IrGuard::Block(b),
+                    ..
+                }
+                | IrInstr::ToNumber {
+                    guard: IrGuard::Block(b),
+                    ..
+                }
+                | IrInstr::Read {
+                    guard: IrGuard::Block(b),
+                    ..
+                }
+                | IrInstr::Write {
+                    guard: IrGuard::Block(b),
+                    ..
+                }
+                | IrInstr::Capture {
+                    guard: IrGuard::Block(b),
+                    ..
+                }
+                | IrInstr::RunShell {
+                    guard: IrGuard::Block(b),
+                    ..
+                }
+                | IrInstr::RunExec {
+                    guard: IrGuard::Block(b),
+                    ..
+                }
+                | IrInstr::Env {
+                    guard: IrGuard::Block(b),
+                    ..
+                }
+                | IrInstr::Arg {
+                    guard: IrGuard::Block(b),
+                    ..
+                } => {
                     scan(b, show_uses, interp_temps);
                 }
-                IrInstr::MapGet { guard: Some(IrGuard::Block(b)), .. }
+                IrInstr::MapGet {
+                    guard: Some(IrGuard::Block(b)),
+                    ..
+                }
                 | IrInstr::EachMap { body: b, .. }
-                | IrInstr::Extract { guard: IrGuard::Block(b), .. } => {
+                | IrInstr::Extract {
+                    guard: IrGuard::Block(b),
+                    ..
+                } => {
                     scan(b, show_uses, interp_temps);
                 }
                 _ => {}
@@ -401,7 +567,10 @@ fn analyze_block_usage(instrs: &[IrInstr], inline_exec_lists: &HashSet<u32>, u: 
                 }
                 match op {
                     IrOp::Value(v) => check_ir_val_args(v, u),
-                    IrOp::Unary { op: UnaryOp::Trim, val } => {
+                    IrOp::Unary {
+                        op: UnaryOp::Trim,
+                        val,
+                    } => {
                         u.uses_trim = true;
                         check_ir_val_args(val, u);
                     }
@@ -448,6 +617,59 @@ fn analyze_block_usage(instrs: &[IrInstr], inline_exec_lists: &HashSet<u32>, u: 
                             check_ir_val_args(a, u);
                         }
                     }
+                    IrOp::Now => u.uses_now = true,
+                    IrOp::Timestamp => u.uses_timestamp = true,
+                    IrOp::Os => u.uses_os = true,
+                    IrOp::Arch => u.uses_arch = true,
+                    IrOp::Split { text, sep } => {
+                        u.uses_split = true;
+                        u.uses_text_list = true;
+                        check_ir_val_args(text, u);
+                        check_ir_val_args(sep, u);
+                    }
+                    IrOp::Join { list, sep } => {
+                        u.uses_join = true;
+                        u.uses_text_list = true;
+                        check_ir_val_args(list, u);
+                        check_ir_val_args(sep, u);
+                    }
+                    IrOp::Replace { old, new, text } => {
+                        u.uses_replace = true;
+                        check_ir_val_args(old, u);
+                        check_ir_val_args(new, u);
+                        check_ir_val_args(text, u);
+                    }
+                    IrOp::FilesIn(dir) => {
+                        u.uses_files_in = true;
+                        u.uses_text_list = true;
+                        check_ir_val_args(dir, u);
+                    }
+                    IrOp::ListAt {
+                        list,
+                        elem_ty,
+                        index,
+                        default,
+                    } => {
+                        match elem_ty {
+                            ElemType::Text => {
+                                u.uses_text_list = true;
+                                u.uses_text_list_at = true;
+                            }
+                            ElemType::Number => {
+                                u.uses_num_list = true;
+                                u.uses_num_list_at = true;
+                            }
+                            ElemType::Flag => {
+                                u.uses_flag_list = true;
+                                u.uses_flag_list_at = true;
+                            }
+                        }
+                        check_ir_val_args(list, u);
+                        check_ir_val_args(index, u);
+                        if let Some(d) = default {
+                            check_ir_val_args(d, u);
+                        }
+                    }
                 }
             }
             IrInstr::DeclVar { ty, val, .. } => {
@@ -465,7 +687,11 @@ fn analyze_block_usage(instrs: &[IrInstr], inline_exec_lists: &HashSet<u32>, u: 
                     check_ir_val_args(v, u);
                 }
             }
-            IrInstr::If { cond, then_body, else_body } => {
+            IrInstr::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
                 check_ir_val_args(cond, u);
                 analyze_block_usage(then_body, inline_exec_lists, u);
                 analyze_block_usage(else_body, inline_exec_lists, u);
@@ -474,9 +700,22 @@ fn analyze_block_usage(instrs: &[IrInstr], inline_exec_lists: &HashSet<u32>, u: 
                 check_ir_val_args(list, u);
                 analyze_block_usage(body, inline_exec_lists, u);
             }
+            IrInstr::Repeat { kind, body } => {
+                if let IrRepeatKind::Times(c) = kind {
+                    check_ir_val_args(c, u);
+                }
+                analyze_block_usage(body, inline_exec_lists, u);
+            }
             IrInstr::Stop { message } => {
                 u.uses_stop = true;
                 check_ir_val_args(message, u);
+            }
+            IrInstr::Exit { code } => {
+                check_ir_val_args(code, u);
+            }
+            IrInstr::Sleep { duration, .. } => {
+                u.uses_sleep = true;
+                check_ir_val_args(duration, u);
             }
             IrInstr::Show { val, ty } => {
                 check_ir_val_args(val, u);
@@ -492,7 +731,9 @@ fn analyze_block_usage(instrs: &[IrInstr], inline_exec_lists: &HashSet<u32>, u: 
                 check_ir_val_args(source, u);
                 check_ir_guard(guard, inline_exec_lists, u);
             }
-            IrInstr::Read { mode, path, guard, .. } => {
+            IrInstr::Read {
+                mode, path, guard, ..
+            } => {
                 check_ir_val_args(path, u);
                 match mode {
                     ReadMode::Text => u.uses_read_text = true,
@@ -504,18 +745,27 @@ fn analyze_block_usage(instrs: &[IrInstr], inline_exec_lists: &HashSet<u32>, u: 
                 }
                 check_ir_guard(guard, inline_exec_lists, u);
             }
-            IrInstr::Write { content, path, guard, .. } => {
+            IrInstr::Write {
+                content,
+                path,
+                guard,
+                ..
+            } => {
                 u.uses_write = true;
                 check_ir_val_args(content, u);
                 check_ir_val_args(path, u);
                 check_ir_guard(guard, inline_exec_lists, u);
             }
-            IrInstr::Capture { mode, command, guard, .. } => {
+            IrInstr::Capture {
+                mode,
+                command,
+                guard,
+                ..
+            } => {
                 check_ir_val_args(command, u);
                 match mode {
                     ReadMode::Text => {
                         u.uses_capture_text = true;
-                        u.uses_run = true;
                     }
                     ReadMode::Lines => {
                         u.uses_capture_lines = true;
@@ -572,7 +822,9 @@ fn analyze_block_usage(instrs: &[IrInstr], inline_exec_lists: &HashSet<u32>, u: 
                     }
                 }
             }
-            IrInstr::MapSet { val_ty, key, val, .. } => {
+            IrInstr::MapSet {
+                val_ty, key, val, ..
+            } => {
                 match val_ty {
                     MapValType::Text => u.uses_text_map = true,
                     MapValType::Number => u.uses_num_map = true,
@@ -663,6 +915,85 @@ fn analyze_usage(ir: &IrProgram, inline_exec_lists: &HashSet<u32>) -> UsageFlags
     u
 }
 
+fn block_allocates_in_arena(instrs: &[IrInstr], inline_exec_lists: &HashSet<u32>) -> bool {
+    for instr in instrs {
+        match instr {
+            IrInstr::AssignTemp { dst, ty, op } => {
+                if matches!(op, IrOp::MakeList { .. }) && !inline_exec_lists.contains(dst) {
+                    return true;
+                }
+                if matches!(
+                    op,
+                    IrOp::MakeMap(_)
+                        | IrOp::Split { .. }
+                        | IrOp::Join { .. }
+                        | IrOp::Replace { .. }
+                        | IrOp::FilesIn(_)
+                ) {
+                    return true;
+                }
+                if matches!(op, IrOp::Call { .. }) && *ty == Type::Text {
+                    return true;
+                }
+            }
+            IrInstr::Read { .. }
+            | IrInstr::Capture { .. }
+            | IrInstr::Extract { .. }
+            | IrInstr::ListAdd { .. }
+            | IrInstr::MapSet { .. } => return true,
+            IrInstr::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                if block_allocates_in_arena(then_body, inline_exec_lists)
+                    || block_allocates_in_arena(else_body, inline_exec_lists)
+                {
+                    return true;
+                }
+            }
+            IrInstr::Each { body, .. } | IrInstr::Repeat { body, .. } => {
+                if block_allocates_in_arena(body, inline_exec_lists) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn block_mutates_outer_state(instrs: &[IrInstr]) -> bool {
+    for instr in instrs {
+        match instr {
+            IrInstr::ListAdd { .. }
+            | IrInstr::ListRemove { .. }
+            | IrInstr::MapSet { .. }
+            | IrInstr::MapRemove { .. }
+            | IrInstr::AssignVar {
+                ty: Type::List(_) | Type::MapText | Type::MapNumber,
+                ..
+            } => return true,
+            IrInstr::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                if block_mutates_outer_state(then_body) || block_mutates_outer_state(else_body) {
+                    return true;
+                }
+            }
+            IrInstr::Each { body, .. } | IrInstr::Repeat { body, .. } => {
+                if block_mutates_outer_state(body) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 struct CEmitter {
     usage: UsageFlags,
     inline_exec_lists: HashSet<u32>,
@@ -671,6 +1002,7 @@ struct CEmitter {
     deferred_interp: HashMap<u32, Vec<IrInterpPart>>,
     out: String,
     declared_vars: Vec<HashMap<String, (String, Type)>>,
+    dyn_text_vars: HashSet<String>,
     global_vars: HashSet<String>,
     temp_types: HashMap<u32, Type>,
     tmp_counter: usize,
@@ -692,10 +1024,30 @@ fn collect_vars_in_block(instrs: &[IrInstr], out: &mut HashSet<String>) {
                 | IrOp::IsNotEmpty { val: v, .. }
                 | IrOp::CountOf { val: v, .. }
                 | IrOp::Exists(v)
-                | IrOp::NotExists(v) => collect_vars_in_val(v, out),
-                IrOp::Binary { lhs, rhs, .. } => {
+                | IrOp::NotExists(v)
+                | IrOp::FilesIn(v) => collect_vars_in_val(v, out),
+                IrOp::Binary { lhs, rhs, .. }
+                | IrOp::Split { text: lhs, sep: rhs }
+                | IrOp::Join { list: lhs, sep: rhs } => {
                     collect_vars_in_val(lhs, out);
                     collect_vars_in_val(rhs, out);
+                }
+                IrOp::Replace { old, new, text } => {
+                    collect_vars_in_val(old, out);
+                    collect_vars_in_val(new, out);
+                    collect_vars_in_val(text, out);
+                }
+                IrOp::ListAt {
+                    list,
+                    index,
+                    default,
+                    ..
+                } => {
+                    collect_vars_in_val(list, out);
+                    collect_vars_in_val(index, out);
+                    if let Some(d) = default {
+                        collect_vars_in_val(d, out);
+                    }
                 }
                 IrOp::Interpolate { parts } => {
                     for p in parts {
@@ -709,13 +1061,16 @@ fn collect_vars_in_block(instrs: &[IrInstr], out: &mut HashSet<String>) {
                         collect_vars_in_val(it, out);
                     }
                 }
-                IrOp::MakeMap(_) => {}
+                IrOp::MakeMap(_) | IrOp::Now | IrOp::Timestamp | IrOp::Os | IrOp::Arch => {}
             },
             IrInstr::DeclVar { val, .. } => collect_vars_in_val(val, out),
             IrInstr::AssignVar { val: Some(v), .. } | IrInstr::Return { val: Some(v), .. } => {
                 collect_vars_in_val(v, out);
             }
-            IrInstr::Show { val, .. } | IrInstr::Stop { message: val } => {
+            IrInstr::Show { val, .. }
+            | IrInstr::Stop { message: val }
+            | IrInstr::Exit { code: val }
+            | IrInstr::Sleep { duration: val, .. } => {
                 collect_vars_in_val(val, out);
             }
             IrInstr::If {
@@ -731,6 +1086,12 @@ fn collect_vars_in_block(instrs: &[IrInstr], out: &mut HashSet<String>) {
                 collect_vars_in_val(list, out);
                 collect_vars_in_block(body, out);
             }
+            IrInstr::Repeat { kind, body } => {
+                if let IrRepeatKind::Times(c) = kind {
+                    collect_vars_in_val(c, out);
+                }
+                collect_vars_in_block(body, out);
+            }
             IrInstr::EachMap { map, body, .. } => {
                 out.insert(map.clone());
                 collect_vars_in_block(body, out);
@@ -739,9 +1100,7 @@ fn collect_vars_in_block(instrs: &[IrInstr], out: &mut HashSet<String>) {
                 out.insert(list.clone());
                 collect_vars_in_val(val, out);
             }
-            IrInstr::MapSet {
-                map, key, val, ..
-            } => {
+            IrInstr::MapSet { map, key, val, .. } => {
                 out.insert(map.clone());
                 collect_vars_in_val(key, out);
                 collect_vars_in_val(val, out);
@@ -832,6 +1191,7 @@ pub fn emit_c_from_ir(ir: &IrProgram) -> String {
         deferred_interp: HashMap::new(),
         out: String::with_capacity(2048),
         declared_vars: vec![HashMap::new()],
+        dyn_text_vars: HashSet::new(),
         global_vars: HashSet::new(),
         temp_types: HashMap::new(),
         tmp_counter: 0,
@@ -912,6 +1272,9 @@ impl CEmitter {
         self.push_scope();
         for (p_name, p_ty) in &task.params {
             let c_name = self.declare_c_var(p_name, *p_ty);
+            if *p_ty == Type::Text {
+                self.dyn_text_vars.insert(c_name.clone());
+            }
             self.indent(1);
             let _ = writeln!(self.out, "(void){c_name};");
         }
@@ -947,7 +1310,6 @@ impl CEmitter {
         self.lookup_var(name).map(|(_, ty)| ty).unwrap_or(Type::Text)
     }
 
-    /// Registers a variable in the current C scope, disambiguating if shadowed in the same C block.
     fn declare_c_var(&mut self, name: &str, ty: Type) -> String {
         let already_in_top = self
             .declared_vars
@@ -1004,11 +1366,14 @@ impl CEmitter {
         if self.usage.needs_posix() {
             self.out.push_str("#define _POSIX_C_SOURCE 200809L\n");
         }
-        if self.usage.uses_to_number || self.usage.uses_exec {
+        if self.usage.uses_to_number || self.usage.uses_exec || self.usage.uses_sleep {
             self.out.push_str("#include <errno.h>\n");
         }
         if self.usage.uses_text_map || self.usage.uses_num_map {
             self.out.push_str("#include <stdint.h>\n");
+        }
+        if self.usage.uses_now || self.usage.uses_timestamp || self.usage.uses_sleep {
+            self.out.push_str("#include <time.h>\n");
         }
         self.out
             .push_str("#include <stdbool.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n");
@@ -1018,9 +1383,48 @@ impl CEmitter {
         if self.usage.uses_exec || self.usage.uses_exists {
             self.out.push_str("#include <unistd.h>\n");
         }
+        if self.usage.uses_files_in {
+            self.out.push_str(
+                "#ifdef _WIN32\n#include <windows.h>\n#else\n#include <dirent.h>\n#endif\n",
+            );
+        } else if self.usage.uses_sleep {
+            self.out.push_str("#ifdef _WIN32\n#include <windows.h>\n#endif\n");
+        }
         self.out.push_str(
             "\n#if defined(__GNUC__) || defined(__clang__)\n#define CHANT_UNUSED __attribute__((unused))\n#else\n#define CHANT_UNUSED\n#endif\n\n",
         );
+
+        if self.usage.uses_os {
+            self.out.push_str(
+                r#"#if defined(_WIN32)
+#define CHANT_OS "windows"
+#elif defined(__APPLE__)
+#define CHANT_OS "macos"
+#elif defined(__linux__)
+#define CHANT_OS "linux"
+#else
+#define CHANT_OS "unknown"
+#endif
+
+"#,
+            );
+        }
+
+        if self.usage.uses_arch {
+            self.out.push_str(
+                r#"#if defined(__x86_64__) || defined(_M_X64)
+#define CHANT_ARCH "x64"
+#elif defined(__aarch64__) || defined(_M_ARM64)
+#define CHANT_ARCH "arm64"
+#elif defined(__arm__) || defined(_M_ARM)
+#define CHANT_ARCH "armv7"
+#else
+#define CHANT_ARCH "unknown"
+#endif
+
+"#,
+            );
+        }
 
         if self.usage.uses_text_list {
             self.out.push_str(
@@ -1094,7 +1498,7 @@ static void *chant_arena_alloc(size_t sz) {
     size_t aligned = (sz == 0u ? 8u : (sz + 7u) & ~(size_t)7u);
     ChantArenaChunk *c = chant_arena.head;
     if (!c || c->used + aligned > c->cap) {
-        size_t cap = aligned > 65536u ? aligned : 65536u;
+        size_t cap = aligned > 4096u ? aligned : 4096u;
         ChantArenaChunk *nc = (ChantArenaChunk *)malloc(sizeof(ChantArenaChunk) + cap);
         if (!nc) chant_stop("Out of memory");
         nc->next = c;
@@ -1135,6 +1539,19 @@ CHANT_UNUSED static void chant_arena_reset(ChantArenaMark m) {
                 .push_str("static ChantTextList chant_cli_args = NULL;\n\n");
         }
 
+        if self.usage.needs_strndup() {
+            self.out.push_str(
+                r#"static char *chant_arena_strndup(const char * restrict s, size_t len) {
+    char *copy = (char *)chant_arena_alloc(len + 1);
+    if (len > 0) memcpy(copy, s, len);
+    copy[len] = '\0';
+    return copy;
+}
+
+"#,
+            );
+        }
+
         if self.usage.needs_strdup() {
             self.out.push_str(
                 r#"static char *chant_arena_strdup(const char * restrict s) {
@@ -1158,7 +1575,7 @@ CHANT_UNUSED static void chant_arena_reset(ChantArenaMark m) {
     return l;
 }
 
-static void chant_text_list_add(ChantTextList l, const char *s) {
+CHANT_UNUSED static void chant_text_list_add(ChantTextList l, const char *s) {
     if (l->len == l->cap) {
         size_t next = l->cap == 0 ? 8 : l->cap * 2;
         char **new_items = (char **)chant_arena_alloc(next * sizeof(char *));
@@ -1190,6 +1607,18 @@ static void chant_text_list_add(ChantTextList l, const char *s) {
                 self.out.push_str(
                     r#"static inline void chant_text_list_clear(ChantTextList l) {
     l->len = 0;
+}
+
+"#,
+                );
+            }
+            if self.usage.uses_text_list_at {
+                self.out.push_str(
+                    r#"static inline const char *chant_text_list_at(ChantTextList l, double idx, const char *def) {
+    if (!l || idx < 0.0) return def;
+    size_t i = (size_t)idx;
+    if ((double)i != idx || i >= l->len) return def;
+    return l->items[i];
 }
 
 "#,
@@ -1235,6 +1664,18 @@ static void chant_num_list_add(ChantNumList l, double v) {
 "#,
                 );
             }
+            if self.usage.uses_num_list_at {
+                self.out.push_str(
+                    r#"static inline double chant_num_list_at(ChantNumList l, double idx, double def) {
+    if (!l || idx < 0.0) return def;
+    size_t i = (size_t)idx;
+    if ((double)i != idx || i >= l->len) return def;
+    return l->items[i];
+}
+
+"#,
+                );
+            }
         }
 
         if self.usage.uses_flag_list {
@@ -1275,6 +1716,249 @@ static void chant_flag_list_add(ChantFlagList l, bool v) {
 "#,
                 );
             }
+            if self.usage.uses_flag_list_at {
+                self.out.push_str(
+                    r#"static inline bool chant_flag_list_at(ChantFlagList l, double idx, bool def) {
+    if (!l || idx < 0.0) return def;
+    size_t i = (size_t)idx;
+    if ((double)i != idx || i >= l->len) return def;
+    return l->items[i];
+}
+
+"#,
+                );
+            }
+        }
+
+        if self.usage.uses_now {
+            self.out.push_str(
+                r#"static const char *chant_now(void) {
+    static char buf[32];
+    time_t t = time(NULL);
+    struct tm *tm_info = localtime(&t);
+    if (tm_info && strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", tm_info) > 0) {
+        return buf;
+    }
+    return "1970-01-01 00:00:00";
+}
+
+"#,
+            );
+        }
+
+        if self.usage.uses_timestamp {
+            self.out.push_str(
+                r#"static double chant_timestamp(void) {
+#ifdef _WIN32
+    return (double)time(NULL);
+#else
+    struct timespec ts;
+    if (clock_gettime(CLOCK_REALTIME, &ts) == 0) {
+        return (double)ts.tv_sec + ((double)ts.tv_nsec / 1e9);
+    }
+    return (double)time(NULL);
+#endif
+}
+
+"#,
+            );
+        }
+
+        if self.usage.uses_sleep {
+            self.out.push_str(
+                r#"static void chant_sleep(double duration, int is_ms) {
+    if (duration <= 0.0) return;
+#ifdef _WIN32
+    double ms = is_ms ? duration : (duration * 1000.0);
+    Sleep((DWORD)ms);
+#else
+    double secs = is_ms ? (duration / 1000.0) : duration;
+    struct timespec req;
+    req.tv_sec = (time_t)secs;
+    req.tv_nsec = (long)((secs - (double)req.tv_sec) * 1e9);
+    while (nanosleep(&req, &req) < 0 && errno == EINTR) {}
+#endif
+}
+
+"#,
+            );
+        }
+
+        if self.usage.uses_split {
+            self.out.push_str(
+                r#"static ChantTextList chant_split(const char * restrict s, const char * restrict sep) {
+    ChantTextList out = chant_text_list_new();
+    if (!s) return out;
+    size_t sep_len = sep ? strlen(sep) : 0;
+    if (sep_len == 0) {
+        size_t slen = strlen(s);
+        for (size_t i = 0; i < slen; i++) {
+            if (out->len == out->cap) {
+                size_t next = out->cap == 0 ? 16 : out->cap * 2;
+                char **ni = (char **)chant_arena_alloc(next * sizeof(char *));
+                if (out->len > 0) memcpy(ni, out->items, out->len * sizeof(char *));
+                out->items = ni;
+                out->cap = next;
+            }
+            out->items[out->len++] = chant_arena_strndup(s + i, 1);
+        }
+        return out;
+    }
+    const char *p = s;
+    for (;;) {
+        const char *hit = strstr(p, sep);
+        size_t part_len = hit ? (size_t)(hit - p) : strlen(p);
+        if (out->len == out->cap) {
+            size_t next = out->cap == 0 ? 16 : out->cap * 2;
+            char **ni = (char **)chant_arena_alloc(next * sizeof(char *));
+            if (out->len > 0) memcpy(ni, out->items, out->len * sizeof(char *));
+            out->items = ni;
+            out->cap = next;
+        }
+        out->items[out->len++] = chant_arena_strndup(p, part_len);
+        if (!hit) break;
+        p = hit + sep_len;
+    }
+    return out;
+}
+
+"#,
+            );
+        }
+
+        if self.usage.uses_join {
+            self.out.push_str(
+                r#"static const char *chant_join(ChantTextList l, const char * restrict sep) {
+    if (!l || l->len == 0) return "";
+    size_t sep_len = sep ? strlen(sep) : 0;
+    size_t total = (l->len - 1) * sep_len;
+    for (size_t i = 0; i < l->len; i++) {
+        total += strlen(l->items[i]);
+    }
+    char *buf = (char *)chant_arena_alloc(total + 1);
+    size_t pos = 0;
+    for (size_t i = 0; i < l->len; i++) {
+        if (i > 0 && sep_len > 0) {
+            memcpy(buf + pos, sep, sep_len);
+            pos += sep_len;
+        }
+        size_t ilen = strlen(l->items[i]);
+        if (ilen > 0) {
+            memcpy(buf + pos, l->items[i], ilen);
+            pos += ilen;
+        }
+    }
+    buf[pos] = '\0';
+    return buf;
+}
+
+"#,
+            );
+        }
+
+        if self.usage.uses_replace {
+            self.out.push_str(
+                r#"static const char *chant_replace(const char * restrict old_s, const char * restrict new_s, const char * restrict s) {
+    if (!s) return "";
+    if (!old_s || old_s[0] == '\0') return s;
+    size_t old_len = strlen(old_s);
+    size_t new_len = new_s ? strlen(new_s) : 0;
+    size_t count = 0;
+    const char *p = s;
+    while ((p = strstr(p, old_s)) != NULL) {
+        count++;
+        p += old_len;
+    }
+    if (count == 0) return s;
+    size_t s_len = strlen(s);
+    size_t out_len = s_len + count * new_len - count * old_len;
+    char *buf = (char *)chant_arena_alloc(out_len + 1);
+    size_t pos = 0;
+    p = s;
+    for (;;) {
+        const char *hit = strstr(p, old_s);
+        if (!hit) {
+            size_t tail = strlen(p);
+            if (tail > 0) {
+                memcpy(buf + pos, p, tail);
+                pos += tail;
+            }
+            break;
+        }
+        size_t seg = (size_t)(hit - p);
+        if (seg > 0) {
+            memcpy(buf + pos, p, seg);
+            pos += seg;
+        }
+        if (new_len > 0) {
+            memcpy(buf + pos, new_s, new_len);
+            pos += new_len;
+        }
+        p = hit + old_len;
+    }
+    buf[pos] = '\0';
+    return buf;
+}
+
+"#,
+            );
+        }
+
+        if self.usage.uses_files_in {
+            self.out.push_str(
+                r#"#ifdef _WIN32
+static ChantTextList chant_files_in(const char * restrict dir) {
+    ChantTextList out = chant_text_list_new();
+    if (!dir || dir[0] == '\0') return out;
+    char pattern[1024];
+    size_t dlen = strlen(dir);
+    if (dlen + 3 >= sizeof(pattern)) return out;
+    memcpy(pattern, dir, dlen);
+    if (pattern[dlen - 1] != '\\' && pattern[dlen - 1] != '/') pattern[dlen++] = '\\';
+    pattern[dlen++] = '*';
+    pattern[dlen] = '\0';
+    WIN32_FIND_DATAA ffd;
+    HANDLE h = FindFirstFileA(pattern, &ffd);
+    if (h == INVALID_HANDLE_VALUE) return out;
+    do {
+        if (strcmp(ffd.cFileName, ".") == 0 || strcmp(ffd.cFileName, "..") == 0) continue;
+        if (out->len == out->cap) {
+            size_t next = out->cap == 0 ? 16 : out->cap * 2;
+            char **ni = (char **)chant_arena_alloc(next * sizeof(char *));
+            if (out->len > 0) memcpy(ni, out->items, out->len * sizeof(char *));
+            out->items = ni;
+            out->cap = next;
+        }
+        out->items[out->len++] = chant_arena_strdup(ffd.cFileName);
+    } while (FindNextFileA(h, &ffd) != 0);
+    FindClose(h);
+    return out;
+}
+#else
+static ChantTextList chant_files_in(const char * restrict dir) {
+    ChantTextList out = chant_text_list_new();
+    if (!dir || dir[0] == '\0') return out;
+    DIR *dp = opendir(dir);
+    if (!dp) return out;
+    struct dirent *ent;
+    while ((ent = readdir(dp)) != NULL) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+        if (out->len == out->cap) {
+            size_t next = out->cap == 0 ? 16 : out->cap * 2;
+            char **ni = (char **)chant_arena_alloc(next * sizeof(char *));
+            if (out->len > 0) memcpy(ni, out->items, out->len * sizeof(char *));
+            out->items = ni;
+            out->cap = next;
+        }
+        out->items[out->len++] = chant_arena_strdup(ent->d_name);
+    }
+    closedir(dp);
+    return out;
+}
+#endif
+
+"#,
+            );
         }
 
         if self.usage.uses_ask {
@@ -1439,17 +2123,61 @@ static void chant_flag_list_add(ChantFlagList l, bool v) {
 
         if self.usage.uses_read_text {
             self.out.push_str(
-                r#"static int chant_read_text(const char * restrict path, char * restrict buf, size_t cap) {
-    if (!path || !buf || cap == 0) return 0;
+                r#"static int chant_read_text_dyn(const char * restrict path, char * restrict sbuf, size_t scap, const char ** restrict out) {
+    if (!path || !out) return 0;
     FILE *fp = fopen(path, "rb");
     if (!fp) {
-        buf[0] = '\0';
+        if (sbuf && scap > 0) sbuf[0] = '\0';
+        *out = sbuf ? sbuf : "";
         return 0;
     }
-    size_t n = fread(buf, 1, cap - 1, fp);
-    buf[n] = '\0';
+    if (fseek(fp, 0, SEEK_END) == 0) {
+        long fsz = ftell(fp);
+        if (fsz >= 0 && fseek(fp, 0, SEEK_SET) == 0) {
+            size_t len = (size_t)fsz;
+            char *dst = (sbuf && len < scap) ? sbuf : (char *)chant_arena_alloc(len + 1);
+            size_t n = len > 0 ? fread(dst, 1, len, fp) : 0;
+            dst[n] = '\0';
+            int ok = !ferror(fp);
+            if (fclose(fp) != 0) ok = 0;
+            *out = dst;
+            return ok;
+        }
+    }
+    size_t total = 0;
+    size_t cap = 4096;
+    char *buf = (char *)malloc(cap);
+    if (!buf) {
+        fclose(fp);
+        chant_stop("Out of memory");
+    }
+    for (;;) {
+        if (total + 2048 >= cap) {
+            cap *= 2;
+            char *nb = (char *)realloc(buf, cap);
+            if (!nb) {
+                free(buf);
+                fclose(fp);
+                chant_stop("Out of memory");
+            }
+            buf = nb;
+        }
+        size_t n = fread(buf + total, 1, cap - total - 1, fp);
+        total += n;
+        if (n == 0) break;
+    }
+    buf[total] = '\0';
     int ok = !ferror(fp);
     if (fclose(fp) != 0) ok = 0;
+    if (sbuf && total < scap) {
+        memcpy(sbuf, buf, total + 1);
+        *out = sbuf;
+    } else {
+        char *abuf = (char *)chant_arena_alloc(total + 1);
+        memcpy(abuf, buf, total + 1);
+        *out = abuf;
+    }
+    free(buf);
     return ok;
 }
 
@@ -1493,8 +2221,51 @@ static void chant_flag_list_add(ChantFlagList l, bool v) {
 
         if self.usage.uses_capture_text {
             self.out.push_str(
-                r#"static inline int chant_capture_text(const char * restrict cmd, char * restrict out, size_t cap) {
-    return chant_run(cmd, out, cap);
+                r#"static int chant_capture_text_dyn(const char * restrict cmd, char * restrict sbuf, size_t scap, const char ** restrict out) {
+    if (!cmd || !out) return 0;
+    FILE *fp = popen(cmd, "r");
+    if (!fp) {
+        if (sbuf && scap > 0) sbuf[0] = '\0';
+        *out = sbuf ? sbuf : "";
+        return 0;
+    }
+    size_t total = 0;
+    size_t cap = 4096;
+    char *buf = (char *)malloc(cap);
+    if (!buf) {
+        pclose(fp);
+        chant_stop("Out of memory");
+    }
+    for (;;) {
+        if (total + 2048 >= cap) {
+            cap *= 2;
+            char *nb = (char *)realloc(buf, cap);
+            if (!nb) {
+                free(buf);
+                pclose(fp);
+                chant_stop("Out of memory");
+            }
+            buf = nb;
+        }
+        size_t n = fread(buf + total, 1, cap - total - 1, fp);
+        total += n;
+        if (n == 0) break;
+    }
+    while (total > 0 && (buf[total - 1] == '\n' || buf[total - 1] == '\r')) {
+        total--;
+    }
+    buf[total] = '\0';
+    int ok = (pclose(fp) == 0);
+    if (sbuf && total < scap) {
+        memcpy(sbuf, buf, total + 1);
+        *out = sbuf;
+    } else {
+        char *abuf = (char *)chant_arena_alloc(total + 1);
+        memcpy(abuf, buf, total + 1);
+        *out = abuf;
+    }
+    free(buf);
+    return ok;
 }
 
 "#,
@@ -2112,10 +2883,14 @@ CHANT_UNUSED static int chant_num_map_get(ChantNumMap m, const char *k, double *
                         self.indent(level);
                         match ty {
                             Type::Text => {
-                                let _ = writeln!(
-                                    self.out,
-                                    "chant_copy_text({c_name}, sizeof({c_name}), {val_c});"
-                                );
+                                if self.dyn_text_vars.contains(&c_name) {
+                                    let _ = writeln!(self.out, "{c_name} = {val_c};");
+                                } else {
+                                    let _ = writeln!(
+                                        self.out,
+                                        "chant_copy_text({c_name}, sizeof({c_name}), {val_c});"
+                                    );
+                                }
                             }
                             _ => {
                                 let _ = writeln!(self.out, "{c_name} = {val_c};");
@@ -2252,7 +3027,10 @@ CHANT_UNUSED static int chant_num_map_get(ChantNumMap m, const char *k, double *
                 self.push_scope();
                 let item_c = self.declare_c_var(item, item_ty.to_type());
                 let c_ty = match item_ty {
-                    ElemType::Text => "const char *",
+                    ElemType::Text => {
+                        self.dyn_text_vars.insert(item_c.clone());
+                        "const char *"
+                    }
                     ElemType::Number => "double ",
                     ElemType::Flag => "bool ",
                 };
@@ -2267,10 +3045,73 @@ CHANT_UNUSED static int chant_num_map_get(ChantNumMap m, const char *k, double *
                 self.out.push_str("}\n");
             }
 
+            IrInstr::Repeat { kind, body } => {
+                let reset_arena = block_allocates_in_arena(body, &self.inline_exec_lists)
+                    && !block_mutates_outer_state(body);
+                let mark_var = if reset_arena {
+                    let m = self.next_tmp("mark");
+                    self.indent(level);
+                    let _ = writeln!(self.out, "ChantArenaMark {m} = chant_arena_mark();");
+                    Some(m)
+                } else {
+                    None
+                };
+
+                match kind {
+                    IrRepeatKind::Forever => {
+                        self.indent(level);
+                        self.out.push_str("for (;;) {\n");
+                    }
+                    IrRepeatKind::Times(count_val) => {
+                        let count_c = self.val_to_c(count_val);
+                        let limit_var = self.next_tmp("lim");
+                        let iter_var = self.next_tmp("rep");
+                        self.indent(level);
+                        let _ = writeln!(self.out, "long long {limit_var} = (long long)({count_c});");
+                        self.indent(level);
+                        let _ = writeln!(
+                            self.out,
+                            "for (long long {iter_var} = 0; {iter_var} < {limit_var}; {iter_var}++) {{"
+                        );
+                    }
+                }
+
+                if let Some(ref m) = mark_var {
+                    self.indent(level + 1);
+                    let _ = writeln!(self.out, "chant_arena_reset({m});");
+                }
+                self.push_scope();
+                self.emit_block(body, level + 1);
+                self.pop_scope();
+                self.indent(level);
+                self.out.push_str("}\n");
+
+                if let Some(m) = mark_var {
+                    self.indent(level);
+                    let _ = writeln!(self.out, "chant_arena_reset({m});");
+                }
+            }
+
             IrInstr::Stop { message } => {
                 let msg_c = self.val_to_c(message);
                 self.indent(level);
                 let _ = writeln!(self.out, "chant_stop({msg_c});");
+            }
+
+            IrInstr::Exit { code } => {
+                let code_c = self.val_to_c(code);
+                self.indent(level);
+                let _ = writeln!(self.out, "exit((int)({code_c}));");
+            }
+
+            IrInstr::Sleep { duration, unit } => {
+                let dur_c = self.val_to_c(duration);
+                let is_ms = match unit {
+                    SleepUnit::Ms => 1,
+                    SleepUnit::Sec => 0,
+                };
+                self.indent(level);
+                let _ = writeln!(self.out, "chant_sleep({dur_c}, {is_ms});");
             }
 
             IrInstr::Break => {
@@ -2542,6 +3383,7 @@ CHANT_UNUSED static int chant_num_map_get(ChantNumMap m, const char *k, double *
                 );
                 self.push_scope();
                 let item_c = self.declare_c_var(item, Type::Text);
+                self.dyn_text_vars.insert(item_c.clone());
                 self.indent(level + 1);
                 let _ = writeln!(
                     self.out,
@@ -2734,6 +3576,62 @@ CHANT_UNUSED static int chant_num_map_get(ChantNumMap m, const char *k, double *
                 let args_c: Vec<String> = args.iter().map(|a| self.val_to_c(a)).collect();
                 format!("chant_task_{name}({})", args_c.join(", "))
             }
+            IrOp::Now => "chant_now()".to_string(),
+            IrOp::Timestamp => "chant_timestamp()".to_string(),
+            IrOp::Os => "CHANT_OS".to_string(),
+            IrOp::Arch => "CHANT_ARCH".to_string(),
+            IrOp::Split { text, sep } => {
+                let t_c = self.val_to_c(text);
+                let s_c = self.val_to_c(sep);
+                format!("chant_split({t_c}, {s_c})")
+            }
+            IrOp::Join { list, sep } => {
+                let l_c = self.val_to_c(list);
+                let s_c = self.val_to_c(sep);
+                format!("chant_join({l_c}, {s_c})")
+            }
+            IrOp::Replace { old, new, text } => {
+                let o_c = self.val_to_c(old);
+                let n_c = self.val_to_c(new);
+                let t_c = self.val_to_c(text);
+                format!("chant_replace({o_c}, {n_c}, {t_c})")
+            }
+            IrOp::FilesIn(dir) => {
+                let d_c = self.val_to_c(dir);
+                format!("chant_files_in({d_c})")
+            }
+            IrOp::ListAt {
+                list,
+                elem_ty,
+                index,
+                default,
+            } => {
+                let l_c = self.val_to_c(list);
+                let i_c = self.val_to_c(index);
+                match elem_ty {
+                    ElemType::Text => {
+                        let def_c = default
+                            .as_ref()
+                            .map(|d| self.val_to_c(d))
+                            .unwrap_or_else(|| r#""""#.to_string());
+                        format!("chant_text_list_at({l_c}, {i_c}, {def_c})")
+                    }
+                    ElemType::Number => {
+                        let def_c = default
+                            .as_ref()
+                            .map(|d| self.val_to_c(d))
+                            .unwrap_or_else(|| "0.0".to_string());
+                        format!("chant_num_list_at({l_c}, {i_c}, {def_c})")
+                    }
+                    ElemType::Flag => {
+                        let def_c = default
+                            .as_ref()
+                            .map(|d| self.val_to_c(d))
+                            .unwrap_or_else(|| "false".to_string());
+                        format!("chant_flag_list_at({l_c}, {i_c}, {def_c})")
+                    }
+                }
+            }
             IrOp::Interpolate { .. } | IrOp::MakeList { .. } => unreachable!(),
         };
 
@@ -2829,17 +3727,50 @@ CHANT_UNUSED static int chant_num_map_get(ChantNumMap m, const char *k, double *
         let ok_var = self.next_tmp("ok");
         match mode {
             ReadMode::Text => {
-                let c_target = self.ensure_target_var(target, Type::Text, 4096, level);
                 let fn_name = if is_file {
-                    "chant_read_text"
+                    "chant_read_text_dyn"
                 } else {
-                    "chant_capture_text"
+                    "chant_capture_text_dyn"
                 };
-                self.indent(level);
-                let _ = writeln!(
-                    self.out,
-                    "int {ok_var} = {fn_name}({src_c}, {c_target}, sizeof({c_target}));"
-                );
+                if let Some((existing, _)) = self.lookup_var(target) {
+                    if self.dyn_text_vars.contains(&existing) {
+                        self.indent(level);
+                        let _ = writeln!(
+                            self.out,
+                            "int {ok_var} = {fn_name}({src_c}, NULL, 0, &{existing});"
+                        );
+                    } else {
+                        let ptr_var = self.next_tmp("ptr");
+                        self.indent(level);
+                        let _ = writeln!(self.out, "const char *{ptr_var} = {existing};");
+                        self.indent(level);
+                        let _ = writeln!(
+                            self.out,
+                            "int {ok_var} = {fn_name}({src_c}, {existing}, sizeof({existing}), &{ptr_var});"
+                        );
+                        self.indent(level);
+                        let _ = writeln!(
+                            self.out,
+                            "if ({ptr_var} != {existing}) {{ chant_copy_text({existing}, sizeof({existing}), {ptr_var}); }}"
+                        );
+                    }
+                } else {
+                    let sbuf_var = self.next_tmp("sbuf");
+                    let c_target = self.declare_c_var(target, Type::Text);
+                    self.dyn_text_vars.insert(c_target.clone());
+                    self.indent(level);
+                    let _ = writeln!(self.out, "char {sbuf_var}[4096] = \"\";");
+                    self.indent(level);
+                    let _ = writeln!(
+                        self.out,
+                        "CHANT_UNUSED const char *{c_target} = {sbuf_var};"
+                    );
+                    self.indent(level);
+                    let _ = writeln!(
+                        self.out,
+                        "int {ok_var} = {fn_name}({src_c}, {sbuf_var}, sizeof({sbuf_var}), &{c_target});"
+                    );
+                }
             }
             ReadMode::Lines => {
                 let c_target =
@@ -2942,6 +3873,7 @@ fn escape_c_str(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            '\x1b' => out.push_str("\\033"),
             _ => out.push(c),
         }
     }

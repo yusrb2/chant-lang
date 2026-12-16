@@ -5,13 +5,16 @@ use std::env;
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 use std::process::{self, Command, Stdio};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chant_codegen::{c_backend, rust_peek};
 use chant_core::ast::{
-    AssignOp, BinOp, ExprId, ExprKind, Guard, MapValType, ReadMode, StmtId, StmtKind, UnaryOp,
+    AssignOp, BinOp, ExprId, ExprKind, Guard, MapValType, ReadMode, SleepUnit, StmtId, StmtKind,
+    UnaryOp,
 };
 use chant_core::checker::CheckedProgram;
 use chant_core::lexer::{self, InterpPart};
@@ -40,6 +43,9 @@ fn main() {
         "lsp" => lsp::run_stdio(),
         "watch" => cmd_watch(&args[1..]),
         "-e" | "--eval" => cmd_eval(&args[1..]),
+        other if other.ends_with(".chs") || Path::new(other).is_file() => {
+            cmd_run_direct(other, &args[1..])
+        }
         other => {
             eprintln!("Unknown subcommand `{other}`.\n");
             print_usage();
@@ -56,7 +62,8 @@ fn print_usage() {
     println!(
         "chant {VERSION} — Minimalist zero-runtime compiler for safe native Linux binaries\n\n\
          USAGE:\n\
-         \tchant <COMMAND> [OPTIONS]\n\n\
+         \tchant <COMMAND> [OPTIONS]\n\
+         \tchant <file.chs> [ARGS...]             Run directly (supports #!/usr/bin/env chant)\n\n\
          COMMANDS:\n\
          \tnew <file.chs>                         Scaffold a starter Chant script\n\
          \tcheck <file.chs>                       Validate syntax, types, and Mentor Guardrails\n\
@@ -334,14 +341,19 @@ fn compile_to_native(checked: &CheckedProgram<'_>, out: &Path) -> Result<(), Str
     let mut compiler_used = "gcc";
     let status = Command::new("gcc")
         .args([
-            "-Os",
+            "-O2",
             "-std=c99",
             "-Wall",
             "-Wextra",
             "-Werror",
+            "-fno-unwind-tables",
+            "-fno-asynchronous-unwind-tables",
+            "-fno-ident",
             "-ffunction-sections",
             "-fdata-sections",
             "-Wl,--gc-sections",
+            "-Wl,-O1",
+            "-Wl,--as-needed",
             "-s",
         ])
         .arg(&tmp_c)
@@ -387,14 +399,19 @@ fn compile_to_native_static(
     let tmp_c = write_temp_c(checked)?;
     let static_flags = [
         "-static",
-        "-Os",
+        "-O2",
         "-std=c99",
         "-Wall",
         "-Wextra",
         "-Werror",
+        "-fno-unwind-tables",
+        "-fno-asynchronous-unwind-tables",
+        "-fno-ident",
         "-ffunction-sections",
         "-fdata-sections",
         "-Wl,--gc-sections",
+        "-Wl,-O1",
+        "-Wl,--as-needed",
         "-s",
     ];
 
@@ -523,7 +540,32 @@ fn resolve_cache_dir() -> PathBuf {
     PathBuf::from("/tmp/chant-cache")
 }
 
+fn cmd_run_direct(path: &str, raw_args: &[String]) -> i32 {
+    let source = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("Failed to read `{path}`: {e}");
+            return 1;
+        }
+    };
+    let script_args: Vec<&str> = raw_args.iter().map(String::as_str).collect();
+    execute_chant_source(
+        &source,
+        path,
+        Some(Path::new(path)),
+        false,
+        false,
+        false,
+        &script_args,
+        true,
+    )
+}
+
 fn cmd_run(args: &[String]) -> i32 {
+    cmd_run_with_exec_mode(args, true)
+}
+
+fn cmd_run_with_exec_mode(args: &[String], replace_process: bool) -> i32 {
     let mut file_path: Option<&str> = None;
     let mut dry_run = false;
     let mut no_cache = false;
@@ -576,6 +618,7 @@ fn cmd_run(args: &[String]) -> i32 {
         no_cache,
         verbose,
         &script_args,
+        replace_process,
     )
 }
 
@@ -625,6 +668,7 @@ fn cmd_eval(args: &[String]) -> i32 {
         no_cache,
         verbose,
         &script_args,
+        true,
     )
 }
 
@@ -672,6 +716,7 @@ fn execute_chant_source(
     no_cache: bool,
     verbose: bool,
     script_args: &[&str],
+    replace_process: bool,
 ) -> i32 {
     if dry_run {
         let Ok((_, checked)) = load_and_check(source.to_string(), display_name, entry_path) else {
@@ -772,6 +817,16 @@ fn execute_chant_source(
         }
     }
 
+    #[cfg(unix)]
+    if replace_process {
+        let err = Command::new(&cached_bin).args(script_args).exec();
+        eprintln!("Failed to exec cached binary `{}`: {err}", cached_bin.display());
+        return 1;
+    }
+
+    #[cfg(not(unix))]
+    let _ = replace_process;
+
     let run_res = Command::new(&cached_bin)
         .args(script_args)
         .stdin(Stdio::inherit())
@@ -870,7 +925,7 @@ fn run_watch_action(path: &str, auto_run: bool, verbose: bool) {
         if verbose {
             run_args.push("--verbose".to_string());
         }
-        let code = cmd_run(&run_args);
+        let code = cmd_run_with_exec_mode(&run_args, false);
         println!("\n[chant watch] Exit code: {code} (watching `{path}`...)");
     } else {
         let _ = cmd_check(&[path.to_string()]);
@@ -1141,6 +1196,7 @@ enum SimFlow {
     Break,
     Continue,
     Return(Option<SimVal>),
+    Exit(i32),
     Stop(String),
 }
 
@@ -1218,6 +1274,10 @@ fn simulate_dry_run(checked: &CheckedProgram<'_>, script_args: &[&str]) -> i32 {
         SimFlow::Stop(msg) => {
             println!("[DRY-RUN] Stopped: {msg}");
             1
+        }
+        SimFlow::Exit(code) => {
+            println!("[DRY-RUN] Exited with code {code}.");
+            code
         }
         _ => {
             println!("[DRY-RUN] Simulation completed cleanly.");
@@ -1318,6 +1378,21 @@ impl<'a, 'src> DryRunner<'a, 'src> {
             StmtKind::Stop { message } => {
                 return SimFlow::Stop(self.eval_expr(message).display());
             }
+            StmtKind::Exit { code } => {
+                let c = match self.eval_expr(code) {
+                    SimVal::Number(n) => n as i32,
+                    _ => 0,
+                };
+                return SimFlow::Exit(c);
+            }
+            StmtKind::Sleep { duration, unit } => {
+                let d = self.eval_expr(duration).display();
+                let label = match unit {
+                    SleepUnit::Ms => "ms",
+                    SleepUnit::Sec => "s",
+                };
+                println!("[DRY-RUN] skipped sleep {d} {label}");
+            }
             StmtKind::Break => return SimFlow::Break,
             StmtKind::Skip => return SimFlow::Continue,
             StmtKind::Add { value, list, .. } => {
@@ -1356,7 +1431,7 @@ impl<'a, 'src> DryRunner<'a, 'src> {
                     match self.exec_block(&body) {
                         SimFlow::Next | SimFlow::Continue => {}
                         SimFlow::Break => break,
-                        early @ (SimFlow::Stop(_) | SimFlow::Return(_)) => {
+                        early @ (SimFlow::Stop(_) | SimFlow::Exit(_) | SimFlow::Return(_)) => {
                             if let Some(old) = prev {
                                 self.env.insert(item, old);
                             } else {
@@ -1466,13 +1541,13 @@ impl<'a, 'src> DryRunner<'a, 'src> {
             StmtKind::Task { .. } | StmtKind::Import { .. } => {}
             StmtKind::Do { name, .. } => {
                 let (_, flow) = self.invoke_sim_task(name, &[]);
-                if let SimFlow::Stop(_) = flow {
+                if matches!(flow, SimFlow::Stop(_) | SimFlow::Exit(_)) {
                     return flow;
                 }
             }
             StmtKind::Call { name, args, .. } => {
                 let (_, flow) = self.invoke_sim_task(name, &args);
-                if let SimFlow::Stop(_) = flow {
+                if matches!(flow, SimFlow::Stop(_) | SimFlow::Exit(_)) {
                     return flow;
                 }
             }
@@ -1605,6 +1680,30 @@ impl<'a, 'src> DryRunner<'a, 'src> {
                     return self.exec_guard(guard.as_ref());
                 }
             }
+            StmtKind::Repeat { kind, body } => match kind {
+                chant_core::ast::RepeatKind::Forever => {
+                    for _ in 0..1000 {
+                        match self.exec_block(&body) {
+                            SimFlow::Next | SimFlow::Continue => {}
+                            SimFlow::Break => break,
+                            other => return other,
+                        }
+                    }
+                }
+                chant_core::ast::RepeatKind::Times(count_expr) => {
+                    let n = match self.eval_expr(count_expr) {
+                        SimVal::Number(v) => v.max(0.0) as usize,
+                        _ => 0,
+                    };
+                    for _ in 0..n {
+                        match self.exec_block(&body) {
+                            SimFlow::Next | SimFlow::Continue => {}
+                            SimFlow::Break => break,
+                            other => return other,
+                        }
+                    }
+                }
+            },
         }
         if let Some(msg) = self.stopped.take() {
             return SimFlow::Stop(msg);
@@ -1639,6 +1738,7 @@ impl<'a, 'src> DryRunner<'a, 'src> {
         match flow {
             SimFlow::Return(val) => (val, SimFlow::Next),
             SimFlow::Stop(msg) => (None, SimFlow::Stop(msg)),
+            SimFlow::Exit(code) => (None, SimFlow::Exit(code)),
             _ => (None, SimFlow::Next),
         }
     }
@@ -1688,6 +1788,85 @@ impl<'a, 'src> DryRunner<'a, 'src> {
                     .map(|s| SimVal::Text(s.clone()))
                     .collect(),
             ),
+            ExprKind::Now => SimVal::Text("2026-01-01 00:00:00".to_string()),
+            ExprKind::Timestamp => {
+                let secs = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs_f64())
+                    .unwrap_or(0.0);
+                SimVal::Number(secs)
+            }
+            ExprKind::Os => SimVal::Text(env::consts::OS.to_string()),
+            ExprKind::Arch => {
+                let a = match env::consts::ARCH {
+                    "x86_64" => "x64",
+                    "aarch64" => "arm64",
+                    "arm" => "armv7",
+                    other => other,
+                };
+                SimVal::Text(a.to_string())
+            }
+            ExprKind::Split { text, sep } => {
+                let t = self.eval_expr(*text).display();
+                let s = self.eval_expr(*sep).display();
+                let items = if s.is_empty() {
+                    t.chars().map(|c| SimVal::Text(c.to_string())).collect()
+                } else {
+                    t.split(&s).map(|p| SimVal::Text(p.to_string())).collect()
+                };
+                SimVal::List(items)
+            }
+            ExprKind::ListAt {
+                list,
+                index,
+                default,
+            } => {
+                let l_val = self.eval_expr(*list);
+                let idx_val = self.eval_expr(*index);
+                let def_val = default.map(|d| self.eval_expr(d));
+                let valid_item = match (&l_val, &idx_val) {
+                    (SimVal::List(items), SimVal::Number(n))
+                        if n.is_finite() && *n >= 0.0 && n.fract() == 0.0 =>
+                    {
+                        items.get(*n as usize).cloned()
+                    }
+                    _ => None,
+                };
+                valid_item.or(def_val).unwrap_or_else(|| match &l_val {
+                    SimVal::List(items) => match items.first() {
+                        Some(SimVal::Number(_)) => SimVal::Number(0.0),
+                        Some(SimVal::Flag(_)) => SimVal::Flag(false),
+                        _ => SimVal::Text(String::new()),
+                    },
+                    _ => SimVal::Text(String::new()),
+                })
+            }
+            ExprKind::Join { list, sep } => {
+                let s = self.eval_expr(*sep).display();
+                let joined = match self.eval_expr(*list) {
+                    SimVal::List(items) => items
+                        .iter()
+                        .map(SimVal::display)
+                        .collect::<Vec<_>>()
+                        .join(&s),
+                    other => other.display(),
+                };
+                SimVal::Text(joined)
+            }
+            ExprKind::Replace { old, new, text } => {
+                let o = self.eval_expr(*old).display();
+                let n = self.eval_expr(*new).display();
+                let t = self.eval_expr(*text).display();
+                SimVal::Text(t.replace(&o, &n))
+            }
+            ExprKind::FilesIn(dir) => {
+                let d = self.eval_expr(*dir).display();
+                println!("[DRY-RUN] skipped OS directory scan: `{d}`");
+                SimVal::List(vec![
+                    SimVal::Text("file1.log".to_string()),
+                    SimVal::Text("file2.log".to_string()),
+                ])
+            }
             ExprKind::Unary { op, expr } => match (op, self.eval_expr(*expr)) {
                 (UnaryOp::Neg, SimVal::Number(n)) => SimVal::Number(-n),
                 (UnaryOp::Not, SimVal::Flag(b)) => SimVal::Flag(!b),
@@ -1724,8 +1903,10 @@ impl<'a, 'src> DryRunner<'a, 'src> {
             }
             ExprKind::Call { name, args, .. } => {
                 let (ret, flow) = self.invoke_sim_task(name, args);
-                if let SimFlow::Stop(msg) = flow {
-                    self.stopped = Some(msg);
+                match flow {
+                    SimFlow::Stop(msg) => self.stopped = Some(msg),
+                    SimFlow::Exit(code) => self.stopped = Some(format!("exited with code {code}")),
+                    _ => {}
                 }
                 ret.unwrap_or_else(|| SimVal::Text(String::new()))
             }
@@ -1776,6 +1957,9 @@ fn push_unescaped_lit(out: &mut String, raw: &str) {
     while let Some(c) = chars.next() {
         if c == '\\' {
             match chars.next() {
+                Some('[') => out.push('['),
+                Some(']') => out.push(']'),
+                Some('e') => out.push('\x1b'),
                 Some('n') => out.push('\n'),
                 Some('r') => out.push('\r'),
                 Some('t') => out.push('\t'),

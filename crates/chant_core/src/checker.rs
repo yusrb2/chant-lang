@@ -1,6 +1,6 @@
 use crate::ast::{
-    AssignOp, BinOp, ElemType, ExprId, ExprKind, Guard, MapValType, Program, ReadMode, StmtId,
-    StmtKind, Type, UnaryOp,
+    AssignOp, BinOp, ElemType, ExprId, ExprKind, Guard, MapValType, Program, ReadMode, RepeatKind,
+    StmtId, StmtKind, Type, UnaryOp,
 };
 use crate::diagnostics::Diagnostic;
 use crate::lexer::InterpPart;
@@ -736,6 +736,36 @@ impl<'src> Checker<'src> {
                 }
             }
 
+            StmtKind::Exit { code } => {
+                let eval = self.check_expr(code);
+                if let Some(ty) = eval.ty {
+                    if ty != Type::Number {
+                        self.diags.push(Diagnostic::error(
+                            "E001",
+                            "Strict Type Lock Violation",
+                            format!("`exit` status code must be NUMBER, found {ty}."),
+                            "Provide a numeric exit code, e.g. `exit 0` or `exit 1`.",
+                            self.program.expr(code).span,
+                        ));
+                    }
+                }
+            }
+
+            StmtKind::Sleep { duration, .. } => {
+                let eval = self.check_expr(duration);
+                if let Some(ty) = eval.ty {
+                    if ty != Type::Number {
+                        self.diags.push(Diagnostic::error(
+                            "E001",
+                            "Strict Type Lock Violation",
+                            format!("`sleep` duration must be NUMBER, found {ty}."),
+                            "Provide a numeric duration, e.g. `sleep 500 ms` or `sleep 2 s`.",
+                            self.program.expr(duration).span,
+                        ));
+                    }
+                }
+            }
+
             StmtKind::Break => {
                 if self.loop_depth == 0 {
                     self.diags.push(Diagnostic::error(
@@ -840,6 +870,45 @@ impl<'src> Checker<'src> {
                     tainted: list_tainted,
                     span: item_span,
                 });
+                self.loop_depth += 1;
+                self.check_block(&body, next_depth);
+                self.loop_depth -= 1;
+                self.pop_scope();
+            }
+
+            StmtKind::Repeat { kind, body } => {
+                match kind {
+                    RepeatKind::Forever => {
+                        if !block_has_daemon_pacing_or_exit(&self.program, &body) {
+                            self.diags.push(Diagnostic::error(
+                                "E026",
+                                "Unthrottled `repeat forever` Loop",
+                                "`repeat forever:` must include `sleep`, `stop`, `exit`, or `return` to prevent an unthrottled 100% CPU busy-spin.",
+                                "Add a pacing delay like `sleep 1 s` or a conditional exit (`stop` / `exit 0`) inside the loop.",
+                                stmt.span,
+                            ));
+                        }
+                    }
+                    RepeatKind::Times(count) => {
+                        let eval = self.check_expr(count);
+                        if let Some(ty) = eval.ty {
+                            if ty != Type::Number {
+                                self.diags.push(Diagnostic::error(
+                                    "E001",
+                                    "Strict Type Lock Violation",
+                                    format!("`repeat ... times` count must be NUMBER, found {ty}."),
+                                    "Provide a numeric iteration count, e.g. `repeat 5 times:`.",
+                                    self.program.expr(count).span,
+                                ));
+                            }
+                        }
+                    }
+                }
+
+                let next_depth = depth + 1;
+                self.check_depth(next_depth, stmt.span, "Loop");
+
+                self.push_scope();
                 self.loop_depth += 1;
                 self.check_block(&body, next_depth);
                 self.loop_depth -= 1;
@@ -1487,6 +1556,252 @@ impl<'src> Checker<'src> {
                 ty: Some(Type::List(Some(ElemType::Text))),
                 tainted: true,
             },
+            ExprKind::Now => ExprEval {
+                ty: Some(Type::Text),
+                tainted: false,
+            },
+            ExprKind::Timestamp => ExprEval {
+                ty: Some(Type::Number),
+                tainted: false,
+            },
+            ExprKind::Os | ExprKind::Arch => ExprEval {
+                ty: Some(Type::Text),
+                tainted: false,
+            },
+            ExprKind::Split { text, sep } => {
+                let t_eval = self.check_expr(text);
+                let s_eval = self.check_expr(sep);
+                let ok_t = match t_eval.ty {
+                    Some(Type::Text) => true,
+                    Some(other) => {
+                        self.diags.push(Diagnostic::error(
+                            "E001",
+                            "Strict Type Lock Violation",
+                            format!("`split` requires a TEXT input, found {other}."),
+                            "Pass a TEXT value to `split ... by ...`.",
+                            self.program.expr(text).span,
+                        ));
+                        false
+                    }
+                    None => false,
+                };
+                let ok_s = match s_eval.ty {
+                    Some(Type::Text) => true,
+                    Some(other) => {
+                        self.diags.push(Diagnostic::error(
+                            "E001",
+                            "Strict Type Lock Violation",
+                            format!("`split` delimiter must be TEXT, found {other}."),
+                            "Pass a TEXT delimiter after `by`.",
+                            self.program.expr(sep).span,
+                        ));
+                        false
+                    }
+                    None => false,
+                };
+                if ok_t && ok_s {
+                    ExprEval {
+                        ty: Some(Type::List(Some(ElemType::Text))),
+                        tainted: t_eval.tainted || s_eval.tainted,
+                    }
+                } else {
+                    ExprEval {
+                        ty: None,
+                        tainted: false,
+                    }
+                }
+            }
+            ExprKind::Join { list, sep } => {
+                let l_eval = self.check_expr(list);
+                let s_eval = self.check_expr(sep);
+                let ok_l = match l_eval.ty {
+                    Some(Type::List(Some(ElemType::Text)) | Type::List(None)) => true,
+                    Some(other) => {
+                        self.diags.push(Diagnostic::error(
+                            "E001",
+                            "Strict Type Lock Violation",
+                            format!("`join` requires a LIST of TEXT, found {other}."),
+                            "Pass a LIST of TEXT to `join ... with ...`.",
+                            self.program.expr(list).span,
+                        ));
+                        false
+                    }
+                    None => false,
+                };
+                let ok_s = match s_eval.ty {
+                    Some(Type::Text) => true,
+                    Some(other) => {
+                        self.diags.push(Diagnostic::error(
+                            "E001",
+                            "Strict Type Lock Violation",
+                            format!("`join` separator must be TEXT, found {other}."),
+                            "Pass a TEXT separator after `with`.",
+                            self.program.expr(sep).span,
+                        ));
+                        false
+                    }
+                    None => false,
+                };
+                if ok_l && ok_s {
+                    ExprEval {
+                        ty: Some(Type::Text),
+                        tainted: l_eval.tainted || s_eval.tainted,
+                    }
+                } else {
+                    ExprEval {
+                        ty: None,
+                        tainted: false,
+                    }
+                }
+            }
+            ExprKind::Replace { old, new, text } => {
+                let o_eval = self.check_expr(old);
+                let n_eval = self.check_expr(new);
+                let t_eval = self.check_expr(text);
+                let mut ok = true;
+                for (val_eval, id, role) in [
+                    (&o_eval, old, "search pattern"),
+                    (&n_eval, new, "replacement"),
+                    (&t_eval, text, "target"),
+                ] {
+                    match val_eval.ty {
+                        Some(Type::Text) => {}
+                        Some(other) => {
+                            self.diags.push(Diagnostic::error(
+                                "E001",
+                                "Strict Type Lock Violation",
+                                format!("`replace` {role} must be TEXT, found {other}."),
+                                "Pass TEXT operands to `replace ... with ... in ...`.",
+                                self.program.expr(id).span,
+                            ));
+                            ok = false;
+                        }
+                        None => ok = false,
+                    }
+                }
+                if ok {
+                    ExprEval {
+                        ty: Some(Type::Text),
+                        tainted: o_eval.tainted || n_eval.tainted || t_eval.tainted,
+                    }
+                } else {
+                    ExprEval {
+                        ty: None,
+                        tainted: false,
+                    }
+                }
+            }
+            ExprKind::FilesIn(dir_id) => {
+                let d_eval = self.check_expr(dir_id);
+                match d_eval.ty {
+                    Some(Type::Text) => ExprEval {
+                        ty: Some(Type::List(Some(ElemType::Text))),
+                        tainted: true,
+                    },
+                    Some(other) => {
+                        self.diags.push(Diagnostic::error(
+                            "E001",
+                            "Strict Type Lock Violation",
+                            format!("`files in` requires a TEXT directory path, found {other}."),
+                            "Pass a TEXT directory path to `files in`.",
+                            self.program.expr(dir_id).span,
+                        ));
+                        ExprEval {
+                            ty: None,
+                            tainted: false,
+                        }
+                    }
+                    None => ExprEval {
+                        ty: None,
+                        tainted: false,
+                    },
+                }
+            }
+            ExprKind::ListAt {
+                list,
+                index,
+                default,
+            } => {
+                let l_eval = self.check_expr(list);
+                let i_eval = self.check_expr(index);
+                let ok_i = match i_eval.ty {
+                    Some(Type::Number) => true,
+                    Some(other) => {
+                        self.diags.push(Diagnostic::error(
+                            "E001",
+                            "Strict Type Lock Violation",
+                            format!("`at` index must be NUMBER, found {other}."),
+                            "Pass a numeric index, e.g. `at 0 in [items]`.",
+                            self.program.expr(index).span,
+                        ));
+                        false
+                    }
+                    None => false,
+                };
+                let elem_ty = match l_eval.ty {
+                    Some(Type::List(Some(et))) => Some(et),
+                    Some(Type::List(None)) => {
+                        self.diags.push(Diagnostic::error(
+                            "E001",
+                            "Strict Type Lock Violation",
+                            "Cannot index into an empty untyped list `[]`.",
+                            "Populate the list with typed items before indexing with `at`.",
+                            self.program.expr(list).span,
+                        ));
+                        None
+                    }
+                    Some(other) => {
+                        self.diags.push(Diagnostic::error(
+                            "E001",
+                            "Strict Type Lock Violation",
+                            format!("`at ... in ...` requires a LIST, found {other}."),
+                            "Pass a LIST variable after `in`.",
+                            self.program.expr(list).span,
+                        ));
+                        None
+                    }
+                    None => None,
+                };
+                let mut def_tainted = false;
+                let mut ok_d = true;
+                if let Some(def_id) = default {
+                    let d_eval = self.check_expr(def_id);
+                    def_tainted = d_eval.tainted;
+                    if let (Some(et), Some(dt)) = (elem_ty, d_eval.ty) {
+                        let expected = et.to_type();
+                        if dt != expected {
+                            self.diags.push(Diagnostic::error(
+                                "E001",
+                                "Strict Type Lock Violation",
+                                format!(
+                                    "`at ... or <default>` fallback must be {expected}, found {dt}."
+                                ),
+                                format!("Provide a {expected} fallback value after `or`."),
+                                self.program.expr(def_id).span,
+                            ));
+                            ok_d = false;
+                        }
+                    }
+                }
+                if ok_i && ok_d {
+                    if let Some(et) = elem_ty {
+                        ExprEval {
+                            ty: Some(et.to_type()),
+                            tainted: l_eval.tainted || i_eval.tainted || def_tainted,
+                        }
+                    } else {
+                        ExprEval {
+                            ty: None,
+                            tainted: false,
+                        }
+                    }
+                } else {
+                    ExprEval {
+                        ty: None,
+                        tainted: false,
+                    }
+                }
+            }
             ExprKind::List(items) => {
                 let mut elem_ty: Option<ElemType> = None;
                 let mut tainted = false;
@@ -1940,10 +2255,73 @@ impl<'src> Checker<'src> {
     }
 }
 
+fn block_has_daemon_pacing_or_exit<'src>(program: &Program<'src>, stmts: &[StmtId]) -> bool {
+    for &id in stmts {
+        match &program.stmt(id).kind {
+            StmtKind::Sleep { .. }
+            | StmtKind::Break
+            | StmtKind::Stop { .. }
+            | StmtKind::Exit { .. }
+            | StmtKind::Return { .. } => return true,
+            StmtKind::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                if block_has_daemon_pacing_or_exit(program, then_body)
+                    || else_body
+                        .as_ref()
+                        .is_some_and(|eb| block_has_daemon_pacing_or_exit(program, eb))
+                {
+                    return true;
+                }
+            }
+            StmtKind::Each { body, .. } | StmtKind::Repeat { body, .. } => {
+                if block_has_daemon_pacing_or_exit(program, body) {
+                    return true;
+                }
+            }
+            StmtKind::Ask { guard, .. }
+            | StmtKind::ToNumber { guard, .. }
+            | StmtKind::Read { guard, .. }
+            | StmtKind::Write { guard, .. }
+            | StmtKind::Capture { guard, .. }
+            | StmtKind::Run { guard, .. }
+            | StmtKind::RunExec { guard, .. }
+            | StmtKind::Env { guard, .. }
+            | StmtKind::Arg { guard, .. }
+            | StmtKind::Extract { guard, .. } => {
+                if guard_has_pacing_or_exit(program, guard.as_ref()) {
+                    return true;
+                }
+            }
+            StmtKind::MapGet {
+                default_val: None,
+                guard,
+                ..
+            } => {
+                if guard_has_pacing_or_exit(program, guard.as_ref()) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn guard_has_pacing_or_exit<'src>(program: &Program<'src>, guard: Option<&Guard>) -> bool {
+    match guard {
+        Some(Guard::Stop { .. }) => true,
+        Some(Guard::Block { body, .. }) => block_has_daemon_pacing_or_exit(program, body),
+        _ => false,
+    }
+}
+
 fn block_definitely_returns<'src>(program: &Program<'src>, stmts: &[StmtId]) -> bool {
     for &id in stmts {
         match &program.stmt(id).kind {
-            StmtKind::Return { .. } | StmtKind::Stop { .. } => return true,
+            StmtKind::Return { .. } | StmtKind::Stop { .. } | StmtKind::Exit { .. } => return true,
             StmtKind::If {
                 then_body,
                 else_body: Some(eb),
@@ -1963,7 +2341,29 @@ fn block_definitely_returns<'src>(program: &Program<'src>, stmts: &[StmtId]) -> 
 
 fn expr_is_precheckable<'src>(checker: &Checker<'src>, id: ExprId) -> bool {
     match &checker.program.expr(id).kind {
-        ExprKind::Call { .. } | ExprKind::Args => false,
+        ExprKind::Call { .. }
+        | ExprKind::Args
+        | ExprKind::Now
+        | ExprKind::Timestamp
+        | ExprKind::FilesIn(_) => false,
+        ExprKind::Os | ExprKind::Arch => true,
+        ExprKind::Split { text, sep } | ExprKind::Join { list: text, sep } => {
+            expr_is_precheckable(checker, *text) && expr_is_precheckable(checker, *sep)
+        }
+        ExprKind::ListAt {
+            list,
+            index,
+            default,
+        } => {
+            expr_is_precheckable(checker, *list)
+                && expr_is_precheckable(checker, *index)
+                && default.is_none_or(|d| expr_is_precheckable(checker, d))
+        }
+        ExprKind::Replace { old, new, text } => {
+            expr_is_precheckable(checker, *old)
+                && expr_is_precheckable(checker, *new)
+                && expr_is_precheckable(checker, *text)
+        }
         ExprKind::Var(name) => checker.lookup(name).is_some(),
         ExprKind::Str { parts, .. } => parts.iter().all(|p| match p {
             InterpPart::Lit(_) => true,

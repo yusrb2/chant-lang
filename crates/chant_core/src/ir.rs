@@ -1,8 +1,8 @@
 use std::fmt::{self, Write};
 
 use crate::ast::{
-    AssignOp, BinOp, ElemType, ExprId, ExprKind, Guard, MapValType, ReadMode, StmtId, StmtKind,
-    Type, UnaryOp,
+    AssignOp, BinOp, ElemType, ExprId, ExprKind, Guard, MapValType, ReadMode, RepeatKind,
+    SleepUnit, StmtId, StmtKind, Type, UnaryOp,
 };
 use crate::checker::CheckedProgram;
 use crate::lexer::InterpPart;
@@ -83,6 +83,37 @@ pub enum IrOp {
         name: String,
         args: Vec<IrValue>,
     },
+    Now,
+    Timestamp,
+    Os,
+    Arch,
+    Split {
+        text: IrValue,
+        sep: IrValue,
+    },
+    Join {
+        list: IrValue,
+        sep: IrValue,
+    },
+    Replace {
+        old: IrValue,
+        new: IrValue,
+        text: IrValue,
+    },
+    FilesIn(IrValue),
+    ListAt {
+        list: IrValue,
+        elem_ty: ElemType,
+        index: IrValue,
+        default: Option<IrValue>,
+    },
+}
+
+/// Lowered loop bound for `repeat forever:` or `repeat <N> times:`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum IrRepeatKind {
+    Forever,
+    Times(IrValue),
 }
 
 /// Lowered failure guard attached to risky I/O or OS instructions.
@@ -124,10 +155,21 @@ pub enum IrInstr {
         list: IrValue,
         body: Vec<IrInstr>,
     },
+    Repeat {
+        kind: IrRepeatKind,
+        body: Vec<IrInstr>,
+    },
     Break,
     Continue,
     Stop {
         message: IrValue,
+    },
+    Exit {
+        code: IrValue,
+    },
+    Sleep {
+        duration: IrValue,
+        unit: SleepUnit,
     },
     CallTask {
         name: String,
@@ -505,6 +547,19 @@ impl<'a, 'src> Lowerer<'a, 'src> {
                 out.push(IrInstr::Stop { message: msg_val });
             }
 
+            StmtKind::Exit { code } => {
+                let code_val = self.lower_expr(code, out);
+                out.push(IrInstr::Exit { code: code_val });
+            }
+
+            StmtKind::Sleep { duration, unit } => {
+                let dur_val = self.lower_expr(duration, out);
+                out.push(IrInstr::Sleep {
+                    duration: dur_val,
+                    unit,
+                });
+            }
+
             StmtKind::Break => out.push(IrInstr::Break),
             StmtKind::Skip => out.push(IrInstr::Continue),
 
@@ -531,6 +586,21 @@ impl<'a, 'src> Lowerer<'a, 'src> {
                     list: list.to_string(),
                     elem_ty,
                     val,
+                });
+            }
+
+            StmtKind::Repeat { kind, body } => {
+                let ir_kind = match kind {
+                    RepeatKind::Forever => IrRepeatKind::Forever,
+                    RepeatKind::Times(count) => IrRepeatKind::Times(self.lower_expr(count, out)),
+                };
+                self.push_scope();
+                let mut ir_body = Vec::with_capacity(body.len());
+                self.lower_block(&body, &mut ir_body);
+                self.pop_scope();
+                out.push(IrInstr::Repeat {
+                    kind: ir_kind,
+                    body: ir_body,
                 });
             }
 
@@ -1036,6 +1106,121 @@ impl<'a, 'src> Lowerer<'a, 'src> {
                 });
                 IrValue::Temp(dst)
             }
+            ExprKind::Now => {
+                let dst = self.alloc_temp();
+                out.push(IrInstr::AssignTemp {
+                    dst,
+                    ty: Type::Text,
+                    op: IrOp::Now,
+                });
+                IrValue::Temp(dst)
+            }
+            ExprKind::Timestamp => {
+                let dst = self.alloc_temp();
+                out.push(IrInstr::AssignTemp {
+                    dst,
+                    ty: Type::Number,
+                    op: IrOp::Timestamp,
+                });
+                IrValue::Temp(dst)
+            }
+            ExprKind::Os => {
+                let dst = self.alloc_temp();
+                out.push(IrInstr::AssignTemp {
+                    dst,
+                    ty: Type::Text,
+                    op: IrOp::Os,
+                });
+                IrValue::Temp(dst)
+            }
+            ExprKind::Arch => {
+                let dst = self.alloc_temp();
+                out.push(IrInstr::AssignTemp {
+                    dst,
+                    ty: Type::Text,
+                    op: IrOp::Arch,
+                });
+                IrValue::Temp(dst)
+            }
+            ExprKind::Split { text, sep } => {
+                let t_val = self.lower_expr(text, out);
+                let s_val = self.lower_expr(sep, out);
+                let dst = self.alloc_temp();
+                out.push(IrInstr::AssignTemp {
+                    dst,
+                    ty: Type::List(Some(ElemType::Text)),
+                    op: IrOp::Split {
+                        text: t_val,
+                        sep: s_val,
+                    },
+                });
+                IrValue::Temp(dst)
+            }
+            ExprKind::Join { list, sep } => {
+                let l_val = self.lower_expr(list, out);
+                let s_val = self.lower_expr(sep, out);
+                let dst = self.alloc_temp();
+                out.push(IrInstr::AssignTemp {
+                    dst,
+                    ty: Type::Text,
+                    op: IrOp::Join {
+                        list: l_val,
+                        sep: s_val,
+                    },
+                });
+                IrValue::Temp(dst)
+            }
+            ExprKind::Replace { old, new, text } => {
+                let o_val = self.lower_expr(old, out);
+                let n_val = self.lower_expr(new, out);
+                let t_val = self.lower_expr(text, out);
+                let dst = self.alloc_temp();
+                out.push(IrInstr::AssignTemp {
+                    dst,
+                    ty: Type::Text,
+                    op: IrOp::Replace {
+                        old: o_val,
+                        new: n_val,
+                        text: t_val,
+                    },
+                });
+                IrValue::Temp(dst)
+            }
+            ExprKind::FilesIn(dir) => {
+                let d_val = self.lower_expr(dir, out);
+                let dst = self.alloc_temp();
+                out.push(IrInstr::AssignTemp {
+                    dst,
+                    ty: Type::List(Some(ElemType::Text)),
+                    op: IrOp::FilesIn(d_val),
+                });
+                IrValue::Temp(dst)
+            }
+            ExprKind::ListAt {
+                list,
+                index,
+                default,
+            } => {
+                let elem_ty = match self.expr_type(list) {
+                    Type::List(Some(et)) => et,
+                    _ => ElemType::Text,
+                };
+                let l_val = self.lower_expr(list, out);
+                let i_val = self.lower_expr(index, out);
+                let d_val = default.map(|d| self.lower_expr(d, out));
+                let dst = self.alloc_temp();
+                out.push(IrInstr::AssignTemp {
+                    dst,
+                    ty: elem_ty.to_type(),
+                    op: IrOp::ListAt {
+                        list: l_val,
+                        elem_ty,
+                        index: i_val,
+                        default: d_val,
+                    },
+                });
+                IrValue::Temp(dst)
+            }
         }
     }
 }
@@ -1062,6 +1247,9 @@ pub fn unescape_chant_str(raw: &str) -> String {
                 Some('n') => out.push('\n'),
                 Some('r') => out.push('\r'),
                 Some('t') => out.push('\t'),
+                Some('[') => out.push('['),
+                Some(']') => out.push(']'),
+                Some('e') => out.push('\x1b'),
                 Some(other) => {
                     out.push('\\');
                     out.push(other);
@@ -1228,6 +1416,23 @@ fn format_op(op: &IrOp) -> String {
             let args_s: Vec<String> = args.iter().map(|a| a.to_string()).collect();
             format!("call {name}({})", args_s.join(", "))
         }
+        IrOp::Now => "now".to_string(),
+        IrOp::Timestamp => "timestamp".to_string(),
+        IrOp::Os => "os".to_string(),
+        IrOp::Arch => "arch".to_string(),
+        IrOp::Split { text, sep } => format!("split {text} by {sep}"),
+        IrOp::Join { list, sep } => format!("join {list} with {sep}"),
+        IrOp::Replace { old, new, text } => format!("replace {old} with {new} in {text}"),
+        IrOp::FilesIn(dir) => format!("files_in {dir}"),
+        IrOp::ListAt {
+            list,
+            index,
+            default,
+            ..
+        } => match default {
+            Some(d) => format!("at {index} in {list} or {d}"),
+            None => format!("at {index} in {list}"),
+        },
     }
 }
 
@@ -1296,10 +1501,30 @@ fn format_instr(instr: &IrInstr, level: usize, out: &mut String) {
             let _ = writeln!(out, "each {item}: {} in {list}:", item_ty.to_type());
             format_block(body, level + 1, out);
         }
+        IrInstr::Repeat { kind, body } => {
+            match kind {
+                IrRepeatKind::Forever => out.push_str("repeat forever:
+"),
+                IrRepeatKind::Times(count) => {
+                    let _ = writeln!(out, "repeat {count} times:");
+                }
+            }
+            format_block(body, level + 1, out);
+        }
         IrInstr::Break => out.push_str("break\n"),
         IrInstr::Continue => out.push_str("continue\n"),
         IrInstr::Stop { message } => {
             let _ = writeln!(out, "stop {message}");
+        }
+        IrInstr::Exit { code } => {
+            let _ = writeln!(out, "exit {code}");
+        }
+        IrInstr::Sleep { duration, unit } => {
+            let u = match unit {
+                SleepUnit::Ms => "ms",
+                SleepUnit::Sec => "s",
+            };
+            let _ = writeln!(out, "sleep {duration} {u}");
         }
         IrInstr::CallTask { name, args } => {
             let args_s: Vec<String> = args.iter().map(|a| a.to_string()).collect();

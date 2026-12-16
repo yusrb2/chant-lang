@@ -232,6 +232,29 @@ pub enum ExprKind<'src> {
         name_span: Span,
         args: Vec<ExprId>,
     },
+    Now,
+    Timestamp,
+    Os,
+    Arch,
+    Split {
+        text: ExprId,
+        sep: ExprId,
+    },
+    Join {
+        list: ExprId,
+        sep: ExprId,
+    },
+    Replace {
+        old: ExprId,
+        new: ExprId,
+        text: ExprId,
+    },
+    FilesIn(ExprId),
+    ListAt {
+        list: ExprId,
+        index: ExprId,
+        default: Option<ExprId>,
+    },
 }
 
 /// Typed parameter inside a `task` definition.
@@ -281,6 +304,20 @@ pub enum ReadMode {
     Lines,
 }
 
+/// Time unit for `sleep <expr> ms|s`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SleepUnit {
+    Ms,
+    Sec,
+}
+
+/// Loop bound mode for `repeat forever:` or `repeat <expr> times:`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepeatKind {
+    Forever,
+    Times(ExprId),
+}
+
 /// Statement variants.
 #[derive(Debug, Clone)]
 pub enum StmtKind<'src> {
@@ -327,6 +364,13 @@ pub enum StmtKind<'src> {
     Stop {
         message: ExprId,
     },
+    Exit {
+        code: ExprId,
+    },
+    Sleep {
+        duration: ExprId,
+        unit: SleepUnit,
+    },
     Break,
     Skip,
     Add {
@@ -344,6 +388,10 @@ pub enum StmtKind<'src> {
         item_span: Span,
         list: &'src str,
         list_span: Span,
+        body: Vec<StmtId>,
+    },
+    Repeat {
+        kind: RepeatKind,
         body: Vec<StmtId>,
     },
     Run {

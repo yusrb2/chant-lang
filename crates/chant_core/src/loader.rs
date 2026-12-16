@@ -345,6 +345,33 @@ fn rebase_expr<'src>(expr: &Expr<'src>, expr_offset: u32) -> Expr<'src> {
             name_span: *name_span,
             args: args.iter().copied().map(reb).collect(),
         },
+        ExprKind::Now => ExprKind::Now,
+        ExprKind::Timestamp => ExprKind::Timestamp,
+        ExprKind::Os => ExprKind::Os,
+        ExprKind::Arch => ExprKind::Arch,
+        ExprKind::Split { text, sep } => ExprKind::Split {
+            text: reb(*text),
+            sep: reb(*sep),
+        },
+        ExprKind::Join { list, sep } => ExprKind::Join {
+            list: reb(*list),
+            sep: reb(*sep),
+        },
+        ExprKind::Replace { old, new, text } => ExprKind::Replace {
+            old: reb(*old),
+            new: reb(*new),
+            text: reb(*text),
+        },
+        ExprKind::FilesIn(dir) => ExprKind::FilesIn(reb(*dir)),
+        ExprKind::ListAt {
+            list,
+            index,
+            default,
+        } => ExprKind::ListAt {
+            list: reb(*list),
+            index: reb(*index),
+            default: default.map(|d| reb(d)),
+        },
     };
     Expr {
         kind,
@@ -446,6 +473,11 @@ fn rebase_stmt<'src>(stmt: &Stmt<'src>, expr_offset: u32, stmt_offset: u32) -> S
         StmtKind::Stop { message } => StmtKind::Stop {
             message: re(*message),
         },
+        StmtKind::Exit { code } => StmtKind::Exit { code: re(*code) },
+        StmtKind::Sleep { duration, unit } => StmtKind::Sleep {
+            duration: re(*duration),
+            unit: *unit,
+        },
         StmtKind::Break => StmtKind::Break,
         StmtKind::Skip => StmtKind::Skip,
         StmtKind::Add {
@@ -477,6 +509,13 @@ fn rebase_stmt<'src>(stmt: &Stmt<'src>, expr_offset: u32, stmt_offset: u32) -> S
             item_span: *item_span,
             list,
             list_span: *list_span,
+            body: body.iter().copied().map(rs).collect(),
+        },
+        StmtKind::Repeat { kind, body } => StmtKind::Repeat {
+            kind: match kind {
+                crate::ast::RepeatKind::Forever => crate::ast::RepeatKind::Forever,
+                crate::ast::RepeatKind::Times(c) => crate::ast::RepeatKind::Times(re(*c)),
+            },
             body: body.iter().copied().map(rs).collect(),
         },
         StmtKind::Run {

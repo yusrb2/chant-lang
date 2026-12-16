@@ -1,10 +1,11 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
-use chant_core::ast::{AssignOp, BinOp, ElemType, MapValType, ReadMode, Type, UnaryOp};
+use chant_core::ast::{AssignOp, BinOp, ElemType, MapValType, ReadMode, SleepUnit, Type, UnaryOp};
 use chant_core::checker::CheckedProgram;
 use chant_core::ir::{
-    normalize_zero, IrGuard, IrInstr, IrInterpPart, IrOp, IrProgram, IrTask, IrValue,
+    normalize_zero, IrGuard, IrInstr, IrInterpPart, IrOp, IrProgram, IrRepeatKind, IrTask,
+    IrValue,
 };
 use chant_core::ir_opt::format_chant_num;
 
@@ -174,7 +175,7 @@ fn any_instr_matches(ir: &IrProgram, pred: &dyn Fn(&IrInstr) -> bool) -> bool {
                         return true;
                     }
                 }
-                IrInstr::Each { body, .. } => {
+                IrInstr::Each { body, .. } | IrInstr::Repeat { body, .. } => {
                     if walk(body, pred) {
                         return true;
                     }
@@ -252,7 +253,16 @@ fn any_val_matches(ir: &IrProgram, pred: &dyn Fn(&IrValue) -> bool) -> bool {
                 .iter()
                 .any(|p| matches!(p, IrInterpPart::Val { val, .. } if pred(val))),
             IrOp::MakeList { items, .. } | IrOp::Call { args: items, .. } => items.iter().any(pred),
-            IrOp::MakeMap(_) => false,
+            IrOp::MakeMap(_) | IrOp::Now | IrOp::Timestamp | IrOp::Os | IrOp::Arch => false,
+            IrOp::FilesIn(v) => pred(v),
+            IrOp::Split { text: a, sep: b } | IrOp::Join { list: a, sep: b } => pred(a) || pred(b),
+            IrOp::Replace { old, new, text } => pred(old) || pred(new) || pred(text),
+            IrOp::ListAt {
+                list,
+                index,
+                default,
+                ..
+            } => pred(list) || pred(index) || default.as_ref().is_some_and(pred),
         }
     }
     fn walk_guard(g: &IrGuard, pred: &dyn Fn(&IrValue) -> bool) -> bool {
@@ -268,6 +278,8 @@ fn any_val_matches(ir: &IrProgram, pred: &dyn Fn(&IrValue) -> bool) -> bool {
                 IrInstr::AssignTemp { op, .. } => walk_op(op, pred),
                 IrInstr::DeclVar { val, .. }
                 | IrInstr::Show { val, .. }
+                | IrInstr::Exit { code: val }
+                | IrInstr::Sleep { duration: val, .. }
                 | IrInstr::ListAdd { val, .. }
                 | IrInstr::ListRemove { val, .. } => pred(val),
                 IrInstr::AssignVar { val, .. } => val.as_ref().is_some_and(pred),
@@ -277,6 +289,13 @@ fn any_val_matches(ir: &IrProgram, pred: &dyn Fn(&IrValue) -> bool) -> bool {
                     else_body,
                 } => pred(cond) || walk(then_body, pred) || walk(else_body, pred),
                 IrInstr::Each { list, body, .. } => pred(list) || walk(body, pred),
+                IrInstr::Repeat { kind, body } => {
+                    let k_hit = match kind {
+                        IrRepeatKind::Forever => false,
+                        IrRepeatKind::Times(c) => pred(c),
+                    };
+                    k_hit || walk(body, pred)
+                }
                 IrInstr::Stop { message } => pred(message),
                 IrInstr::Ask { prompt, guard, .. } => pred(prompt) || walk_guard(guard, pred),
                 IrInstr::ToNumber { source, guard, .. } => pred(source) || walk_guard(guard, pred),
@@ -358,10 +377,34 @@ fn count_uses_block(instrs: &[IrInstr], uses: &mut HashMap<u32, usize>) {
                         count_val(it, uses);
                     }
                 }
-                IrOp::MakeMap(_) => {}
+                IrOp::MakeMap(_) | IrOp::Now | IrOp::Timestamp | IrOp::Os | IrOp::Arch => {}
+                IrOp::FilesIn(v) => count_val(v, uses),
+                IrOp::Split { text: a, sep: b } | IrOp::Join { list: a, sep: b } => {
+                    count_val(a, uses);
+                    count_val(b, uses);
+                }
+                IrOp::Replace { old, new, text } => {
+                    count_val(old, uses);
+                    count_val(new, uses);
+                    count_val(text, uses);
+                }
+                IrOp::ListAt {
+                    list,
+                    index,
+                    default,
+                    ..
+                } => {
+                    count_val(list, uses);
+                    count_val(index, uses);
+                    if let Some(d) = default {
+                        count_val(d, uses);
+                    }
+                }
             },
             IrInstr::DeclVar { val, .. }
             | IrInstr::Show { val, .. }
+            | IrInstr::Exit { code: val }
+            | IrInstr::Sleep { duration: val, .. }
             | IrInstr::ListAdd { val, .. }
             | IrInstr::ListRemove { val, .. } => count_val(val, uses),
             IrInstr::AssignVar { val, .. } => {
@@ -380,6 +423,12 @@ fn count_uses_block(instrs: &[IrInstr], uses: &mut HashMap<u32, usize>) {
             }
             IrInstr::Each { list, body, .. } => {
                 count_val(list, uses);
+                count_uses_block(body, uses);
+            }
+            IrInstr::Repeat { kind, body } => {
+                if let IrRepeatKind::Times(c) = kind {
+                    count_val(c, uses);
+                }
                 count_uses_block(body, uses);
             }
             IrInstr::Stop { message } => count_val(message, uses),
@@ -710,6 +759,31 @@ impl RustEmitter {
                 );
             }
 
+            IrInstr::Exit { code } => {
+                let code_rs = self.val_to_rust(code);
+                self.indent(level);
+                let _ = writeln!(self.out, "std::process::exit({code_rs} as i32);");
+            }
+
+            IrInstr::Sleep { duration, unit } => {
+                let dur_rs = self.val_to_rust(duration);
+                self.indent(level);
+                match unit {
+                    SleepUnit::Ms => {
+                        let _ = writeln!(
+                            self.out,
+                            "std::thread::sleep(std::time::Duration::from_millis({dur_rs} as u64));"
+                        );
+                    }
+                    SleepUnit::Sec => {
+                        let _ = writeln!(
+                            self.out,
+                            "std::thread::sleep(std::time::Duration::from_secs_f64({dur_rs}));"
+                        );
+                    }
+                }
+            }
+
             IrInstr::Break => {
                 self.indent(level);
                 self.out.push_str("break;\n");
@@ -760,6 +834,22 @@ impl RustEmitter {
                 let _ = writeln!(self.out, "for {item} in &{list_rs} {{");
                 self.push_scope();
                 self.mark_declared(item);
+                self.emit_block(body, level + 1);
+                self.pop_scope();
+                self.indent(level);
+                self.out.push_str("}\n");
+            }
+
+            IrInstr::Repeat { kind, body } => {
+                self.indent(level);
+                match kind {
+                    IrRepeatKind::Forever => self.out.push_str("loop {\n"),
+                    IrRepeatKind::Times(c) => {
+                        let c_rs = self.val_to_rust(c);
+                        let _ = writeln!(self.out, "for _ in 0..({c_rs}.max(0.0) as usize) {{");
+                    }
+                }
+                self.push_scope();
                 self.emit_block(body, level + 1);
                 self.pop_scope();
                 self.indent(level);
@@ -1057,6 +1147,34 @@ impl RustEmitter {
             }
             IrOp::MakeMap(MapValType::Text) => "HashMap::<String, String>::new()".to_string(),
             IrOp::MakeMap(MapValType::Number) => "HashMap::<String, f64>::new()".to_string(),
+            IrOp::Now => {
+                "std::process::Command::new(\"date\").arg(\"+%Y-%m-%d %H:%M:%S\").output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default()".to_string()
+            }
+            IrOp::Timestamp => {
+                "std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)".to_string()
+            }
+            IrOp::Os => "std::env::consts::OS.to_string()".to_string(),
+            IrOp::Arch => "std::env::consts::ARCH.to_string()".to_string(),
+            IrOp::Split { text, sep } => {
+                let t = self.val_to_str_arg(text);
+                let s = self.val_to_str_arg(sep);
+                format!("{t}.split({s}).map(|x| x.to_string()).collect::<Vec<String>>()")
+            }
+            IrOp::Join { list, sep } => {
+                let l = self.val_to_rust(list);
+                let s = self.val_to_str_arg(sep);
+                format!("{l}.join({s})")
+            }
+            IrOp::Replace { old, new, text } => {
+                let o = self.val_to_str_arg(old);
+                let n = self.val_to_str_arg(new);
+                let t = self.val_to_str_arg(text);
+                format!("{t}.replace({o}, {n})")
+            }
+            IrOp::FilesIn(dir) => {
+                let d = self.val_to_str_arg(dir);
+                format!("std::fs::read_dir({d}).map(|rd| rd.filter_map(|e| e.ok().map(|x| x.file_name().to_string_lossy().into_owned())).collect::<Vec<String>>()).unwrap_or_default()")
+            }
             IrOp::IsEmpty { val, .. } => {
                 let inner = self.val_to_rust(val);
                 format!("{inner}.is_empty()")
@@ -1080,6 +1198,20 @@ impl RustEmitter {
             IrOp::Call { name, args } => {
                 let args_rs: Vec<String> = args.iter().map(|a| self.val_to_rust(a)).collect();
                 format!("{name}({})", args_rs.join(", "))
+            }
+            IrOp::ListAt {
+                list,
+                index,
+                default,
+                ..
+            } => {
+                let list_rs = self.val_to_rust(list);
+                let idx_rs = self.val_to_rust(index);
+                let fallback = match default {
+                    Some(d) => format!("unwrap_or({})", self.val_to_rust(d)),
+                    None => "unwrap_or_default()".to_string(),
+                };
+                format!("({idx_rs} >= 0.0).then(|| {list_rs}.get(({idx_rs}) as usize)).flatten().cloned().{fallback}")
             }
         }
     }

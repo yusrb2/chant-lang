@@ -1,6 +1,6 @@
 use crate::ast::{
-    AssignOp, BinOp, ElemType, Expr, ExprId, ExprKind, Guard, MapValType, Program, ReadMode, Stmt,
-    StmtId, StmtKind, TaskParam, Type, UnaryOp,
+    AssignOp, BinOp, ElemType, Expr, ExprId, ExprKind, Guard, MapValType, Program, ReadMode,
+    RepeatKind, SleepUnit, Stmt, StmtId, StmtKind, TaskParam, Type, UnaryOp,
 };
 use crate::diagnostics::Diagnostic;
 use crate::lexer::{parse_interpolation, InterpPart, Token, TokenKind};
@@ -399,6 +399,42 @@ impl<'a, 'src> Parser<'a, 'src> {
             {
                 self.parse_extract()
             }
+            TokenKind::Ident("exit")
+                if !matches!(
+                    self.peek(1).kind,
+                    TokenKind::Colon
+                        | TokenKind::Eq
+                        | TokenKind::PlusEq
+                        | TokenKind::PlusPlus
+                        | TokenKind::LParen
+                ) =>
+            {
+                self.parse_exit()
+            }
+            TokenKind::Ident("sleep")
+                if !matches!(
+                    self.peek(1).kind,
+                    TokenKind::Colon
+                        | TokenKind::Eq
+                        | TokenKind::PlusEq
+                        | TokenKind::PlusPlus
+                        | TokenKind::LParen
+                ) =>
+            {
+                self.parse_sleep()
+            }
+            TokenKind::Ident("repeat")
+                if !matches!(
+                    self.peek(1).kind,
+                    TokenKind::Colon
+                        | TokenKind::Eq
+                        | TokenKind::PlusEq
+                        | TokenKind::PlusPlus
+                        | TokenKind::LParen
+                ) =>
+            {
+                self.parse_repeat()
+            }
             TokenKind::Ident(_) => self.parse_ident_stmt(),
             TokenKind::Ask => self.parse_ask(),
             TokenKind::To => self.parse_to_number(),
@@ -750,6 +786,52 @@ impl<'a, 'src> Parser<'a, 'src> {
         }))
     }
 
+    fn parse_exit(&mut self) -> Option<StmtId> {
+        let exit_tok = self.advance();
+        let code = self.parse_expr(true)?;
+        let end_span = self.program.expr(code).span;
+        if !self.expect_line_end("`exit` statement") {
+            return None;
+        }
+        Some(self.program.alloc_stmt(Stmt {
+            kind: StmtKind::Exit { code },
+            span: exit_tok.span.merge(end_span),
+        }))
+    }
+
+    fn parse_sleep(&mut self) -> Option<StmtId> {
+        let sleep_tok = self.advance();
+        let duration = self.parse_expr(true)?;
+        let unit_tok = self.current();
+        let unit = match unit_tok.kind {
+            TokenKind::Ident("ms") => {
+                self.advance();
+                SleepUnit::Ms
+            }
+            TokenKind::Ident("s") => {
+                self.advance();
+                SleepUnit::Sec
+            }
+            _ => {
+                self.diags.push(Diagnostic::error(
+                    "P044",
+                    "Expected Time Unit (`ms` or `s`) After `sleep`",
+                    "Sleep duration must specify milliseconds (`ms`) or seconds (`s`).",
+                    "Write `sleep 500 ms` or `sleep 2 s`.",
+                    unit_tok.span,
+                ));
+                return None;
+            }
+        };
+        if !self.expect_line_end("`sleep` statement") {
+            return None;
+        }
+        Some(self.program.alloc_stmt(Stmt {
+            kind: StmtKind::Sleep { duration, unit },
+            span: sleep_tok.span.merge(unit_tok.span),
+        }))
+    }
+
     fn parse_add(&mut self) -> Option<StmtId> {
         let add_tok = self.advance();
         let value = self.parse_expr(false)?;
@@ -893,6 +975,42 @@ impl<'a, 'src> Parser<'a, 'src> {
                 body,
             },
             span: each_tok.span.merge(end_span),
+        }))
+    }
+
+    fn parse_repeat(&mut self) -> Option<StmtId> {
+        let rep_tok = self.advance();
+        let (kind, header_end) = if matches!(self.current().kind, TokenKind::Ident("forever")) {
+            let f_tok = self.advance();
+            (RepeatKind::Forever, f_tok.span)
+        } else {
+            let count = self.parse_expr(true)?;
+            let count_span = self.program.expr(count).span;
+            if matches!(self.current().kind, TokenKind::Ident("times")) {
+                let t_tok = self.advance();
+                (RepeatKind::Times(count), t_tok.span)
+            } else {
+                let tok = self.current();
+                self.diags.push(Diagnostic::error(
+                    "P045",
+                    "Expected `forever` or `<count> times` After `repeat`",
+                    "A `repeat` loop must specify either `repeat forever:` or `repeat <number> times:`.",
+                    "Write `repeat forever:` for a continuous loop or `repeat 10 times:` for a counted loop.",
+                    tok.span.merge(count_span),
+                ));
+                return None;
+            }
+        };
+
+        let body = self.parse_block("`repeat` loop")?;
+        let end_span = body
+            .last()
+            .map(|id| self.program.stmt(*id).span)
+            .unwrap_or(header_end);
+
+        Some(self.program.alloc_stmt(Stmt {
+            kind: StmtKind::Repeat { kind, body },
+            span: rep_tok.span.merge(end_span),
         }))
     }
 
@@ -1671,13 +1789,13 @@ impl<'a, 'src> Parser<'a, 'src> {
                             return None;
                         }
                     };
-                    if !self.at(TokenKind::Is) {
+                    if !self.at(TokenKind::Is) && !self.at(TokenKind::Colon) {
                         let t = self.current();
                         self.diags.push(Diagnostic::error(
                             "P033",
-                            "Expected `is` Before Parameter Type",
-                            format!("Parameter `{p_name}` must specify its locked type using `is <TYPE>`."),
-                            format!("Write `{p_name} is NUMBER` or `{p_name} is TEXT`."),
+                            "Expected `is` or `:` Before Parameter Type",
+                            format!("Parameter `{p_name}` must specify its locked type using `is <TYPE>` or `: <TYPE>`."),
+                            format!("Write `{p_name}: TEXT` or `{p_name} is TEXT`."),
                             t.span,
                         ));
                         return None;
@@ -1748,13 +1866,27 @@ impl<'a, 'src> Parser<'a, 'src> {
             self.diags.push(Diagnostic::error(
                 "P034",
                 "Expected Task Name After `do`",
-                "Task invocation syntax is `do <task_name>`.",
+                "Task invocation syntax is `do <task_name>` or `do <task_name>(...)`.",
                 "Write `do greet`.",
                 name_tok.span,
             ));
             return None;
         };
         self.advance();
+        if self.at(TokenKind::LParen) {
+            let (args, end_span) = self.parse_arg_list("`do` statement")?;
+            if !self.expect_line_end("`do` statement") {
+                return None;
+            }
+            return Some(self.program.alloc_stmt(Stmt {
+                kind: StmtKind::Call {
+                    name,
+                    name_span: name_tok.span,
+                    args,
+                },
+                span: do_tok.span.merge(end_span),
+            }));
+        }
         if !self.expect_line_end("`do` statement") {
             return None;
         }
@@ -2356,6 +2488,170 @@ impl<'a, 'src> Parser<'a, 'src> {
                 Some(self.program.alloc_expr(Expr {
                     kind: ExprKind::Args,
                     span: t.span,
+                }))
+            }
+            TokenKind::Ident("now") if self.peek(1).kind != TokenKind::LParen => {
+                let t = self.advance();
+                Some(self.program.alloc_expr(Expr {
+                    kind: ExprKind::Now,
+                    span: t.span,
+                }))
+            }
+            TokenKind::Ident("timestamp") if self.peek(1).kind != TokenKind::LParen => {
+                let t = self.advance();
+                Some(self.program.alloc_expr(Expr {
+                    kind: ExprKind::Timestamp,
+                    span: t.span,
+                }))
+            }
+            TokenKind::Ident("os") if self.peek(1).kind != TokenKind::LParen => {
+                let t = self.advance();
+                Some(self.program.alloc_expr(Expr {
+                    kind: ExprKind::Os,
+                    span: t.span,
+                }))
+            }
+            TokenKind::Ident("arch") if self.peek(1).kind != TokenKind::LParen => {
+                let t = self.advance();
+                Some(self.program.alloc_expr(Expr {
+                    kind: ExprKind::Arch,
+                    span: t.span,
+                }))
+            }
+            TokenKind::Ident("split") if self.peek(1).kind != TokenKind::LParen => {
+                let start_tok = self.advance();
+                let text = self.parse_additive()?;
+                if !matches!(self.current().kind, TokenKind::Ident("by")) {
+                    self.diags.push(Diagnostic::error(
+                        "P033",
+                        "Expected `by` in `split` Expression",
+                        "Expected `by` followed by a delimiter after the text to split.",
+                        "Write `split [text] by \",\"`.",
+                        self.current().span,
+                    ));
+                    return None;
+                }
+                self.advance();
+                let sep = self.parse_additive()?;
+                let span = start_tok.span.merge(self.program.expr(sep).span);
+                Some(self.program.alloc_expr(Expr {
+                    kind: ExprKind::Split { text, sep },
+                    span,
+                }))
+            }
+            TokenKind::Ident("join") if self.peek(1).kind != TokenKind::LParen => {
+                let start_tok = self.advance();
+                let list = self.parse_additive()?;
+                if !matches!(self.current().kind, TokenKind::Ident("with")) {
+                    self.diags.push(Diagnostic::error(
+                        "P034",
+                        "Expected `with` in `join` Expression",
+                        "Expected `with` followed by a separator after the list to join.",
+                        "Write `join [items] with \", \"`.",
+                        self.current().span,
+                    ));
+                    return None;
+                }
+                self.advance();
+                let sep = self.parse_additive()?;
+                let span = start_tok.span.merge(self.program.expr(sep).span);
+                Some(self.program.alloc_expr(Expr {
+                    kind: ExprKind::Join { list, sep },
+                    span,
+                }))
+            }
+            TokenKind::Ident("replace") if self.peek(1).kind != TokenKind::LParen => {
+                let start_tok = self.advance();
+                let old = self.parse_additive()?;
+                if !matches!(self.current().kind, TokenKind::Ident("with")) {
+                    self.diags.push(Diagnostic::error(
+                        "P035",
+                        "Expected `with` in `replace` Expression",
+                        "Expected `with` followed by replacement text.",
+                        "Write `replace \"old\" with \"new\" in [text]`.",
+                        self.current().span,
+                    ));
+                    return None;
+                }
+                self.advance();
+                let new = self.parse_additive()?;
+                if !matches!(self.current().kind, TokenKind::Ident("in")) {
+                    self.diags.push(Diagnostic::error(
+                        "P036",
+                        "Expected `in` in `replace` Expression",
+                        "Expected `in` followed by the source text.",
+                        "Write `replace \"old\" with \"new\" in [text]`.",
+                        self.current().span,
+                    ));
+                    return None;
+                }
+                self.advance();
+                let text = self.parse_additive()?;
+                let span = start_tok.span.merge(self.program.expr(text).span);
+                Some(self.program.alloc_expr(Expr {
+                    kind: ExprKind::Replace { old, new, text },
+                    span,
+                }))
+            }
+            TokenKind::Ident("files") if matches!(self.peek(1).kind, TokenKind::Ident("in")) => {
+                let start_tok = self.advance();
+                self.advance();
+                let dir = self.parse_unary()?;
+                let span = start_tok.span.merge(self.program.expr(dir).span);
+                Some(self.program.alloc_expr(Expr {
+                    kind: ExprKind::FilesIn(dir),
+                    span,
+                }))
+            }
+            TokenKind::Ident("at") if self.peek(1).kind != TokenKind::LParen => {
+                let start_tok = self.advance();
+                let index = self.parse_additive()?;
+                if !matches!(self.current().kind, TokenKind::Ident("in")) {
+                    self.diags.push(Diagnostic::error(
+                        "P046",
+                        "Expected `in` in `at` Index Expression",
+                        "Expected `in` followed by a list after the index.",
+                        "Write `at 0 in [items]` or `at [idx] in [items] or \"default\"`.",
+                        self.current().span,
+                    ));
+                    return None;
+                }
+                self.advance();
+                let list = self.parse_unary()?;
+                let (default, end_span) = if self.at(TokenKind::Or) {
+                    self.advance();
+                    let def_expr = self.parse_additive()?;
+                    let sp = self.program.expr(def_expr).span;
+                    (Some(def_expr), sp)
+                } else {
+                    (None, self.program.expr(list).span)
+                };
+                let span = start_tok.span.merge(end_span);
+                Some(self.program.alloc_expr(Expr {
+                    kind: ExprKind::ListAt {
+                        list,
+                        index,
+                        default,
+                    },
+                    span,
+                }))
+            }
+            TokenKind::Ident("do") if token_as_task_name(self.peek(1).kind).is_some() => {
+                let do_tok = self.advance();
+                let name = token_as_task_name(self.current().kind).unwrap();
+                let name_tok = self.advance();
+                let (args, end_span) = if self.at(TokenKind::LParen) {
+                    self.parse_arg_list("`do` call")?
+                } else {
+                    (Vec::new(), name_tok.span)
+                };
+                Some(self.program.alloc_expr(Expr {
+                    kind: ExprKind::Call {
+                        name,
+                        name_span: name_tok.span,
+                        args,
+                    },
+                    span: do_tok.span.merge(end_span),
                 }))
             }
             kind if token_as_task_name(kind).is_some()
