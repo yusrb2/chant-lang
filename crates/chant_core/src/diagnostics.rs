@@ -37,6 +37,24 @@ impl Diagnostic {
         }
     }
 
+    /// Creates a non-fatal best-practice warning diagnostic (promoted to error under `--strict`).
+    pub fn warning(
+        code: &'static str,
+        title: impl Into<String>,
+        reason: impl Into<String>,
+        fix_hint: impl Into<String>,
+        span: Span,
+    ) -> Self {
+        Self {
+            severity: Severity::Warning,
+            code,
+            title: title.into(),
+            reason: reason.into(),
+            fix_hint: fix_hint.into(),
+            span,
+        }
+    }
+
     /// Formats the diagnostic cleanly with source context and caret underline.
     pub fn render(&self, source: &str, filename: &str) -> String {
         let line_idx = self.span.line.saturating_sub(1) as usize;
@@ -55,18 +73,40 @@ impl Diagnostic {
             .collect();
         let carets = "^".repeat(caret_len);
 
+        let sev_tag = match self.severity {
+            Severity::Error => "",
+            Severity::Warning => " (Warning)",
+        };
+
+        let pad = " ".repeat(gutter_width);
+        let has_explain = matches!(
+            self.code,
+            "E001" | "E002" | "E003" | "E004" | "E005" | "E006" | "E007" | "E012" | "E013"
+                | "E014" | "W001" | "W002" | "W003" | "W004" | "W005"
+        );
+        let tip_line = if has_explain {
+            format!(
+                "{pad}  Tip: jalankan 'chant explain {code}' untuk contoh & padanan bahasa lain.\n",
+                code = self.code
+            )
+        } else {
+            String::new()
+        };
+
         format!(
-            "[{code}] Line {line} | {title}\n\
+            "[{code}]{sev_tag} Line {line} | {title}\n\
              {pad} --> {file}:{line}:{col}\n\
              {pad}  |\n\
              {line_num} | {src}\n\
              {pad}  | {spaces}{carets}\n\
              {pad}  Reason: {reason}\n\
-             {pad}  How to fix: {fix}\n",
+             {pad}  How to fix: {fix}\n\
+             {tip_line}",
             code = self.code,
+            sev_tag = sev_tag,
             line = self.span.line,
             title = self.title,
-            pad = " ".repeat(gutter_width),
+            pad = pad,
             file = filename,
             col = self.span.col_start.max(1),
             line_num = line_num_str,
@@ -75,6 +115,7 @@ impl Diagnostic {
             carets = carets,
             reason = self.reason,
             fix = self.fix_hint,
+            tip_line = tip_line,
         )
     }
 }

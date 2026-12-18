@@ -37,7 +37,7 @@ impl ElemType {
             Type::Text => Some(ElemType::Text),
             Type::Number => Some(ElemType::Number),
             Type::Flag => Some(ElemType::Flag),
-            Type::List(_) | Type::MapText | Type::MapNumber => None,
+            Type::List(_) | Type::MapText | Type::MapNumber | Type::Enum(_) | Type::Slice => None,
         }
     }
 }
@@ -69,6 +69,31 @@ pub enum Type {
     Flag,
     MapText,
     MapNumber,
+    Enum(u16),
+    Slice,
+}
+
+/// Source-level type annotation before enum name resolution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TypeSpec<'src> {
+    Known(Type),
+    Named(&'src str),
+}
+
+impl<'src> fmt::Display for TypeSpec<'src> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            TypeSpec::Known(ty) => fmt::Display::fmt(ty, f),
+            TypeSpec::Named(name) => f.write_str(name),
+        }
+    }
+}
+
+/// Resolved lightweight enum definition carried from checker through IR to C codegen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnumDef {
+    pub name: String,
+    pub variants: Vec<String>,
 }
 
 impl Type {
@@ -81,6 +106,19 @@ impl Type {
             Type::List(_) => "[LIST]",
             Type::Flag => "[FLAG]",
             Type::MapText | Type::MapNumber => "[MAP]",
+            Type::Enum(_) => "[ENUM]",
+            Type::Slice => "[SLICE]",
+        }
+    }
+
+    /// Formats a resolved type, substituting the enum's source name when known.
+    pub fn display_name(self, enums: &[EnumDef]) -> String {
+        match self {
+            Type::Enum(id) => enums
+                .get(id as usize)
+                .map(|e| e.name.clone())
+                .unwrap_or_else(|| format!("ENUM#{id}")),
+            other => other.to_string(),
         }
     }
 }
@@ -97,6 +135,8 @@ impl fmt::Display for Type {
             Type::Flag => f.write_str("FLAG"),
             Type::MapText => f.write_str("MAP<TEXT, TEXT>"),
             Type::MapNumber => f.write_str("MAP<TEXT, NUMBER>"),
+            Type::Enum(_) => f.write_str("ENUM"),
+            Type::Slice => f.write_str("SLICE"),
         }
     }
 }
@@ -172,6 +212,8 @@ pub enum UnaryOp {
     Neg,
     Not,
     Trim,
+    Lower,
+    Upper,
 }
 
 /// Binary operator variants.
@@ -195,6 +237,7 @@ pub enum BinOp {
     Contains,
     StartsWith,
     EndsWith,
+    Matches,
 }
 
 /// Expression variants.
@@ -255,6 +298,12 @@ pub enum ExprKind<'src> {
         index: ExprId,
         default: Option<ExprId>,
     },
+    EnumVariant {
+        enum_name: &'src str,
+        enum_span: Span,
+        variant_name: &'src str,
+        variant_span: Span,
+    },
 }
 
 /// Typed parameter inside a `task` definition.
@@ -262,8 +311,36 @@ pub enum ExprKind<'src> {
 pub struct TaskParam<'src> {
     pub name: &'src str,
     pub name_span: Span,
-    pub ty: Type,
+    pub ty: TypeSpec<'src>,
     pub ty_span: Span,
+}
+
+/// Single arm inside a `match` statement.
+#[derive(Debug, Clone)]
+pub struct MatchArm<'src> {
+    pub pattern: MatchPattern<'src>,
+    pub body: Vec<StmtId>,
+    pub span: Span,
+}
+
+/// Pattern matched against the target of a `match` statement.
+#[derive(Debug, Clone)]
+pub enum MatchPattern<'src> {
+    EnumVariant {
+        enum_name: &'src str,
+        enum_span: Span,
+        variant_name: &'src str,
+        variant_span: Span,
+    },
+    Num {
+        value: f64,
+        span: Span,
+    },
+    Text {
+        value: &'src str,
+        span: Span,
+    },
+    Wildcard(Span),
 }
 
 /// Statement AST node.
@@ -286,6 +363,7 @@ pub enum AssignOp {
 pub enum Guard {
     Stop {
         message: ExprId,
+        explicit_message: bool,
         span: Span,
     },
     Skip {
@@ -325,6 +403,7 @@ pub enum StmtKind<'src> {
         mutable: bool,
         name: &'src str,
         name_span: Span,
+        declared_ty: Option<(TypeSpec<'src>, Span)>,
         value: ExprId,
     },
     Assign {
@@ -390,6 +469,13 @@ pub enum StmtKind<'src> {
         list_span: Span,
         body: Vec<StmtId>,
     },
+    EachFileLine {
+        item: &'src str,
+        item_span: Span,
+        path: ExprId,
+        guard: Option<Guard>,
+        body: Vec<StmtId>,
+    },
     Repeat {
         kind: RepeatKind,
         body: Vec<StmtId>,
@@ -407,6 +493,7 @@ pub enum StmtKind<'src> {
         name: ExprId,
         target: &'src str,
         target_span: Span,
+        default_val: Option<ExprId>,
         guard: Option<Guard>,
     },
     Read {
@@ -429,19 +516,35 @@ pub enum StmtKind<'src> {
         target_span: Span,
         guard: Option<Guard>,
     },
+    CaptureExec {
+        args: ExprId,
+        target: &'src str,
+        target_span: Span,
+        guard: Option<Guard>,
+    },
     Arg {
         index: ExprId,
         target: &'src str,
         target_span: Span,
+        default_val: Option<ExprId>,
         guard: Option<Guard>,
     },
     Task {
         name: &'src str,
         name_span: Span,
         params: Vec<TaskParam<'src>>,
-        return_ty: Option<Type>,
+        return_ty: Option<TypeSpec<'src>>,
         return_span: Option<Span>,
         body: Vec<StmtId>,
+    },
+    Enum {
+        name: &'src str,
+        name_span: Span,
+        variants: Vec<(&'src str, Span)>,
+    },
+    Match {
+        target: ExprId,
+        arms: Vec<MatchArm<'src>>,
     },
     Do {
         name: &'src str,
@@ -489,4 +592,95 @@ pub enum StmtKind<'src> {
         target_span: Span,
         guard: Option<Guard>,
     },
+    SplitDestruct {
+        text: ExprId,
+        sep: ExprId,
+        targets: Vec<(&'src str, Span)>,
+        guard: Option<Guard>,
+    },
+    Test {
+        name: &'src str,
+        name_span: Span,
+        body: Vec<StmtId>,
+    },
+    Assert {
+        cond: ExprId,
+        line: u32,
+    },
+}
+
+/// Splits a literal shell command into `argv` tokens when it contains no shell metacharacters
+/// and does not invoke a POSIX shell builtin, allowing safe shell-free `execvp` lowering.
+pub fn split_shell_free_literal(cmd: &str) -> Option<Vec<&str>> {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.bytes().any(|b| {
+        matches!(
+            b,
+            b'|' | b'&'
+                | b';'
+                | b'>'
+                | b'<'
+                | b'$'
+                | b'`'
+                | b'*'
+                | b'?'
+                | b'\''
+                | b'"'
+                | b'('
+                | b')'
+                | b'{'
+                | b'}'
+                | b'['
+                | b']'
+                | b'\\'
+                | b'~'
+                | b'='
+                | b'#'
+                | b'\n'
+                | b'\r'
+                | b'\t'
+                | b'!'
+        )
+    }) {
+        return None;
+    }
+    let parts: Vec<&str> = trimmed.split_ascii_whitespace().collect();
+    let prog = *parts.first()?;
+    if matches!(
+        prog,
+        "cd" | "export"
+            | "unset"
+            | "readonly"
+            | "alias"
+            | "unalias"
+            | "eval"
+            | "exec"
+            | "exit"
+            | "return"
+            | "set"
+            | "shift"
+            | "source"
+            | "."
+            | ":"
+            | "trap"
+            | "umask"
+            | "wait"
+            | "read"
+            | "command"
+            | "builtin"
+            | "type"
+            | "ulimit"
+            | "times"
+            | "bg"
+            | "fg"
+            | "jobs"
+            | "kill"
+            | "hash"
+    ) {
+        return None;
+    }
+    Some(parts)
 }

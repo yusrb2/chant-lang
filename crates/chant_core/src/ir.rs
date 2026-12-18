@@ -1,8 +1,8 @@
 use std::fmt::{self, Write};
 
 use crate::ast::{
-    AssignOp, BinOp, ElemType, ExprId, ExprKind, Guard, MapValType, ReadMode, RepeatKind,
-    SleepUnit, StmtId, StmtKind, Type, UnaryOp,
+    AssignOp, BinOp, ElemType, EnumDef, ExprId, ExprKind, Guard, MapValType, MatchPattern,
+    ReadMode, RepeatKind, SleepUnit, StmtId, StmtKind, Type, TypeSpec, UnaryOp,
 };
 use crate::checker::CheckedProgram;
 use crate::lexer::InterpPart;
@@ -11,10 +11,19 @@ use crate::span::Span;
 /// Top-level typed Intermediate Representation of a Chant program.
 #[derive(Debug, Clone, PartialEq)]
 pub struct IrProgram {
+    pub enums: Vec<EnumDef>,
     pub tasks: Vec<IrTask>,
+    pub tests: Vec<IrTest>,
     pub main: Vec<IrInstr>,
     pub folded_constants: usize,
     pub eliminated_instrs: usize,
+}
+
+/// Embedded `test "..."` block lowered to typed IR (only compiled during `chant test`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct IrTest {
+    pub name: String,
+    pub body: Vec<IrInstr>,
 }
 
 /// Reusable `task` block lowered to typed IR.
@@ -32,9 +41,26 @@ pub enum IrValue {
     ConstNum(f64),
     ConstText(String),
     ConstFlag(bool),
+    ConstEnum { enum_id: u16, variant_id: u16 },
     Temp(u32),
     Var(String),
     Args,
+}
+
+/// Pattern in a lowered `IrInstr::Match`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum IrMatchPattern {
+    Enum { enum_id: u16, variant_id: u16 },
+    Num(f64),
+    Text(String),
+    Wildcard,
+}
+
+/// Arm in a lowered `IrInstr::Match`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IrMatchArm {
+    pub pattern: IrMatchPattern,
+    pub body: Vec<IrInstr>,
 }
 
 /// Segment inside a lowered string interpolation operation.
@@ -120,6 +146,7 @@ pub enum IrRepeatKind {
 #[derive(Debug, Clone, PartialEq)]
 pub enum IrGuard {
     Stop { message: IrValue },
+    Break,
     Skip,
     Block(Vec<IrInstr>),
 }
@@ -149,10 +176,21 @@ pub enum IrInstr {
         then_body: Vec<IrInstr>,
         else_body: Vec<IrInstr>,
     },
+    Match {
+        target: IrValue,
+        target_ty: Type,
+        arms: Vec<IrMatchArm>,
+    },
     Each {
         item: String,
         item_ty: ElemType,
         list: IrValue,
+        body: Vec<IrInstr>,
+    },
+    EachFileLine {
+        item: String,
+        path: IrValue,
+        guard: IrGuard,
         body: Vec<IrInstr>,
     },
     Repeat {
@@ -215,6 +253,12 @@ pub enum IrInstr {
         target_is_decl: bool,
         guard: IrGuard,
     },
+    CaptureExec {
+        args: IrValue,
+        target: String,
+        target_is_decl: bool,
+        guard: IrGuard,
+    },
     RunShell {
         command: IrValue,
         target: Option<(String, bool)>,
@@ -228,12 +272,14 @@ pub enum IrInstr {
         name: IrValue,
         target: String,
         target_is_decl: bool,
+        default_val: Option<IrValue>,
         guard: IrGuard,
     },
     Arg {
         index: IrValue,
         target: String,
         target_is_decl: bool,
+        default_val: Option<IrValue>,
         guard: IrGuard,
     },
     ListAdd {
@@ -266,6 +312,21 @@ pub enum IrInstr {
         default_val: Option<IrValue>,
         guard: Option<IrGuard>,
     },
+    ListGet {
+        list: String,
+        elem_ty: ElemType,
+        index: IrValue,
+        target: String,
+        target_is_decl: bool,
+        default_val: Option<IrValue>,
+        guard: Option<IrGuard>,
+    },
+    SplitDestruct {
+        text: IrValue,
+        sep: IrValue,
+        targets: Vec<(String, bool)>,
+        guard: IrGuard,
+    },
     EachMap {
         item: String,
         map: String,
@@ -280,6 +341,10 @@ pub enum IrInstr {
         target_is_decl: bool,
         guard: IrGuard,
     },
+    Assert {
+        cond: IrValue,
+        line: u32,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -292,6 +357,7 @@ struct Lowerer<'a, 'src> {
     checked: &'a CheckedProgram<'src>,
     next_temp: u32,
     scopes: Vec<Vec<ScopedVar>>,
+    loop_depth: usize,
 }
 
 /// Lowers a validated AST into typed Chant IR instructions.
@@ -300,6 +366,7 @@ pub fn lower_to_ir(checked: &CheckedProgram<'_>) -> IrProgram {
         checked,
         next_temp: 0,
         scopes: vec![Vec::with_capacity(16)],
+        loop_depth: 0,
     };
 
     let root = checked.program.root.clone();
@@ -316,11 +383,12 @@ pub fn lower_to_ir(checked: &CheckedProgram<'_>) -> IrProgram {
             let mut task_scope = Vec::with_capacity(params.len());
             let mut ir_params = Vec::with_capacity(params.len());
             for p in params {
+                let resolved_ty = lowerer.resolve_type_spec(p.ty);
                 task_scope.push(ScopedVar {
                     name: p.name.to_string(),
-                    ty: p.ty,
+                    ty: resolved_ty,
                 });
-                ir_params.push((p.name.to_string(), p.ty));
+                ir_params.push((p.name.to_string(), resolved_ty));
             }
             let saved_scopes = std::mem::replace(&mut lowerer.scopes, vec![task_scope]);
             let mut task_body = Vec::with_capacity(body.len() * 2);
@@ -329,8 +397,25 @@ pub fn lower_to_ir(checked: &CheckedProgram<'_>) -> IrProgram {
             tasks.push(IrTask {
                 name: (*name).to_string(),
                 params: ir_params,
-                return_ty: *return_ty,
+                return_ty: return_ty.map(|rt| lowerer.resolve_type_spec(rt)),
                 body: task_body,
+            });
+        }
+    }
+
+    let mut tests = Vec::new();
+    for &id in &root {
+        if let StmtKind::Test { name, body, .. } = &checked.program.stmt(id).kind {
+            let saved_scopes = std::mem::replace(&mut lowerer.scopes, vec![Vec::new()]);
+            let saved_loop = lowerer.loop_depth;
+            lowerer.loop_depth = 0;
+            let mut test_body = Vec::with_capacity(body.len() * 2);
+            lowerer.lower_block(body, &mut test_body);
+            lowerer.loop_depth = saved_loop;
+            lowerer.scopes = saved_scopes;
+            tests.push(IrTest {
+                name: (*name).to_string(),
+                body: test_body,
             });
         }
     }
@@ -339,7 +424,9 @@ pub fn lower_to_ir(checked: &CheckedProgram<'_>) -> IrProgram {
     lowerer.lower_block(&root, &mut main);
 
     IrProgram {
+        enums: checked.enums.clone(),
         tasks,
+        tests,
         main,
         folded_constants: 0,
         eliminated_instrs: 0,
@@ -347,6 +434,19 @@ pub fn lower_to_ir(checked: &CheckedProgram<'_>) -> IrProgram {
 }
 
 impl<'a, 'src> Lowerer<'a, 'src> {
+    fn resolve_type_spec(&self, spec: TypeSpec<'_>) -> Type {
+        match spec {
+            TypeSpec::Known(ty) => ty,
+            TypeSpec::Named(name) => self
+                .checked
+                .enums
+                .iter()
+                .position(|e| e.name == name)
+                .map(|idx| Type::Enum(idx as u16))
+                .unwrap_or(Type::Text),
+        }
+    }
+
     fn alloc_temp(&mut self) -> u32 {
         let id = self.next_temp;
         self.next_temp += 1;
@@ -417,8 +517,8 @@ impl<'a, 'src> Lowerer<'a, 'src> {
     fn lower_stmt(&mut self, stmt_id: StmtId, out: &mut Vec<IrInstr>) {
         let stmt = self.checked.program.stmt(stmt_id).clone();
         match stmt.kind {
-            StmtKind::Task { .. } => {
-                // Emitted into `IrProgram::tasks` before lowering `main`.
+            StmtKind::Task { .. } | StmtKind::Test { .. } | StmtKind::Enum { .. } => {
+                // Emitted into `IrProgram::enums` / `tasks` / `tests` before lowering `main`.
             }
 
             StmtKind::Decl {
@@ -426,6 +526,7 @@ impl<'a, 'src> Lowerer<'a, 'src> {
                 name,
                 name_span,
                 value,
+                ..
             } => {
                 let expr_ty = self.expr_type(value);
                 let ty = self.resolved_symbol_type(name, name_span, expr_ty);
@@ -542,6 +643,56 @@ impl<'a, 'src> Lowerer<'a, 'src> {
                 });
             }
 
+            StmtKind::Match { target, arms } => {
+                let target_ty = self.expr_type(target);
+                let target_val = self.lower_expr(target, out);
+                let mut ir_arms = Vec::with_capacity(arms.len());
+                for arm in arms {
+                    let pattern = match arm.pattern {
+                        MatchPattern::Wildcard(_) => IrMatchPattern::Wildcard,
+                        MatchPattern::Num { value, .. } => IrMatchPattern::Num(normalize_zero(value)),
+                        MatchPattern::Text { value, .. } => {
+                            IrMatchPattern::Text(unescape_chant_str(value))
+                        }
+                        MatchPattern::EnumVariant {
+                            enum_name,
+                            variant_name,
+                            ..
+                        } => {
+                            let enum_id = self
+                                .checked
+                                .enums
+                                .iter()
+                                .position(|e| e.name == enum_name)
+                                .unwrap_or(0);
+                            let variant_id = self
+                                .checked
+                                .enums
+                                .get(enum_id)
+                                .and_then(|e| e.variants.iter().position(|v| v == variant_name))
+                                .unwrap_or(0);
+                            IrMatchPattern::Enum {
+                                enum_id: enum_id as u16,
+                                variant_id: variant_id as u16,
+                            }
+                        }
+                    };
+                    self.push_scope();
+                    let mut arm_ir = Vec::with_capacity(arm.body.len());
+                    self.lower_block(&arm.body, &mut arm_ir);
+                    self.pop_scope();
+                    ir_arms.push(IrMatchArm {
+                        pattern,
+                        body: arm_ir,
+                    });
+                }
+                out.push(IrInstr::Match {
+                    target: target_val,
+                    target_ty,
+                    arms: ir_arms,
+                });
+            }
+
             StmtKind::Stop { message } => {
                 let msg_val = self.lower_expr(message, out);
                 out.push(IrInstr::Stop { message: msg_val });
@@ -595,8 +746,10 @@ impl<'a, 'src> Lowerer<'a, 'src> {
                     RepeatKind::Times(count) => IrRepeatKind::Times(self.lower_expr(count, out)),
                 };
                 self.push_scope();
+                self.loop_depth += 1;
                 let mut ir_body = Vec::with_capacity(body.len());
                 self.lower_block(&body, &mut ir_body);
+                self.loop_depth -= 1;
                 self.pop_scope();
                 out.push(IrInstr::Repeat {
                     kind: ir_kind,
@@ -611,8 +764,10 @@ impl<'a, 'src> Lowerer<'a, 'src> {
                     Some(Type::MapText) => {
                         self.push_scope();
                         self.register_var(item, Type::Text);
+                        self.loop_depth += 1;
                         let mut ir_body = Vec::with_capacity(body.len());
                         self.lower_block(&body, &mut ir_body);
+                        self.loop_depth -= 1;
                         self.pop_scope();
                         out.push(IrInstr::EachMap {
                             item: item.to_string(),
@@ -624,8 +779,10 @@ impl<'a, 'src> Lowerer<'a, 'src> {
                     Some(Type::MapNumber) => {
                         self.push_scope();
                         self.register_var(item, Type::Text);
+                        self.loop_depth += 1;
                         let mut ir_body = Vec::with_capacity(body.len());
                         self.lower_block(&body, &mut ir_body);
+                        self.loop_depth -= 1;
                         self.pop_scope();
                         out.push(IrInstr::EachMap {
                             item: item.to_string(),
@@ -647,8 +804,10 @@ impl<'a, 'src> Lowerer<'a, 'src> {
                             };
                         self.push_scope();
                         self.register_var(item, item_ty.to_type());
+                        self.loop_depth += 1;
                         let mut ir_body = Vec::with_capacity(body.len());
                         self.lower_block(&body, &mut ir_body);
+                        self.loop_depth -= 1;
                         self.pop_scope();
                         out.push(IrInstr::Each {
                             item: item.to_string(),
@@ -658,6 +817,30 @@ impl<'a, 'src> Lowerer<'a, 'src> {
                         });
                     }
                 }
+            }
+
+            StmtKind::EachFileLine {
+                item,
+                path,
+                guard,
+                body,
+                ..
+            } => {
+                let path_val = self.lower_expr(path, out);
+                let ir_guard = self.lower_guard(guard);
+                self.push_scope();
+                self.register_var(item, Type::Text);
+                self.loop_depth += 1;
+                let mut ir_body = Vec::with_capacity(body.len());
+                self.lower_block(&body, &mut ir_body);
+                self.loop_depth -= 1;
+                self.pop_scope();
+                out.push(IrInstr::EachFileLine {
+                    item: item.to_string(),
+                    path: path_val,
+                    guard: ir_guard,
+                    body: ir_body,
+                });
             }
 
             StmtKind::Run {
@@ -694,16 +877,19 @@ impl<'a, 'src> Lowerer<'a, 'src> {
             StmtKind::Env {
                 name,
                 target,
+                default_val,
                 guard,
                 ..
             } => {
                 let name_val = self.lower_expr(name, out);
+                let def_ir = default_val.map(|d| self.lower_expr(d, out));
                 let target_is_decl = self.bind_target(target, Type::Text);
                 let ir_guard = self.lower_guard(guard);
                 out.push(IrInstr::Env {
                     name: name_val,
                     target: target.to_string(),
                     target_is_decl,
+                    default_val: def_ir,
                     guard: ir_guard,
                 });
             }
@@ -771,19 +957,43 @@ impl<'a, 'src> Lowerer<'a, 'src> {
                 });
             }
 
-            StmtKind::Arg {
-                index,
+            StmtKind::CaptureExec {
+                args,
                 target,
                 guard,
                 ..
             } => {
+                let args_val = self.lower_expr_with_hint(
+                    args,
+                    Some(Type::List(Some(ElemType::Text))),
+                    out,
+                );
+                let target_is_decl = self.bind_target(target, Type::Text);
+                let ir_guard = self.lower_guard(guard);
+                out.push(IrInstr::CaptureExec {
+                    args: args_val,
+                    target: target.to_string(),
+                    target_is_decl,
+                    guard: ir_guard,
+                });
+            }
+
+            StmtKind::Arg {
+                index,
+                target,
+                default_val,
+                guard,
+                ..
+            } => {
                 let idx_val = self.lower_expr(index, out);
+                let def_ir = default_val.map(|d| self.lower_expr(d, out));
                 let target_is_decl = self.bind_target(target, Type::Text);
                 let ir_guard = self.lower_guard(guard);
                 out.push(IrInstr::Arg {
                     index: idx_val,
                     target: target.to_string(),
                     target_is_decl,
+                    default_val: def_ir,
                     guard: ir_guard,
                 });
             }
@@ -857,25 +1067,70 @@ impl<'a, 'src> Lowerer<'a, 'src> {
                 guard,
                 ..
             } => {
-                let val_ty = match self.lookup_var(map).map(|v| v.ty) {
-                    Some(Type::MapNumber) => MapValType::Number,
-                    _ => MapValType::Text,
-                };
+                let container_ty = self.lookup_var(map).map(|v| v.ty);
                 let key_val = self.lower_expr(key, out);
                 let def_ir = default_val.map(|id| self.lower_expr(id, out));
-                let target_is_decl = self.bind_target(target, val_ty.to_type());
-                let guard_ir = if def_ir.is_some() {
-                    None
-                } else {
-                    Some(self.lower_guard(guard))
-                };
-                out.push(IrInstr::MapGet {
-                    map: map.to_string(),
-                    val_ty,
-                    key: key_val,
-                    target: target.to_string(),
-                    target_is_decl,
-                    default_val: def_ir,
+                match container_ty {
+                    Some(Type::List(elem_opt)) => {
+                        let elem_ty = elem_opt.unwrap_or(ElemType::Text);
+                        let target_is_decl = self.bind_target(target, elem_ty.to_type());
+                        let guard_ir = if def_ir.is_some() {
+                            None
+                        } else {
+                            Some(self.lower_guard(guard))
+                        };
+                        out.push(IrInstr::ListGet {
+                            list: map.to_string(),
+                            elem_ty,
+                            index: key_val,
+                            target: target.to_string(),
+                            target_is_decl,
+                            default_val: def_ir,
+                            guard: guard_ir,
+                        });
+                    }
+                    _ => {
+                        let val_ty = match container_ty {
+                            Some(Type::MapNumber) => MapValType::Number,
+                            _ => MapValType::Text,
+                        };
+                        let target_is_decl = self.bind_target(target, val_ty.to_type());
+                        let guard_ir = if def_ir.is_some() {
+                            None
+                        } else {
+                            Some(self.lower_guard(guard))
+                        };
+                        out.push(IrInstr::MapGet {
+                            map: map.to_string(),
+                            val_ty,
+                            key: key_val,
+                            target: target.to_string(),
+                            target_is_decl,
+                            default_val: def_ir,
+                            guard: guard_ir,
+                        });
+                    }
+                }
+            }
+
+            StmtKind::SplitDestruct {
+                text,
+                sep,
+                targets,
+                guard,
+            } => {
+                let text_val = self.lower_expr(text, out);
+                let sep_val = self.lower_expr(sep, out);
+                let guard_ir = self.lower_guard(guard);
+                let mut bound_targets = Vec::with_capacity(targets.len());
+                for (t_name, _) in targets {
+                    let is_decl = self.bind_target(t_name, Type::Text);
+                    bound_targets.push((t_name.to_string(), is_decl));
+                }
+                out.push(IrInstr::SplitDestruct {
+                    text: text_val,
+                    sep: sep_val,
+                    targets: bound_targets,
                     guard: guard_ir,
                 });
             }
@@ -900,6 +1155,14 @@ impl<'a, 'src> Lowerer<'a, 'src> {
                     guard: guard_ir,
                 });
             }
+
+            StmtKind::Assert { cond, line } => {
+                let cond_val = self.lower_expr(cond, out);
+                out.push(IrInstr::Assert {
+                    cond: cond_val,
+                    line,
+                });
+            }
         }
     }
 
@@ -907,7 +1170,14 @@ impl<'a, 'src> Lowerer<'a, 'src> {
         match guard {
             None => IrGuard::Skip,
             Some(Guard::Skip { .. }) => IrGuard::Skip,
-            Some(Guard::Stop { message, .. }) => {
+            Some(Guard::Stop {
+                message,
+                explicit_message,
+                ..
+            }) => {
+                if !explicit_message && self.loop_depth > 0 {
+                    return IrGuard::Break;
+                }
                 let mut block = Vec::new();
                 let msg_val = self.lower_expr(message, &mut block);
                 if block.is_empty() {
@@ -941,7 +1211,13 @@ impl<'a, 'src> Lowerer<'a, 'src> {
         match expr.kind {
             ExprKind::Num { value, .. } => IrValue::ConstNum(normalize_zero(value)),
             ExprKind::Bool(b) => IrValue::ConstFlag(b),
-            ExprKind::Var(name) => IrValue::Var(name.to_string()),
+            ExprKind::Var(name) => {
+                if name == "args" && self.lookup_var("args").is_none() {
+                    IrValue::Args
+                } else {
+                    IrValue::Var(name.to_string())
+                }
+            }
             ExprKind::Args => IrValue::Args,
             ExprKind::MapInit(mvt) => {
                 let ty = match mvt {
@@ -956,24 +1232,47 @@ impl<'a, 'src> Lowerer<'a, 'src> {
                 });
                 IrValue::Temp(dst)
             }
-            ExprKind::Str { raw, parts } => {
-                let has_vars = parts.iter().any(|p| matches!(p, InterpPart::Var(_, _)));
+            ExprKind::Str { parts, .. } => {
+                let has_vars = parts.iter().any(|p| match p {
+                    InterpPart::Var(name, _) => {
+                        self.lookup_var(name).is_some() || *name == "args"
+                    }
+                    InterpPart::Lit(_) => false,
+                });
                 if !has_vars {
-                    return IrValue::ConstText(unescape_chant_str(raw));
+                    let mut text = String::new();
+                    for part in parts {
+                        match part {
+                            InterpPart::Lit(lit) => text.push_str(&unescape_chant_str(lit)),
+                            InterpPart::Var(name, _) => {
+                                text.push('[');
+                                text.push_str(name);
+                                text.push(']');
+                            }
+                        }
+                    }
+                    return IrValue::ConstText(text);
                 }
                 let mut ir_parts = Vec::with_capacity(parts.len());
                 for part in parts {
                     match part {
-                        InterpPart::Lit(lit) => ir_parts.push(IrInterpPart::Lit(unescape_chant_str(lit))),
+                        InterpPart::Lit(lit) => {
+                            ir_parts.push(IrInterpPart::Lit(unescape_chant_str(lit)))
+                        }
                         InterpPart::Var(name, _) => {
-                            let ty = self
-                                .lookup_var(name)
-                                .map(|v| v.ty)
-                                .unwrap_or(Type::Text);
-                            ir_parts.push(IrInterpPart::Val {
-                                val: IrValue::Var(name.to_string()),
-                                ty,
-                            });
+                            if let Some(var) = self.lookup_var(name) {
+                                ir_parts.push(IrInterpPart::Val {
+                                    val: IrValue::Var(name.to_string()),
+                                    ty: var.ty,
+                                });
+                            } else if name == "args" {
+                                ir_parts.push(IrInterpPart::Val {
+                                    val: IrValue::Args,
+                                    ty: Type::List(Some(ElemType::Text)),
+                                });
+                            } else {
+                                ir_parts.push(IrInterpPart::Lit(format!("[{name}]")));
+                            }
                         }
                     }
                 }
@@ -1019,6 +1318,78 @@ impl<'a, 'src> Lowerer<'a, 'src> {
                     op: IrOp::Unary { op, val },
                 });
                 IrValue::Temp(dst)
+            }
+            ExprKind::Binary {
+                op: op @ (BinOp::And | BinOp::Or),
+                lhs,
+                rhs,
+            } => {
+                let l_val = self.lower_expr(lhs, out);
+                let mut rhs_ir = Vec::new();
+                let r_val = self.lower_expr(rhs, &mut rhs_ir);
+                let rhs_needs_branch = rhs_ir.iter().any(|instr| !is_pure_inlineable_flag_ir(instr));
+                if !rhs_needs_branch {
+                    out.extend(rhs_ir);
+                    let ty = self.expr_type(expr_id);
+                    let dst = self.alloc_temp();
+                    out.push(IrInstr::AssignTemp {
+                        dst,
+                        ty,
+                        op: IrOp::Binary {
+                            op,
+                            lhs: l_val,
+                            rhs: r_val,
+                        },
+                    });
+                    IrValue::Temp(dst)
+                } else {
+                    let sc_id = self.alloc_temp();
+                    let sc_var = format!("__chant_sc_{sc_id}");
+                    let init_val = match op {
+                        BinOp::And => IrValue::ConstFlag(false),
+                        BinOp::Or => IrValue::ConstFlag(true),
+                        _ => unreachable!(),
+                    };
+                    out.push(IrInstr::DeclVar {
+                        name: sc_var.clone(),
+                        ty: Type::Flag,
+                        mutable: true,
+                        val: init_val,
+                    });
+                    rhs_ir.push(IrInstr::AssignVar {
+                        name: sc_var.clone(),
+                        ty: Type::Flag,
+                        op: AssignOp::Set,
+                        val: Some(r_val),
+                    });
+                    match op {
+                        BinOp::And => {
+                            out.push(IrInstr::If {
+                                cond: l_val,
+                                then_body: rhs_ir,
+                                else_body: Vec::new(),
+                            });
+                        }
+                        BinOp::Or => {
+                            let not_dst = self.alloc_temp();
+                            out.push(IrInstr::AssignTemp {
+                                dst: not_dst,
+                                ty: Type::Flag,
+                                op: IrOp::Unary {
+                                    op: UnaryOp::Not,
+                                    val: l_val,
+                                },
+                            });
+                            out.push(IrInstr::If {
+                                cond: IrValue::Temp(not_dst),
+                                then_body: rhs_ir,
+                                else_body: Vec::new(),
+                            });
+                        }
+                        _ => unreachable!(),
+                    }
+                    IrValue::Var(sc_var)
+                }
             }
             ExprKind::Binary { op, lhs, rhs } => {
                 let l_val = self.lower_expr(lhs, out);
@@ -1221,6 +1592,28 @@ impl<'a, 'src> Lowerer<'a, 'src> {
                 });
                 IrValue::Temp(dst)
             }
+            ExprKind::EnumVariant {
+                enum_name,
+                variant_name,
+                ..
+            } => {
+                let enum_id = self
+                    .checked
+                    .enums
+                    .iter()
+                    .position(|e| e.name == enum_name)
+                    .unwrap_or(0);
+                let variant_id = self
+                    .checked
+                    .enums
+                    .get(enum_id)
+                    .and_then(|e| e.variants.iter().position(|v| v == variant_name))
+                    .unwrap_or(0);
+                IrValue::ConstEnum {
+                    enum_id: enum_id as u16,
+                    variant_id: variant_id as u16,
+                }
+            }
         }
     }
 }
@@ -1235,7 +1628,7 @@ pub fn normalize_zero(n: f64) -> f64 {
     }
 }
 
-/// Decodes Chant string literal escapes (`\"`, `\\`, `\n`, `\t`, `\r`) into actual characters.
+/// Decodes Chant string literal escapes (`\"`, `\\`, `\n`, `\t`, `\r`, `\e`, `\xHH`, `\[`, `\]`) into actual characters.
 pub fn unescape_chant_str(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut chars = raw.chars();
@@ -1250,6 +1643,24 @@ pub fn unescape_chant_str(raw: &str) -> String {
                 Some('[') => out.push('['),
                 Some(']') => out.push(']'),
                 Some('e') => out.push('\x1b'),
+                Some('x') => {
+                    let mut look = chars.clone();
+                    if let (Some(h1), Some(h2)) = (look.next(), look.next()) {
+                        if h1.is_ascii_hexdigit() && h2.is_ascii_hexdigit() {
+                            let hex: String = [h1, h2].into_iter().collect();
+                            if let Ok(byte) = u8::from_str_radix(&hex, 16) {
+                                if byte != 0 && byte <= 0x7f {
+                                    out.push(byte as char);
+                                    chars.next();
+                                    chars.next();
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    out.push('\\');
+                    out.push('x');
+                }
                 Some(other) => {
                     out.push('\\');
                     out.push(other);
@@ -1305,6 +1716,15 @@ pub fn format_ir(ir: &IrProgram, raw_mode: bool) -> String {
         format_block(&ir.main, 1, &mut out);
     }
 
+    for test in &ir.tests {
+        let _ = writeln!(out, "\ntest \"{}\":", test.name);
+        if test.body.is_empty() {
+            out.push_str("    <empty>\n");
+        } else {
+            format_block(&test.body, 1, &mut out);
+        }
+    }
+
     out
 }
 
@@ -1333,6 +1753,10 @@ impl fmt::Display for IrValue {
             }
             IrValue::ConstText(s) => write!(f, "\"{}\"", escape_ir_display(s)),
             IrValue::ConstFlag(b) => write!(f, "{b}"),
+            IrValue::ConstEnum {
+                enum_id,
+                variant_id,
+            } => write!(f, "enum#{enum_id}.{variant_id}"),
             IrValue::Temp(id) => write!(f, "t{id}"),
             IrValue::Var(name) => write!(f, "{name}"),
             IrValue::Args => f.write_str("args"),
@@ -1349,6 +1773,7 @@ fn escape_ir_display(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            '\x1b' => out.push_str("\\e"),
             _ => out.push(c),
         }
     }
@@ -1363,6 +1788,8 @@ fn format_op(op: &IrOp) -> String {
                 UnaryOp::Neg => "-",
                 UnaryOp::Not => "not ",
                 UnaryOp::Trim => "trim ",
+                UnaryOp::Lower => "lower ",
+                UnaryOp::Upper => "upper ",
             };
             format!("{sym}{val}")
         }
@@ -1386,6 +1813,7 @@ fn format_op(op: &IrOp) -> String {
                 BinOp::Contains => "contains",
                 BinOp::StartsWith => "starts_with",
                 BinOp::EndsWith => "ends_with",
+                BinOp::Matches => "matches",
             };
             format!("{lhs} {sym} {rhs}")
         }
@@ -1441,6 +1869,9 @@ fn format_guard(guard: &IrGuard, level: usize, out: &mut String) {
         IrGuard::Stop { message } => {
             let _ = writeln!(out, " or stop {message}");
         }
+        IrGuard::Break => {
+            let _ = writeln!(out, " or break");
+        }
         IrGuard::Skip => {
             let _ = writeln!(out, " or skip");
         }
@@ -1492,6 +1923,34 @@ fn format_instr(instr: &IrInstr, level: usize, out: &mut String) {
                 format_block(else_body, level + 1, out);
             }
         }
+        IrInstr::Match {
+            target,
+            target_ty,
+            arms,
+        } => {
+            let _ = writeln!(out, "match {target}: {target_ty}");
+            for arm in arms {
+                push_indent(level + 1, out);
+                match &arm.pattern {
+                    IrMatchPattern::Enum {
+                        enum_id,
+                        variant_id,
+                    } => {
+                        let _ = writeln!(out, "enum#{enum_id}.{variant_id} ->:");
+                    }
+                    IrMatchPattern::Num(n) => {
+                        let _ = writeln!(out, "{n} ->:");
+                    }
+                    IrMatchPattern::Text(s) => {
+                        let _ = writeln!(out, "\"{}\" ->:", escape_ir_display(s));
+                    }
+                    IrMatchPattern::Wildcard => {
+                        let _ = writeln!(out, "_ ->:");
+                    }
+                }
+                format_block(&arm.body, level + 2, out);
+            }
+        }
         IrInstr::Each {
             item,
             item_ty,
@@ -1499,6 +1958,16 @@ fn format_instr(instr: &IrInstr, level: usize, out: &mut String) {
             body,
         } => {
             let _ = writeln!(out, "each {item}: {} in {list}:", item_ty.to_type());
+            format_block(body, level + 1, out);
+        }
+        IrInstr::EachFileLine {
+            item,
+            path,
+            guard,
+            body,
+        } => {
+            let _ = write!(out, "each {item}: TEXT in file {path}");
+            format_guard(guard, level, out);
             format_block(body, level + 1, out);
         }
         IrInstr::Repeat { kind, body } => {
@@ -1599,6 +2068,15 @@ fn format_instr(instr: &IrInstr, level: usize, out: &mut String) {
             let _ = write!(out, "capture_{m} {command} -> {target}");
             format_guard(guard, level, out);
         }
+        IrInstr::CaptureExec {
+            args,
+            target,
+            guard,
+            ..
+        } => {
+            let _ = write!(out, "capture_exec {args} -> {target}");
+            format_guard(guard, level, out);
+        }
         IrInstr::RunShell {
             command,
             target,
@@ -1621,19 +2099,29 @@ fn format_instr(instr: &IrInstr, level: usize, out: &mut String) {
         IrInstr::Env {
             name,
             target,
+            default_val,
             guard,
             ..
         } => {
-            let _ = write!(out, "env {name} -> {target}");
+            if let Some(d) = default_val {
+                let _ = write!(out, "env {name} or {d} -> {target}");
+            } else {
+                let _ = write!(out, "env {name} -> {target}");
+            }
             format_guard(guard, level, out);
         }
         IrInstr::Arg {
             index,
             target,
+            default_val,
             guard,
             ..
         } => {
-            let _ = write!(out, "arg {index} -> {target}");
+            if let Some(d) = default_val {
+                let _ = write!(out, "arg {index} or {d} -> {target}");
+            } else {
+                let _ = write!(out, "arg {index} -> {target}");
+            }
             format_guard(guard, level, out);
         }
         IrInstr::ListAdd { list, elem_ty, val } => {
@@ -1674,6 +2162,37 @@ fn format_instr(instr: &IrInstr, level: usize, out: &mut String) {
                 }
             }
         }
+        IrInstr::ListGet {
+            list,
+            elem_ty,
+            index,
+            target,
+            default_val,
+            guard,
+            ..
+        } => {
+            let _ = write!(out, "list_get<{}> {list}[{index}]", elem_ty.to_type());
+            if let Some(def_val) = default_val {
+                let _ = writeln!(out, " or {def_val} -> {target}");
+            } else {
+                let _ = write!(out, " -> {target}");
+                if let Some(g) = guard {
+                    format_guard(g, level, out);
+                } else {
+                    out.push('\n');
+                }
+            }
+        }
+        IrInstr::SplitDestruct {
+            text,
+            sep,
+            targets,
+            guard,
+        } => {
+            let names: Vec<&str> = targets.iter().map(|(n, _)| n.as_str()).collect();
+            let _ = write!(out, "split {text} by {sep} -> [{}]", names.join(", "));
+            format_guard(guard, level, out);
+        }
         IrInstr::EachMap {
             item,
             map,
@@ -1693,5 +2212,43 @@ fn format_instr(instr: &IrInstr, level: usize, out: &mut String) {
             let _ = write!(out, "extract {{{}}} from {source} -> {target}", keys.join(", "));
             format_guard(guard, level, out);
         }
+        IrInstr::Assert { cond, line } => {
+            let _ = writeln!(out, "assert {cond} (line {line})");
+        }
     }
+}
+
+/// Returns `true` only when an IR instruction is a pure, cheap flag op
+/// safe to inline directly into C `&&` / `||` expressions.
+fn is_pure_inlineable_flag_ir(instr: &IrInstr) -> bool {
+    matches!(
+        instr,
+        IrInstr::AssignTemp {
+            ty: Type::Flag,
+            op: IrOp::Value(_)
+                | IrOp::Unary {
+                    op: UnaryOp::Not,
+                    ..
+                }
+                | IrOp::IsEmpty { .. }
+                | IrOp::IsNotEmpty { .. }
+                | IrOp::Binary {
+                    op: BinOp::Eq
+                        | BinOp::Ne
+                        | BinOp::Is
+                        | BinOp::Lt
+                        | BinOp::Le
+                        | BinOp::Gt
+                        | BinOp::Ge
+                        | BinOp::And
+                        | BinOp::Or
+                        | BinOp::StartsWith
+                        | BinOp::EndsWith
+                        | BinOp::Contains
+                        | BinOp::Has,
+                    ..
+                },
+            ..
+        }
+    )
 }

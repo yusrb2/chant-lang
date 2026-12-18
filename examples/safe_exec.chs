@@ -1,8 +1,8 @@
 # Chant V0.6 Safe Shell-Free Exec, Native Env & File Existence Demo
 # Usage: safe_exec <target_path>
 
-env "USER" into [actor] or stop "USER environment variable is unset"
-arg 1 into [target] or stop "Usage: safe_exec <target_path>"
+env "USER" -> [actor] or stop "USER environment variable is unset"
+arg 1 -> [target] or stop "Usage: safe_exec <target_path>"
 
 if [target] exists:
     show "Target already exists for [actor]: [target]"

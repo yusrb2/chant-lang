@@ -175,7 +175,14 @@ fn any_instr_matches(ir: &IrProgram, pred: &dyn Fn(&IrInstr) -> bool) -> bool {
                         return true;
                     }
                 }
-                IrInstr::Each { body, .. } | IrInstr::Repeat { body, .. } => {
+                IrInstr::Match { arms, .. } => {
+                    if arms.iter().any(|arm| walk(&arm.body, pred)) {
+                        return true;
+                    }
+                }
+                IrInstr::Each { body, .. }
+                | IrInstr::EachFileLine { body, .. }
+                | IrInstr::Repeat { body, .. } => {
                     if walk(body, pred) {
                         return true;
                     }
@@ -197,6 +204,10 @@ fn any_instr_matches(ir: &IrProgram, pred: &dyn Fn(&IrInstr) -> bool) -> bool {
                     ..
                 }
                 | IrInstr::Capture {
+                    guard: IrGuard::Block(b),
+                    ..
+                }
+                | IrInstr::CaptureExec {
                     guard: IrGuard::Block(b),
                     ..
                 }
@@ -222,6 +233,14 @@ fn any_instr_matches(ir: &IrProgram, pred: &dyn Fn(&IrInstr) -> bool) -> bool {
                 }
                 IrInstr::MapGet {
                     guard: Some(IrGuard::Block(b)),
+                    ..
+                }
+                | IrInstr::ListGet {
+                    guard: Some(IrGuard::Block(b)),
+                    ..
+                }
+                | IrInstr::SplitDestruct {
+                    guard: IrGuard::Block(b),
                     ..
                 }
                 | IrInstr::EachMap { body: b, .. }
@@ -268,7 +287,7 @@ fn any_val_matches(ir: &IrProgram, pred: &dyn Fn(&IrValue) -> bool) -> bool {
     fn walk_guard(g: &IrGuard, pred: &dyn Fn(&IrValue) -> bool) -> bool {
         match g {
             IrGuard::Stop { message } => pred(message),
-            IrGuard::Skip => false,
+            IrGuard::Break | IrGuard::Skip => false,
             IrGuard::Block(b) => walk(b, pred),
         }
     }
@@ -288,7 +307,13 @@ fn any_val_matches(ir: &IrProgram, pred: &dyn Fn(&IrValue) -> bool) -> bool {
                     then_body,
                     else_body,
                 } => pred(cond) || walk(then_body, pred) || walk(else_body, pred),
+                IrInstr::Match { target, arms, .. } => {
+                    pred(target) || arms.iter().any(|arm| walk(&arm.body, pred))
+                }
                 IrInstr::Each { list, body, .. } => pred(list) || walk(body, pred),
+                IrInstr::EachFileLine {
+                    path, guard, body, ..
+                } => pred(path) || walk_guard(guard, pred) || walk(body, pred),
                 IrInstr::Repeat { kind, body } => {
                     let k_hit = match kind {
                         IrRepeatKind::Forever => false,
@@ -314,9 +339,28 @@ fn any_val_matches(ir: &IrProgram, pred: &dyn Fn(&IrValue) -> bool) -> bool {
                 IrInstr::RunShell { command, guard, .. } => {
                     pred(command) || walk_guard(guard, pred)
                 }
-                IrInstr::RunExec { args, guard } => pred(args) || walk_guard(guard, pred),
-                IrInstr::Env { name, guard, .. } => pred(name) || walk_guard(guard, pred),
-                IrInstr::Arg { index, guard, .. } => pred(index) || walk_guard(guard, pred),
+                IrInstr::RunExec { args, guard }
+                | IrInstr::CaptureExec { args, guard, .. } => pred(args) || walk_guard(guard, pred),
+                IrInstr::Env {
+                    name,
+                    default_val,
+                    guard,
+                    ..
+                } => {
+                    pred(name)
+                        || default_val.as_ref().is_some_and(pred)
+                        || walk_guard(guard, pred)
+                }
+                IrInstr::Arg {
+                    index,
+                    default_val,
+                    guard,
+                    ..
+                } => {
+                    pred(index)
+                        || default_val.as_ref().is_some_and(pred)
+                        || walk_guard(guard, pred)
+                }
                 IrInstr::MapSet { key, val, .. } => pred(key) || pred(val),
                 IrInstr::MapRemove { key, .. } => pred(key),
                 IrInstr::MapGet {
@@ -329,8 +373,22 @@ fn any_val_matches(ir: &IrProgram, pred: &dyn Fn(&IrValue) -> bool) -> bool {
                         || default_val.as_ref().is_some_and(pred)
                         || guard.as_ref().is_some_and(|g| walk_guard(g, pred))
                 }
+                IrInstr::ListGet {
+                    index,
+                    default_val,
+                    guard,
+                    ..
+                } => {
+                    pred(index)
+                        || default_val.as_ref().is_some_and(pred)
+                        || guard.as_ref().is_some_and(|g| walk_guard(g, pred))
+                }
+                IrInstr::SplitDestruct {
+                    text, sep, guard, ..
+                } => pred(text) || pred(sep) || walk_guard(guard, pred),
                 IrInstr::EachMap { body, .. } => walk(body, pred),
                 IrInstr::Extract { source, guard, .. } => pred(source) || walk_guard(guard, pred),
+                IrInstr::Assert { cond, .. } => pred(cond),
                 IrInstr::CallTask { args, .. } => args.iter().any(pred),
                 IrInstr::Return { val: Some(v), .. } => pred(v),
                 IrInstr::Break | IrInstr::Continue | IrInstr::Return { val: None, .. } => false,
@@ -421,8 +479,21 @@ fn count_uses_block(instrs: &[IrInstr], uses: &mut HashMap<u32, usize>) {
                 count_uses_block(then_body, uses);
                 count_uses_block(else_body, uses);
             }
+            IrInstr::Match { target, arms, .. } => {
+                count_val(target, uses);
+                for arm in arms {
+                    count_uses_block(&arm.body, uses);
+                }
+            }
             IrInstr::Each { list, body, .. } => {
                 count_val(list, uses);
+                count_uses_block(body, uses);
+            }
+            IrInstr::EachFileLine {
+                path, guard, body, ..
+            } => {
+                count_val(path, uses);
+                count_uses_guard(guard, uses);
                 count_uses_block(body, uses);
             }
             IrInstr::Repeat { kind, body } => {
@@ -463,16 +534,33 @@ fn count_uses_block(instrs: &[IrInstr], uses: &mut HashMap<u32, usize>) {
                 count_val(command, uses);
                 count_uses_guard(guard, uses);
             }
-            IrInstr::RunExec { args, guard } => {
+            IrInstr::RunExec { args, guard }
+            | IrInstr::CaptureExec { args, guard, .. } => {
                 count_val(args, uses);
                 count_uses_guard(guard, uses);
             }
-            IrInstr::Env { name, guard, .. } => {
+            IrInstr::Env {
+                name,
+                default_val,
+                guard,
+                ..
+            } => {
                 count_val(name, uses);
+                if let Some(d) = default_val {
+                    count_val(d, uses);
+                }
                 count_uses_guard(guard, uses);
             }
-            IrInstr::Arg { index, guard, .. } => {
+            IrInstr::Arg {
+                index,
+                default_val,
+                guard,
+                ..
+            } => {
                 count_val(index, uses);
+                if let Some(d) = default_val {
+                    count_val(d, uses);
+                }
                 count_uses_guard(guard, uses);
             }
             IrInstr::MapSet { key, val, .. } => {
@@ -494,6 +582,27 @@ fn count_uses_block(instrs: &[IrInstr], uses: &mut HashMap<u32, usize>) {
                     count_uses_guard(g, uses);
                 }
             }
+            IrInstr::ListGet {
+                index,
+                default_val,
+                guard,
+                ..
+            } => {
+                count_val(index, uses);
+                if let Some(dv) = default_val {
+                    count_val(dv, uses);
+                }
+                if let Some(g) = guard {
+                    count_uses_guard(g, uses);
+                }
+            }
+            IrInstr::SplitDestruct {
+                text, sep, guard, ..
+            } => {
+                count_val(text, uses);
+                count_val(sep, uses);
+                count_uses_guard(guard, uses);
+            }
             IrInstr::EachMap { body, .. } => count_uses_block(body, uses),
             IrInstr::Extract { source, guard, .. } => {
                 count_val(source, uses);
@@ -505,6 +614,7 @@ fn count_uses_block(instrs: &[IrInstr], uses: &mut HashMap<u32, usize>) {
                 }
             }
             IrInstr::Return { val: Some(v), .. } => count_val(v, uses),
+            IrInstr::Assert { cond, .. } => count_val(cond, uses),
             IrInstr::Break | IrInstr::Continue | IrInstr::Return { val: None, .. } => {}
         }
     }
@@ -513,7 +623,7 @@ fn count_uses_block(instrs: &[IrInstr], uses: &mut HashMap<u32, usize>) {
 fn count_uses_guard(guard: &IrGuard, uses: &mut HashMap<u32, usize>) {
     match guard {
         IrGuard::Stop { message } => count_val(message, uses),
-        IrGuard::Skip => {}
+        IrGuard::Break | IrGuard::Skip => {}
         IrGuard::Block(b) => count_uses_block(b, uses),
     }
 }
@@ -575,6 +685,10 @@ impl RustEmitter {
             }
             IrValue::ConstText(s) => format!("\"{}\".to_string()", escape_rust_str(s)),
             IrValue::ConstFlag(b) => b.to_string(),
+            IrValue::ConstEnum {
+                enum_id,
+                variant_id,
+            } => format!("Enum{enum_id}::V{variant_id}"),
             IrValue::Var(name) => name.clone(),
             IrValue::Args => "args".to_string(),
             IrValue::Temp(id) => {
@@ -749,6 +863,38 @@ impl RustEmitter {
                 self.indent(level);
                 self.out.push_str("}\n");
             }
+            IrInstr::Match { target, arms, .. } => {
+                let target_rs = self.val_to_rust(target);
+                self.indent(level);
+                let _ = writeln!(self.out, "match {target_rs} {{");
+                for arm in arms {
+                    self.indent(level + 1);
+                    match &arm.pattern {
+                        chant_core::ir::IrMatchPattern::Enum {
+                            enum_id,
+                            variant_id,
+                        } => {
+                            let _ = writeln!(self.out, "Enum{enum_id}::V{variant_id} => {{");
+                        }
+                        chant_core::ir::IrMatchPattern::Num(n) => {
+                            let _ = writeln!(self.out, "{n} => {{");
+                        }
+                        chant_core::ir::IrMatchPattern::Text(s) => {
+                            let _ = writeln!(self.out, "\"{}\" => {{", escape_rust_str(s));
+                        }
+                        chant_core::ir::IrMatchPattern::Wildcard => {
+                            let _ = writeln!(self.out, "_ => {{");
+                        }
+                    }
+                    self.push_scope();
+                    self.emit_block(&arm.body, level + 2);
+                    self.pop_scope();
+                    self.indent(level + 1);
+                    self.out.push_str("}\n");
+                }
+                self.indent(level);
+                self.out.push_str("}\n");
+            }
 
             IrInstr::Stop { message } => {
                 let msg_rs = self.val_to_rust(message);
@@ -840,6 +986,42 @@ impl RustEmitter {
                 self.out.push_str("}\n");
             }
 
+            IrInstr::EachFileLine {
+                item,
+                path,
+                guard,
+                body,
+            } => {
+                let path_rs = self.val_to_str_arg(path);
+                self.indent(level);
+                let _ = writeln!(
+                    self.out,
+                    "let _file = std::fs::File::open({path_rs}).ok();"
+                );
+                self.indent(level);
+                self.out.push_str("let _ok = _file.is_some();\n");
+                self.emit_ok_guard(guard, level);
+                self.indent(level);
+                self.out.push_str("if let Some(f) = _file {\n");
+                self.indent(level + 1);
+                self.out.push_str("use std::io::BufRead;\n");
+                self.indent(level + 1);
+                let _ = writeln!(
+                    self.out,
+                    "for _res in std::io::BufReader::new(f).lines() {{"
+                );
+                self.push_scope();
+                self.mark_declared(item);
+                self.indent(level + 2);
+                let _ = writeln!(self.out, "let {item} = _res.unwrap_or_default();");
+                self.emit_block(body, level + 2);
+                self.pop_scope();
+                self.indent(level + 1);
+                self.out.push_str("}\n");
+                self.indent(level);
+                self.out.push_str("}\n");
+            }
+
             IrInstr::Repeat { kind, body } => {
                 self.indent(level);
                 match kind {
@@ -890,6 +1072,19 @@ impl RustEmitter {
                     "let _ok = _cmd.first().and_then(|bin| std::process::Command::new(bin).args(&_cmd[1..]).status().ok()).map(|s| s.success()).unwrap_or(false);"
                 );
                 self.emit_ok_guard(guard, level);
+            }
+
+            IrInstr::CaptureExec {
+                args,
+                target,
+                guard,
+                ..
+            } => {
+                let args_rs = self.val_to_rust(args);
+                self.indent(level);
+                let _ = writeln!(self.out, "let _cmd = {args_rs};");
+                let opt_expr = "_cmd.first().and_then(|bin| std::process::Command::new(bin).args(&_cmd[1..]).output().ok()).filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim_end().to_string())";
+                self.emit_fallible_bind(target, opt_expr, guard, level, "String::new()");
             }
 
             IrInstr::Read {
@@ -960,24 +1155,38 @@ impl RustEmitter {
             IrInstr::Arg {
                 index,
                 target,
+                default_val,
                 guard,
                 ..
             } => {
                 let idx_rs = self.val_to_rust(index);
                 let opt_expr = format!("args.get((({idx_rs} as usize).saturating_sub(1))).cloned()");
-                self.emit_fallible_bind(target, &opt_expr, guard, level, "String::new()");
+                if let Some(def) = default_val {
+                    let def_rs = self.val_to_rust(def);
+                    self.indent(level);
+                    let _ = writeln!(self.out, "let {target} = {opt_expr}.unwrap_or({def_rs});");
+                } else {
+                    self.emit_fallible_bind(target, &opt_expr, guard, level, "String::new()");
+                }
             }
 
             IrInstr::Env {
                 name,
                 target,
+                default_val,
                 guard,
                 ..
             } => {
                 let name_rs = self.val_to_str_arg(name);
                 let opt_expr =
                     format!("std::env::var({name_rs}).ok().filter(|v| !v.is_empty())");
-                self.emit_fallible_bind(target, &opt_expr, guard, level, "String::new()");
+                if let Some(def) = default_val {
+                    let def_rs = self.val_to_rust(def);
+                    self.indent(level);
+                    let _ = writeln!(self.out, "let {target} = {opt_expr}.unwrap_or({def_rs});");
+                } else {
+                    self.emit_fallible_bind(target, &opt_expr, guard, level, "String::new()");
+                }
             }
 
             IrInstr::MapSet { map, key, val, .. } => {
@@ -1037,6 +1246,73 @@ impl RustEmitter {
                 }
             }
 
+            IrInstr::ListGet {
+                list,
+                elem_ty,
+                index,
+                target,
+                default_val,
+                guard,
+                ..
+            } => {
+                let i_rs = self.val_to_rust(index);
+                let clone_fn = if *elem_ty == ElemType::Text {
+                    ".cloned()"
+                } else {
+                    ".copied()"
+                };
+                let lookup_expr = format!("({i_rs} >= 0.0).then(|| {list}.get({i_rs} as usize){clone_fn}).flatten()");
+                if let Some(dv) = default_val {
+                    let dv_rs = self.val_to_rust(dv);
+                    let already = self.is_declared(target);
+                    if !already {
+                        self.mark_declared(target);
+                    }
+                    let prefix = if already { "" } else { "let " };
+                    self.indent(level);
+                    let _ = writeln!(self.out, "{prefix}{target} = {lookup_expr}.unwrap_or({dv_rs});");
+                } else {
+                    let fallback = match elem_ty {
+                        ElemType::Text => "String::new()",
+                        ElemType::Number => "0.0",
+                        ElemType::Flag => "false",
+                    };
+                    let g = guard.as_ref().unwrap_or(&IrGuard::Skip);
+                    self.emit_fallible_bind(target, &lookup_expr, g, level, fallback);
+                }
+            }
+
+            IrInstr::SplitDestruct {
+                text,
+                sep,
+                targets,
+                guard,
+            } => {
+                let t_rs = self.val_to_rust(text);
+                let s_rs = self.val_to_str_arg(sep);
+                let tmp = format!("_split_parts_{level}_{}", targets.len());
+                self.indent(level);
+                let _ = writeln!(
+                    self.out,
+                    "let {tmp}: Vec<&str> = {t_rs}.split({s_rs}).collect();"
+                );
+                self.indent(level);
+                let _ = writeln!(self.out, "let _ok = {tmp}.len() >= {};", targets.len());
+                self.emit_ok_guard(guard, level);
+                for (idx, (t_name, _)) in targets.iter().enumerate() {
+                    let already = self.is_declared(t_name);
+                    if !already {
+                        self.mark_declared(t_name);
+                    }
+                    let prefix = if already { "" } else { "let " };
+                    self.indent(level);
+                    let _ = writeln!(
+                        self.out,
+                        "{prefix}{t_name} = {tmp}.get({idx}).copied().unwrap_or(\"\").to_string();"
+                    );
+                }
+            }
+
             IrInstr::EachMap { item, map, body, .. } => {
                 self.indent(level);
                 let _ = writeln!(self.out, "for {item} in {map}.keys() {{");
@@ -1072,6 +1348,11 @@ impl RustEmitter {
                 );
                 self.emit_fallible_bind(target, &call, guard, level, "HashMap::new()");
             }
+            IrInstr::Assert { cond, .. } => {
+                let c_rs = self.val_to_rust(cond);
+                self.indent(level);
+                let _ = writeln!(self.out, "assert!({c_rs});");
+            }
         }
     }
 
@@ -1084,6 +1365,8 @@ impl RustEmitter {
                     UnaryOp::Neg => format!("-{inner}"),
                     UnaryOp::Not => format!("!{inner}"),
                     UnaryOp::Trim => format!("{inner}.trim().to_string()"),
+                    UnaryOp::Lower => format!("{inner}.to_ascii_lowercase()"),
+                    UnaryOp::Upper => format!("{inner}.to_ascii_uppercase()"),
                 }
             }
             IrOp::Binary { op: b_op, lhs, rhs } => {
@@ -1097,6 +1380,11 @@ impl RustEmitter {
                         _ => unreachable!(),
                     };
                     return format!("{l}.{method}({r})");
+                }
+                if *b_op == BinOp::Matches {
+                    let l = self.val_to_rust(lhs);
+                    let r = self.val_to_str_arg(rhs);
+                    return format!("regex_is_match({l}, {r})");
                 }
                 if *b_op == BinOp::Has {
                     let l = self.val_to_rust(lhs);
@@ -1119,7 +1407,11 @@ impl RustEmitter {
                     BinOp::Ge => ">=",
                     BinOp::And => "&&",
                     BinOp::Or => "||",
-                    BinOp::Has | BinOp::Contains | BinOp::StartsWith | BinOp::EndsWith => {
+                    BinOp::Has
+                    | BinOp::Contains
+                    | BinOp::StartsWith
+                    | BinOp::EndsWith
+                    | BinOp::Matches => {
                         unreachable!()
                     }
                 };
@@ -1235,6 +1527,10 @@ impl RustEmitter {
                 self.indent(level);
                 self.out.push_str("}\n");
             }
+            IrGuard::Break => {
+                self.indent(level);
+                self.out.push_str("if !_ok { break; }\n");
+            }
             IrGuard::Skip => {}
         }
     }
@@ -1264,6 +1560,16 @@ impl RustEmitter {
                     self.out,
                     "None => {{ eprintln!(\"Error: {{}}\", {msg_rs}); std::process::exit(1); }}"
                 );
+                self.indent(level);
+                self.out.push_str("};\n");
+            }
+            IrGuard::Break => {
+                self.indent(level);
+                let _ = writeln!(self.out, "{prefix}{target} = match {opt_expr} {{");
+                self.indent(level + 1);
+                self.out.push_str("Some(v) => v,\n");
+                self.indent(level + 1);
+                self.out.push_str("None => break,\n");
                 self.indent(level);
                 self.out.push_str("};\n");
             }
@@ -1305,6 +1611,8 @@ fn rust_type_name(ty: Type) -> &'static str {
         Type::List(_) => "Vec<String>",
         Type::MapText => "HashMap<String, String>",
         Type::MapNumber => "HashMap<String, f64>",
+        Type::Enum(_) => "i32",
+        Type::Slice => "&str",
     }
 }
 
@@ -1317,6 +1625,7 @@ fn escape_rust_str(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            '\x1b' => out.push_str("\\x1b"),
             _ => out.push(c),
         }
     }

@@ -1,2 +1,5 @@
 /target
 *.out
+.chant-cache/
+logs/*.log
+*.chs:*

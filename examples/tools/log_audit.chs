@@ -1,15 +1,15 @@
 # Audits a log file for ERROR and WARN entries and writes a clean summary report.
 # Usage: log_audit <logfile> [report_path]
 
-arg 1 into [log_path] or stop "Usage: log_audit <logfile> (report_path)"
+arg 1 -> [log_path] or stop "Usage: log_audit <logfile> (report_path)"
 
 mut report_path: ""
-arg 2 into [report_path] or:
+arg 2 -> [report_path] or:
     report_path = "/tmp/chant_log_audit_report.txt"
 
 if [log_path] does not exist -> stop "Log file not found"
 
-read lines from [log_path] into [rows] or stop "Cannot read log file"
+read lines from [log_path] -> [rows] or stop "Cannot read log file"
 
 mut total_lines: 0
 mut error_count: 0

@@ -1,8 +1,9 @@
 use crate::ast::{
-    AssignOp, BinOp, ElemType, ExprId, ExprKind, Guard, MapValType, Program, ReadMode, RepeatKind,
-    StmtId, StmtKind, Type, UnaryOp,
+    split_shell_free_literal, AssignOp, BinOp, ElemType, EnumDef, ExprId, ExprKind, Guard,
+    MapValType, MatchPattern, Program, ReadMode, RepeatKind, StmtId, StmtKind, Type, TypeSpec,
+    UnaryOp,
 };
-use crate::diagnostics::Diagnostic;
+use crate::diagnostics::{Diagnostic, Severity};
 use crate::lexer::InterpPart;
 use crate::span::Span;
 
@@ -13,6 +14,7 @@ pub struct Symbol<'src> {
     pub ty: Type,
     pub mutable: bool,
     pub tainted: bool,
+    pub scope: String,
     pub span: Span,
 }
 
@@ -20,8 +22,10 @@ pub struct Symbol<'src> {
 #[derive(Debug, Clone)]
 pub struct CheckedProgram<'src> {
     pub program: Program<'src>,
+    pub enums: Vec<EnumDef>,
     pub symbols: Vec<Symbol<'src>>,
     pub expr_types: Vec<Type>,
+    pub warnings: Vec<Diagnostic>,
 }
 
 struct ExprEval {
@@ -40,14 +44,24 @@ struct TaskSig<'src> {
 
 struct Checker<'src> {
     program: Program<'src>,
+    enums: Vec<EnumDef>,
+    enum_spans: Vec<Span>,
     symbols: Vec<Symbol<'src>>,
+    sym_reads: Vec<usize>,
+    sym_writes: Vec<usize>,
+    sym_each_reads: Vec<usize>,
+    read_lines_entries: Vec<(usize, Span)>,
     scopes: Vec<Vec<usize>>,
     tasks: Vec<TaskSig<'src>>,
     expr_types: Vec<Type>,
     diags: Vec<Diagnostic>,
     loop_depth: usize,
+    current_scope_label: String,
     current_task_return: Option<(Option<Type>, Span)>,
     current_task_tainted_return: bool,
+    in_test_block: bool,
+    suppress_shadow_warnings: bool,
+    outer_top_names: Vec<&'src str>,
 }
 
 const MAX_NESTING_DEPTH: usize = 3;
@@ -58,18 +72,54 @@ pub fn check<'src>(program: Program<'src>) -> Result<CheckedProgram<'src>, Vec<D
     let sym_cap = (program.stmts.len() / 3).max(8);
     let mut checker = Checker {
         program,
+        enums: Vec::new(),
+        enum_spans: Vec::new(),
         symbols: Vec::with_capacity(sym_cap),
+        sym_reads: Vec::with_capacity(sym_cap),
+        sym_writes: Vec::with_capacity(sym_cap),
+        sym_each_reads: Vec::with_capacity(sym_cap),
+        read_lines_entries: Vec::new(),
         scopes: vec![Vec::with_capacity(sym_cap)],
         tasks: Vec::new(),
         expr_types: vec![Type::Text; expr_len],
         diags: Vec::new(),
         loop_depth: 0,
+        current_scope_label: "main".to_string(),
         current_task_return: None,
         current_task_tainted_return: false,
+        in_test_block: false,
+        suppress_shadow_warnings: false,
+        outer_top_names: Vec::new(),
     };
 
     let root_ids = checker.program.root.clone();
+    checker.register_enums(&root_ids);
     checker.register_tasks(&root_ids);
+    for &id in &root_ids {
+        match &checker.program.stmt(id).kind {
+            StmtKind::Decl { name, .. } => checker.outer_top_names.push(*name),
+            StmtKind::Ask { target, .. }
+            | StmtKind::ToNumber { target, .. }
+            | StmtKind::Calc { target, .. }
+            | StmtKind::Read { target, .. }
+            | StmtKind::Capture { target, .. }
+            | StmtKind::CaptureExec { target, .. }
+            | StmtKind::Arg { target, .. }
+            | StmtKind::Env { target, .. }
+            | StmtKind::MapGet { target, .. }
+            | StmtKind::Extract { target, .. } => checker.outer_top_names.push(*target),
+            StmtKind::Run {
+                target: Some((t, _)),
+                ..
+            } => checker.outer_top_names.push(*t),
+            StmtKind::SplitDestruct { targets, .. } => {
+                for &(t, _) in targets {
+                    checker.outer_top_names.push(t);
+                }
+            }
+            _ => {}
+        }
+    }
 
     // Collect names declared as `mut` at top level so `calc` reassignments stay ordered.
     let mut root_mut_names: Vec<&'src str> = Vec::new();
@@ -118,6 +168,7 @@ pub fn check<'src>(program: Program<'src>) -> Result<CheckedProgram<'src>, Vec<D
             | StmtKind::Calc { target: t, .. }
             | StmtKind::Read { target: t, .. }
             | StmtKind::Capture { target: t, .. }
+            | StmtKind::CaptureExec { target: t, .. }
             | StmtKind::Arg { target: t, .. }
             | StmtKind::Env { target: t, .. }
             | StmtKind::MapGet { target: t, .. }
@@ -129,6 +180,11 @@ pub fn check<'src>(program: Program<'src>) -> Result<CheckedProgram<'src>, Vec<D
                 ..
             } => {
                 seen_imperative_targets.push(t);
+            }
+            StmtKind::SplitDestruct { ref targets, .. } => {
+                for &(t, _) in targets {
+                    seen_imperative_targets.push(t);
+                }
             }
             _ => {}
         }
@@ -147,18 +203,119 @@ pub fn check<'src>(program: Program<'src>) -> Result<CheckedProgram<'src>, Vec<D
         }
     }
 
-    if checker.diags.is_empty() {
+    checker.emit_post_check_warnings();
+
+    let mut errors = Vec::new();
+    let mut warnings = Vec::new();
+    for d in checker.diags {
+        match d.severity {
+            Severity::Error => errors.push(d),
+            Severity::Warning => warnings.push(d),
+        }
+    }
+
+    if errors.is_empty() {
         Ok(CheckedProgram {
             program: checker.program,
+            enums: checker.enums,
             symbols: checker.symbols,
             expr_types: checker.expr_types,
+            warnings,
         })
     } else {
-        Err(checker.diags)
+        Err(errors)
     }
 }
 
 impl<'src> Checker<'src> {
+    fn fmt_ty(&self, ty: Type) -> String {
+        ty.display_name(&self.enums)
+    }
+
+    fn resolve_type_spec(&mut self, spec: TypeSpec<'src>, span: Span) -> Option<Type> {
+        match spec {
+            TypeSpec::Known(ty) => Some(ty),
+            TypeSpec::Named(name) => {
+                if let Some((idx, _)) = self
+                    .enums
+                    .iter()
+                    .enumerate()
+                    .find(|(_, e)| e.name == name)
+                {
+                    Some(Type::Enum(idx as u16))
+                } else {
+                    self.diags.push(Diagnostic::error(
+                        "E001",
+                        "Unknown Type",
+                        format!("Unknown type `{name}`."),
+                        "Use `TEXT`, `NUMBER`, `FLAG`, `LIST<...>`, `MAP<TEXT, ...>`, or a declared `enum` name.",
+                        span,
+                    ));
+                    None
+                }
+            }
+        }
+    }
+
+    fn resolve_type_spec_silent(&self, spec: TypeSpec<'src>) -> Option<Type> {
+        match spec {
+            TypeSpec::Known(ty) => Some(ty),
+            TypeSpec::Named(name) => self
+                .enums
+                .iter()
+                .enumerate()
+                .find(|(_, e)| e.name == name)
+                .map(|(idx, _)| Type::Enum(idx as u16)),
+        }
+    }
+
+    fn register_enums(&mut self, root_ids: &[StmtId]) {
+        for &id in root_ids {
+            if let StmtKind::Enum {
+                name,
+                name_span,
+                variants,
+            } = self.program.stmt(id).kind.clone()
+            {
+                if let Some(prev_idx) = self.enums.iter().position(|e| e.name == name) {
+                    let prev_line = self.enum_spans[prev_idx].line;
+                    self.diags.push(Diagnostic::error(
+                        "E008",
+                        "Duplicate Enum Definition",
+                        format!("Enum `{name}` was already defined on line {prev_line}."),
+                        "Give each `enum` a unique name.",
+                        name_span,
+                    ));
+                    continue;
+                }
+                let mut seen_vars: Vec<(&'src str, Span)> = Vec::with_capacity(variants.len());
+                let mut unique_variants = Vec::with_capacity(variants.len());
+                for (v_name, v_span) in variants {
+                    if let Some((_, prev_sp)) = seen_vars.iter().find(|&&(n, _)| n == v_name) {
+                        self.diags.push(Diagnostic::error(
+                            "E008",
+                            "Duplicate Enum Variant",
+                            format!(
+                                "Variant `{v_name}` is declared multiple times in enum `{name}` (first on line {}).",
+                                prev_sp.line
+                            ),
+                            "Give each variant inside an `enum` a unique name.",
+                            v_span,
+                        ));
+                    } else {
+                        seen_vars.push((v_name, v_span));
+                        unique_variants.push(v_name.to_string());
+                    }
+                }
+                self.enums.push(EnumDef {
+                    name: name.to_string(),
+                    variants: unique_variants,
+                });
+                self.enum_spans.push(name_span);
+            }
+        }
+    }
+
     fn register_tasks(&mut self, root_ids: &[StmtId]) {
         for &id in root_ids {
             if let StmtKind::Task {
@@ -166,26 +323,35 @@ impl<'src> Checker<'src> {
                 name_span,
                 params,
                 return_ty,
+                return_span,
                 ..
-            } = &self.program.stmt(id).kind
+            } = self.program.stmt(id).kind.clone()
             {
-                if let Some(prev) = self.tasks.iter().find(|t| t.name == *name) {
+                if let Some(prev) = self.tasks.iter().find(|t| t.name == name) {
                     let prev_line = prev.span.line;
                     self.diags.push(Diagnostic::error(
                         "E008",
                         "Duplicate Task Definition",
                         format!("Task `{name}` was already defined on line {prev_line}."),
                         "Give each `task` a unique name.",
-                        *name_span,
+                        name_span,
                     ));
                 } else {
-                    let sig_params: Vec<(&'src str, Type, Span)> =
-                        params.iter().map(|p| (p.name, p.ty, p.name_span)).collect();
+                    let mut sig_params = Vec::with_capacity(params.len());
+                    for p in params {
+                        let resolved = self
+                            .resolve_type_spec(p.ty, p.ty_span)
+                            .unwrap_or(Type::Text);
+                        sig_params.push((p.name, resolved, p.name_span));
+                    }
+                    let resolved_ret = return_ty.and_then(|rt| {
+                        self.resolve_type_spec(rt, return_span.unwrap_or(name_span))
+                    });
                     self.tasks.push(TaskSig {
                         name,
-                        span: *name_span,
+                        span: name_span,
                         params: sig_params,
-                        return_ty: *return_ty,
+                        return_ty: resolved_ret,
                         returns_tainted_from_body: false,
                         shell_sink_param_mask: 0,
                     });
@@ -223,17 +389,116 @@ impl<'src> Checker<'src> {
     }
 
     fn declare(&mut self, sym: Symbol<'src>) -> usize {
+        if !self.suppress_shadow_warnings
+            && self.current_task_return.is_some()
+            && self.outer_top_names.contains(&sym.name)
+            && !sym.name.starts_with('_')
+        {
+            self.diags.push(Diagnostic::warning(
+                "W005",
+                "Variable Shadowing Inside `task`",
+                format!(
+                    "Local variable `{}` inside `{}` shadows an outer top-level variable with the same name.",
+                    sym.name, self.current_scope_label
+                ),
+                format!(
+                    "Rename this local variable to avoid confusion with the outer `[{}]`.",
+                    sym.name
+                ),
+                sym.span,
+            ));
+        }
         let idx = self.symbols.len();
         self.symbols.push(sym);
+        self.sym_reads.push(0);
+        self.sym_writes.push(0);
+        self.sym_each_reads.push(0);
         if let Some(scope) = self.scopes.last_mut() {
             scope.push(idx);
         }
         idx
     }
 
+    fn emit_post_check_warnings(&mut self) {
+        for &(sym_idx, span) in &self.read_lines_entries {
+            if self.sym_reads[sym_idx] == 1
+                && self.sym_each_reads[sym_idx] == 1
+                && self.sym_writes[sym_idx] == 0
+            {
+                let name = self.symbols[sym_idx].name;
+                self.diags.push(Diagnostic::warning(
+                    "W002",
+                    "Prefer Streaming Over `read lines`",
+                    format!(
+                        "`[{name}]` buffers the whole file in memory before iterating once in `each`."
+                    ),
+                    "Replace `read lines from <path> into [...]` + `each line in [...]:` with `each line in file <path>:` for flat O(1) RAM.",
+                    span,
+                ));
+            }
+        }
+
+        for (idx, sym) in self.symbols.iter().enumerate() {
+            if sym.name.starts_with('_') {
+                continue;
+            }
+            if self.sym_reads[idx] == 0 {
+                self.diags.push(Diagnostic::warning(
+                    "W001",
+                    "Unused Variable",
+                    format!(
+                        "Variable `{}` is declared but never read.",
+                        sym.name
+                    ),
+                    format!(
+                        "Use `[{}]`, remove it, or prefix with `_` (e.g. `_{}`) if intentionally ignored.",
+                        sym.name, sym.name
+                    ),
+                    sym.span,
+                ));
+            } else if sym.mutable && self.sym_writes[idx] == 0 {
+                self.diags.push(Diagnostic::warning(
+                    "W001",
+                    "Dead `mut` Binding",
+                    format!(
+                        "Variable `{}` is declared with `mut` but never modified afterwards.",
+                        sym.name
+                    ),
+                    format!(
+                        "Remove `mut` so `{}` stays immutable by default (like `let` in Rust or `const` in JS).",
+                        sym.name
+                    ),
+                    sym.span,
+                ));
+            }
+        }
+    }
+
     fn check_block(&mut self, stmts: &[StmtId], depth: usize) {
+        let mut terminated = false;
+        let mut warned_unreachable = false;
         for &stmt_id in stmts {
+            if terminated && !warned_unreachable {
+                warned_unreachable = true;
+                self.diags.push(Diagnostic::warning(
+                    "W004",
+                    "Unreachable Code",
+                    "This statement comes after `stop`, `exit`, `skip`, `break`, or `return` in the same block and will never run.",
+                    "Remove the dead statement or move it before the control-flow exit.",
+                    self.program.stmt(stmt_id).span,
+                ));
+            }
             self.check_stmt(stmt_id, depth);
+            if matches!(
+                self.program.stmt(stmt_id).kind,
+                StmtKind::Stop { .. }
+                    | StmtKind::Exit { .. }
+                    | StmtKind::Skip
+                    | StmtKind::Break
+                    | StmtKind::Return { .. }
+            ) {
+                terminated = true;
+            }
         }
     }
 
@@ -244,7 +509,7 @@ impl<'src> Checker<'src> {
         ty: Type,
         tainted: bool,
         op_name: &str,
-    ) {
+    ) -> usize {
         if let Some(idx) = self.lookup(name) {
             let existing = &self.symbols[idx];
             if !existing.mutable {
@@ -252,22 +517,23 @@ impl<'src> Checker<'src> {
                     "E002",
                     "Immutability Violation",
                     format!(
-                        "Cannot write `{op_name}` result into immutable variable `{name}`."
+                        "Cannot write `{op_name}` result into immutable variable `{name}`. (Universal concept: immutable bindings by default prevent accidental state bugs, like `let` in Rust or `const` in JS.)"
                     ),
                     format!(
                         "Either declare `mut {name}: ...` earlier or route the result to a new variable name."
                     ),
                     span,
                 ));
-                return;
+                return idx;
             }
+            self.sym_writes[idx] += 1;
             if existing.ty != ty {
                 let lock_empty_list = existing.ty == Type::List(None)
                     && matches!(ty, Type::List(Some(_)));
                 if lock_empty_list {
                     self.symbols[idx].ty = ty;
                     self.symbols[idx].tainted = tainted;
-                    return;
+                    return idx;
                 }
                 self.diags.push(Diagnostic::error(
                     "E001",
@@ -281,17 +547,19 @@ impl<'src> Checker<'src> {
                     ),
                     span,
                 ));
-                return;
+                return idx;
             }
             self.symbols[idx].tainted = tainted;
+            idx
         } else {
             self.declare(Symbol {
                 name,
                 ty,
                 mutable: false,
                 tainted,
+                scope: self.current_scope_label.clone(),
                 span,
-            });
+            })
         }
     }
 
@@ -301,9 +569,9 @@ impl<'src> Checker<'src> {
                 "E005",
                 "Complexity Depth Limit Exceeded",
                 format!(
-                    "{context} nesting depth {next_depth} exceeds the maximum allowed depth of {MAX_NESTING_DEPTH}."
+                    "{context} nesting depth {next_depth} exceeds the maximum allowed depth of {MAX_NESTING_DEPTH}. (Universal concept: shallow control flow with early returns and small functions keeps complexity readable in Rust, Go, and C.)"
                 ),
-                "Reduce nesting with early `if ... -> stop` guards or extract a helper function.",
+                "Reduce nesting with flat guards (`skip if`, `stop \"...\" if`, `break if`) or extract a helper `task`.",
                 span,
             ));
         }
@@ -334,12 +602,15 @@ impl<'src> Checker<'src> {
             self.diags.push(Diagnostic::error(
                 "E002",
                 "Immutability Violation",
-                format!("Cannot `{op_name}` on `{list}` because lists are immutable by default."),
+                format!(
+                    "Cannot `{op_name}` on `{list}` because lists are immutable by default. (Universal concept: immutable bindings by default prevent accidental state bugs, like `let` in Rust or `const` in JS.)"
+                ),
                 format!("Change the declaration to `mut {list}: ...` to allow mutation."),
                 list_span,
             ));
             return;
         }
+        self.sym_writes[sym_idx] += 1;
 
         let Type::List(elem_opt) = sym.ty else {
             self.diags.push(Diagnostic::error(
@@ -396,8 +667,9 @@ impl<'src> Checker<'src> {
         }
     }
 
-    fn check_shell_command(&mut self, command: ExprId, op_name: &str) {
+    fn check_shell_command(&mut self, command: ExprId, op_name: &str, warn_exec: bool) {
         let cmd_eval = self.check_expr(command);
+        let cmd_expr = self.program.expr(command);
         if let Some(ty) = cmd_eval.ty {
             if ty != Type::Text {
                 self.diags.push(Diagnostic::error(
@@ -405,7 +677,7 @@ impl<'src> Checker<'src> {
                     "Strict Type Lock Violation",
                     format!("`{op_name}` command must be TEXT, found {ty}."),
                     format!("Pass a TEXT command string to `{op_name}`."),
-                    self.program.expr(command).span,
+                    cmd_expr.span,
                 ));
             }
         }
@@ -414,13 +686,37 @@ impl<'src> Checker<'src> {
                 "E006",
                 "Command Injection Shield Triggered",
                 format!(
-                    "Untrusted external input flows directly into `{op_name}` without sanitization."
+                    "Untrusted external input flows directly into `{op_name}` without sanitization. (Universal concept: never pass untrusted input to a shell parser; use shell-free argv arrays like Rust `Command::args` or Python `subprocess.run([...])`.)"
                 ),
                 format!(
-                    "Do not interpolate tainted `ask`, `read`, or `capture` variables into `{op_name}` commands; validate with explicit allow-lists or convert to NUMBER first."
+                    "Use `{op_name} exec [...]` to pass untrusted values safely without `/bin/sh`, or convert numeric values via `to number` first."
                 ),
-                self.program.expr(command).span,
+                cmd_expr.span,
             ));
+        } else if warn_exec {
+            if let ExprKind::Str { raw, parts } = &cmd_expr.kind {
+                let has_interp = parts.iter().any(|p| matches!(p, InterpPart::Var(..)));
+                if !has_interp {
+                    if let Some(argv) = split_shell_free_literal(raw) {
+                        let quoted: Vec<String> =
+                            argv.iter().map(|a| format!("\"{a}\"")).collect();
+                        let exec_ex = if op_name == "run" {
+                            format!("run exec [{}]", quoted.join(", "))
+                        } else {
+                            format!("capture exec [{}] into [...]", quoted.join(", "))
+                        };
+                        self.diags.push(Diagnostic::warning(
+                            "W003",
+                            "Prefer Shell-Free Exec",
+                            format!(
+                                "`{op_name}` command `{raw}` has no shell pipes or redirects, so spawning `/bin/sh -c` is unnecessary overhead."
+                            ),
+                            format!("Prefer `{exec_ex}` for faster, shell-free execution."),
+                            cmd_expr.span,
+                        ));
+                    }
+                }
+            }
         }
     }
 
@@ -477,6 +773,7 @@ impl<'src> Checker<'src> {
                 mutable,
                 name,
                 name_span,
+                declared_ty,
                 value,
             } => {
                 let eval = self.check_expr(value);
@@ -495,12 +792,44 @@ impl<'src> Checker<'src> {
                     ));
                     return;
                 }
-                if let Some(ty) = eval.ty {
+                let resolved_declared_ty =
+                    declared_ty.and_then(|(spec, sp)| self.resolve_type_spec(spec, sp).map(|t| (t, sp)));
+                let final_ty = match (resolved_declared_ty, eval.ty) {
+                    (Some((ann_ty, _)), Some(val_ty)) => {
+                        if val_ty == Type::List(None) && matches!(ann_ty, Type::List(Some(_))) {
+                            self.expr_types[value.0 as usize] = ann_ty;
+                            Some(ann_ty)
+                        } else if ann_ty == Type::Slice && val_ty == Type::Text {
+                            Some(Type::Slice)
+                        } else if val_ty != ann_ty {
+                            let ann_str = self.fmt_ty(ann_ty);
+                            let val_str = self.fmt_ty(val_ty);
+                            self.diags.push(Diagnostic::error(
+                                "E001",
+                                "Type Annotation Mismatch",
+                                format!(
+                                    "Variable `{name}` is annotated as {ann_str}, but its initial value has type {val_str}."
+                                ),
+                                format!(
+                                    "Provide a {ann_str} expression or update the type annotation (Chant avoids implicit magic coercion)."
+                                ),
+                                self.program.expr(value).span,
+                            ));
+                            Some(ann_ty)
+                        } else {
+                            Some(ann_ty)
+                        }
+                    }
+                    (Some((ann_ty, _)), None) => Some(ann_ty),
+                    (None, got) => got,
+                };
+                if let Some(ty) = final_ty {
                     self.declare(Symbol {
                         name,
                         ty,
                         mutable,
                         tainted: eval.tainted,
+                        scope: self.current_scope_label.clone(),
                         span: name_span,
                     });
                 }
@@ -535,12 +864,16 @@ impl<'src> Checker<'src> {
                         "E002",
                         "Immutability Violation",
                         format!(
-                            "Cannot mutate `{name}` with `{op_str}` because variables are immutable by default."
+                            "Cannot mutate `{name}` with `{op_str}` because variables are immutable by default. (Universal concept: immutable bindings by default prevent accidental state bugs, like `let` in Rust or `const` in JS.)"
                         ),
                         format!("Change the declaration to `mut {name}: ...` to allow mutation."),
                         stmt.span,
                     ));
                     return;
+                }
+                self.sym_writes[sym_idx] += 1;
+                if matches!(op, AssignOp::Inc | AssignOp::AddAssign) {
+                    self.sym_reads[sym_idx] += 1;
                 }
 
                 match op {
@@ -581,14 +914,16 @@ impl<'src> Checker<'src> {
                     AssignOp::Set => {
                         if let Some(ExprEval { ty: Some(rhs_ty), tainted }) = eval {
                             if rhs_ty != sym_ty {
+                                let rhs_str = self.fmt_ty(rhs_ty);
+                                let sym_str = self.fmt_ty(sym_ty);
                                 self.diags.push(Diagnostic::error(
                                     "E001",
                                     "Strict Type Lock Violation",
                                     format!(
-                                        "Cannot assign {rhs_ty} value to `{name}`, which is locked as {sym_ty}."
+                                        "Cannot assign {rhs_str} value to `{name}`, which is locked as {sym_str}."
                                     ),
                                     format!(
-                                        "Assign a {sym_ty} value to `{name}` or declare a new variable."
+                                        "Assign a {sym_str} value to `{name}` or declare a new variable."
                                     ),
                                     value.map(|v| self.program.expr(v).span).unwrap_or(stmt.span),
                                 ));
@@ -631,6 +966,7 @@ impl<'src> Checker<'src> {
                 guard,
             } => {
                 if let Some(src_idx) = self.lookup(source) {
+                    self.sym_reads[src_idx] += 1;
                     let src_ty = self.symbols[src_idx].ty;
                     if src_ty != Type::Text {
                         self.diags.push(Diagnostic::error(
@@ -818,6 +1154,8 @@ impl<'src> Checker<'src> {
                 body,
             } => {
                 let (elem_ty, list_tainted) = if let Some(list_idx) = self.lookup(list) {
+                    self.sym_reads[list_idx] += 1;
+                    self.sym_each_reads[list_idx] += 1;
                     let (list_ty, tainted) =
                         (self.symbols[list_idx].ty, self.symbols[list_idx].tainted);
                     match list_ty {
@@ -868,6 +1206,47 @@ impl<'src> Checker<'src> {
                     ty: elem_ty.to_type(),
                     mutable: false,
                     tainted: list_tainted,
+                    scope: self.current_scope_label.clone(),
+                    span: item_span,
+                });
+                self.loop_depth += 1;
+                self.check_block(&body, next_depth);
+                self.loop_depth -= 1;
+                self.pop_scope();
+            }
+
+            StmtKind::EachFileLine {
+                item,
+                item_span,
+                path,
+                guard,
+                body,
+            } => {
+                let path_eval = self.check_expr(path);
+                if let Some(ty) = path_eval.ty {
+                    if ty != Type::Text {
+                        self.diags.push(Diagnostic::error(
+                            "E001",
+                            "Strict Type Lock Violation",
+                            format!("`each ... in file` path must be TEXT, found {ty}."),
+                            "Pass a TEXT file path after `file`.",
+                            self.program.expr(path).span,
+                        ));
+                    }
+                }
+                self.check_guard(&guard, "each ... in file", stmt.span, depth);
+
+                let next_depth = depth + 1;
+                self.check_depth(next_depth, stmt.span, "Loop");
+
+                self.push_scope();
+                // Streamed file lines come from external data and are tainted until validated.
+                self.declare(Symbol {
+                    name: item,
+                    ty: Type::Text,
+                    mutable: false,
+                    tainted: true,
+                    scope: self.current_scope_label.clone(),
                     span: item_span,
                 });
                 self.loop_depth += 1;
@@ -920,7 +1299,7 @@ impl<'src> Checker<'src> {
                 target,
                 guard,
             } => {
-                self.check_shell_command(command, "run");
+                self.check_shell_command(command, "run", target.is_none());
                 self.check_guard(&guard, "run", stmt.span, depth);
                 if let Some((name, span)) = target {
                     self.check_arrow_target(name, span, Type::Text, false, "run");
@@ -952,7 +1331,10 @@ impl<'src> Checker<'src> {
                     ReadMode::Lines => Type::List(Some(ElemType::Text)),
                 };
                 // External file contents are tainted until validated.
-                self.check_arrow_target(target, target_span, target_ty, true, "read");
+                let sym_idx = self.check_arrow_target(target, target_span, target_ty, true, "read");
+                if mode == ReadMode::Lines {
+                    self.read_lines_entries.push((sym_idx, stmt.span));
+                }
             }
 
             StmtKind::Write {
@@ -996,7 +1378,7 @@ impl<'src> Checker<'src> {
                 target_span,
                 guard,
             } => {
-                self.check_shell_command(command, "capture");
+                self.check_shell_command(command, "capture", mode == ReadMode::Text);
                 self.check_guard(&guard, "capture", stmt.span, depth);
                 let target_ty = match mode {
                     ReadMode::Text => Type::Text,
@@ -1006,10 +1388,47 @@ impl<'src> Checker<'src> {
                 self.check_arrow_target(target, target_span, target_ty, true, "capture");
             }
 
+            StmtKind::CaptureExec {
+                args,
+                target,
+                target_span,
+                guard,
+            } => {
+                let args_eval = self.check_expr(args);
+                let args_span = self.program.expr(args).span;
+                if let ExprKind::List(items) = &self.program.expr(args).kind {
+                    if items.is_empty() {
+                        self.diags.push(Diagnostic::error(
+                            "E001",
+                            "Empty `capture exec` Argument List",
+                            "`capture exec` requires at least one command element in its LIST<TEXT>.",
+                            "Provide a program and optional arguments, e.g. `capture exec [\"ls\", \"-la\"] into [out] or stop \"Failed\"`.",
+                            args_span,
+                        ));
+                    }
+                }
+                if let Some(ty) = args_eval.ty {
+                    if ty != Type::List(Some(ElemType::Text)) {
+                        self.diags.push(Diagnostic::error(
+                            "E001",
+                            "Strict Type Lock Violation",
+                            format!("`capture exec` requires LIST<TEXT>, found {ty}."),
+                            "Pass a LIST<TEXT> such as `[\"echo\", [user_input]]` to `capture exec`.",
+                            args_span,
+                        ));
+                    }
+                }
+                // Tainted LIST<TEXT> values are explicitly permitted here because execvp bypasses the shell.
+                self.check_guard(&guard, "capture exec", stmt.span, depth);
+                // Captured command output is external untrusted data.
+                self.check_arrow_target(target, target_span, Type::Text, true, "capture exec");
+            }
+
             StmtKind::Arg {
                 index,
                 target,
                 target_span,
+                default_val,
                 guard,
             } => {
                 let idx_eval = self.check_expr(index);
@@ -1024,8 +1443,23 @@ impl<'src> Checker<'src> {
                         ));
                     }
                 }
-                self.check_guard(&guard, "arg", stmt.span, depth);
-                // CLI arguments are external untrusted input.
+                if let Some(def_id) = default_val {
+                    let def_eval = self.check_expr(def_id);
+                    if let Some(dt) = def_eval.ty {
+                        if dt != Type::Text {
+                            self.diags.push(Diagnostic::error(
+                                "E001",
+                                "Strict Type Lock Violation",
+                                format!("`arg` fallback default must be TEXT, found {dt}."),
+                                "Provide a TEXT fallback value, e.g. `arg 1 or \"default\" into [mode]`.",
+                                self.program.expr(def_id).span,
+                            ));
+                        }
+                    }
+                } else {
+                    self.check_guard(&guard, "arg", stmt.span, depth);
+                }
+                // CLI arguments are external untrusted input even with fallback defaults.
                 self.check_arrow_target(target, target_span, Type::Text, true, "arg");
             }
 
@@ -1060,36 +1494,56 @@ impl<'src> Checker<'src> {
                 let saved_scopes =
                     std::mem::replace(&mut self.scopes, vec![global_consts.clone(), Vec::new()]);
                 let saved_loop_depth = self.loop_depth;
+                let saved_scope_label = std::mem::replace(
+                    &mut self.current_scope_label,
+                    format!("task {name}"),
+                );
+                let resolved_return_ty =
+                    return_ty.and_then(|rt| self.resolve_type_spec_silent(rt));
+                let resolved_params: Vec<(&'src str, Type, Span)> = params
+                    .iter()
+                    .map(|p| {
+                        (
+                            p.name,
+                            self.resolve_type_spec_silent(p.ty).unwrap_or(Type::Text),
+                            p.name_span,
+                        )
+                    })
+                    .collect();
                 let saved_task_ret = self.current_task_return.take();
                 let saved_task_taint = self.current_task_tainted_return;
                 let diags_before_task = self.diags.len();
                 self.loop_depth = 0;
-                self.current_task_return = Some((return_ty, return_span.unwrap_or(name_span)));
+                self.current_task_return =
+                    Some((resolved_return_ty, return_span.unwrap_or(name_span)));
                 self.current_task_tainted_return = false;
 
-                for p in &params {
-                    if self.lookup_in_current_scope(p.name).is_some() {
+                for (p_name, p_ty, p_span) in &resolved_params {
+                    if self.lookup_in_current_scope(p_name).is_some() {
                         self.diags.push(Diagnostic::error(
                             "E008",
                             "Duplicate Task Parameter",
-                            format!("Parameter `{}` is declared multiple times in task `{name}`.", p.name),
+                            format!("Parameter `{p_name}` is declared multiple times in task `{name}`."),
                             "Give each task parameter a unique name.",
-                            p.name_span,
+                            *p_span,
                         ));
                     } else {
                         self.declare(Symbol {
-                            name: p.name,
-                            ty: p.ty,
+                            name: p_name,
+                            ty: *p_ty,
                             mutable: false,
                             tainted: false,
-                            span: p.name_span,
+                            scope: self.current_scope_label.clone(),
+                            span: *p_span,
                         });
                     }
                 }
 
                 self.check_block(&body, 1);
 
-                if return_ty.is_some() && !block_definitely_returns(&self.program, &body) {
+                if resolved_return_ty.is_some()
+                    && !block_definitely_returns(&self.program, &body, &self.enums)
+                {
                     self.diags.push(Diagnostic::error(
                         "E001",
                         "Missing Return Statement",
@@ -1099,41 +1553,310 @@ impl<'src> Checker<'src> {
                     ));
                 }
 
+                let body_tainted_return = self.current_task_tainted_return;
                 let task_had_errors = self.diags.len() > diags_before_task;
                 let mut sink_mask = 0u64;
-                if !task_had_errors && !params.is_empty() {
+                if !task_had_errors && !resolved_params.is_empty() {
                     let sym_snap = self.symbols.len();
                     let diag_snap = self.diags.len();
-                    for (idx, _) in params.iter().enumerate().take(64) {
+                    for (idx, _) in resolved_params.iter().enumerate().take(64) {
                         self.scopes = vec![global_consts.clone(), Vec::new()];
                         self.loop_depth = 0;
-                        for (j, p) in params.iter().enumerate() {
+                        self.suppress_shadow_warnings = true;
+                        for (j, (p_name, p_ty, p_span)) in resolved_params.iter().enumerate() {
                             self.declare(Symbol {
-                                name: p.name,
-                                ty: p.ty,
+                                name: p_name,
+                                ty: *p_ty,
                                 mutable: false,
                                 tainted: j == idx,
-                                span: p.name_span,
+                                scope: self.current_scope_label.clone(),
+                                span: *p_span,
                             });
                         }
                         self.check_block(&body, 1);
+                        self.suppress_shadow_warnings = false;
                         if self.diags[diag_snap..].iter().any(|d| d.code == "E006") {
                             sink_mask |= 1u64 << idx;
                         }
                         self.diags.truncate(diag_snap);
                         self.symbols.truncate(sym_snap);
+                        self.sym_reads.truncate(sym_snap);
+                        self.sym_writes.truncate(sym_snap);
+                        self.sym_each_reads.truncate(sym_snap);
                     }
                 }
 
                 if let Some(sig) = self.tasks.iter_mut().find(|t| t.name == name) {
-                    sig.returns_tainted_from_body = self.current_task_tainted_return;
+                    sig.returns_tainted_from_body = body_tainted_return;
                     sig.shell_sink_param_mask = sink_mask;
                 }
 
                 self.current_task_tainted_return = saved_task_taint;
                 self.current_task_return = saved_task_ret;
+                self.current_scope_label = saved_scope_label;
                 self.loop_depth = saved_loop_depth;
                 self.scopes = saved_scopes;
+            }
+
+            StmtKind::Enum { name_span, .. } => {
+                if depth > 0 {
+                    self.diags.push(Diagnostic::error(
+                        "E010",
+                        "`enum` Must Be Top-Level",
+                        "`enum` definitions cannot be nested inside blocks.",
+                        "Move this `enum` definition to the top level of the file.",
+                        name_span,
+                    ));
+                }
+            }
+
+            StmtKind::Match { target, arms } => {
+                let next_depth = depth + 1;
+                self.check_depth(next_depth, stmt.span, "`match` block");
+                let target_eval = self.check_expr(target);
+
+                match target_eval.ty {
+                    Some(Type::Enum(enum_id)) => {
+                        let expected_name = self.enums[enum_id as usize].name.clone();
+                        let variant_count = self.enums[enum_id as usize].variants.len();
+                        let mut seen = vec![false; variant_count];
+                        let mut seen_wildcard = false;
+
+                        for arm in arms {
+                            if seen_wildcard {
+                                self.diags.push(Diagnostic::warning(
+                                    "W004",
+                                    "Unreachable Match Arm",
+                                    "This `match` arm follows the wildcard `_` arm and can never match.",
+                                    "Remove this unreachable arm or move it before `_`.",
+                                    arm.span,
+                                ));
+                            }
+                            match arm.pattern {
+                                MatchPattern::Wildcard(_) => {
+                                    seen_wildcard = true;
+                                }
+                                MatchPattern::EnumVariant {
+                                    enum_name,
+                                    enum_span,
+                                    variant_name,
+                                    variant_span,
+                                } => {
+                                    if enum_name != expected_name {
+                                        self.diags.push(Diagnostic::error(
+                                            "E001",
+                                            "Strict Type Lock Violation",
+                                            format!(
+                                                "`match` target has enum type `{expected_name}`, cannot match against `{enum_name}`."
+                                            ),
+                                            format!("Match against `{expected_name}.<VARIANT>` or `_`."),
+                                            enum_span,
+                                        ));
+                                    } else if let Some(v_idx) = self.enums[enum_id as usize]
+                                        .variants
+                                        .iter()
+                                        .position(|v| v == variant_name)
+                                    {
+                                        if seen[v_idx] {
+                                            self.diags.push(Diagnostic::warning(
+                                                "W004",
+                                                "Duplicate Match Arm",
+                                                format!(
+                                                    "Variant `{expected_name}.{variant_name}` is already matched above."
+                                                ),
+                                                "Remove the duplicate match arm.",
+                                                variant_span,
+                                            ));
+                                        }
+                                        seen[v_idx] = true;
+                                    } else {
+                                        self.diags.push(Diagnostic::error(
+                                            "E007",
+                                            "Undefined Enum Variant",
+                                            format!(
+                                                "Enum `{expected_name}` has no variant named `{variant_name}`."
+                                            ),
+                                            format!(
+                                                "Available variants: {}.",
+                                                self.enums[enum_id as usize].variants.join(", ")
+                                            ),
+                                            variant_span,
+                                        ));
+                                    }
+                                }
+                                MatchPattern::Num { span, .. } | MatchPattern::Text { span, .. } => {
+                                    self.diags.push(Diagnostic::error(
+                                        "E001",
+                                        "Strict Type Lock Violation",
+                                        format!(
+                                            "`match` target has enum type `{expected_name}`, expected `{expected_name}.<VARIANT>` or `_`."
+                                        ),
+                                        format!("Use `{expected_name}.VARIANT -> ...`."),
+                                        span,
+                                    ));
+                                }
+                            }
+                            self.push_scope();
+                            self.check_block(&arm.body, next_depth);
+                            self.pop_scope();
+                        }
+
+                        if !seen_wildcard {
+                            let missing: Vec<String> = self.enums[enum_id as usize]
+                                .variants
+                                .iter()
+                                .enumerate()
+                                .filter(|(idx, _)| !seen[*idx])
+                                .map(|(_, v)| format!("{expected_name}.{v}"))
+                                .collect();
+                            if !missing.is_empty() {
+                                self.diags.push(Diagnostic::error(
+                                    "E013",
+                                    "Non-Exhaustive `match`",
+                                    format!(
+                                        "`match` on enum `{expected_name}` does not cover: {}.",
+                                        missing.join(", ")
+                                    ),
+                                    format!(
+                                        "Handle the missing variant(s) (`{}`) or add a fallback `_ -> ...` arm.",
+                                        missing.join(", ")
+                                    ),
+                                    stmt.span,
+                                ));
+                            }
+                        }
+                    }
+                    Some(Type::Number) => {
+                        let mut seen_nums: Vec<f64> = Vec::new();
+                        let mut seen_wildcard = false;
+                        for arm in arms {
+                            if seen_wildcard {
+                                self.diags.push(Diagnostic::warning(
+                                    "W004",
+                                    "Unreachable Match Arm",
+                                    "This `match` arm follows the wildcard `_` arm and can never match.",
+                                    "Remove this unreachable arm or move it before `_`.",
+                                    arm.span,
+                                ));
+                            }
+                            match arm.pattern {
+                                MatchPattern::Wildcard(_) => {
+                                    seen_wildcard = true;
+                                }
+                                MatchPattern::Num { value, span } => {
+                                    if seen_nums.iter().any(|&n| n == value) {
+                                        self.diags.push(Diagnostic::warning(
+                                            "W004",
+                                            "Duplicate Match Arm",
+                                            format!("Number `{value}` is already matched above."),
+                                            "Remove the duplicate match arm.",
+                                            span,
+                                        ));
+                                    } else {
+                                        seen_nums.push(value);
+                                    }
+                                }
+                                MatchPattern::EnumVariant { enum_span, .. } => {
+                                    self.diags.push(Diagnostic::error(
+                                        "E001",
+                                        "Strict Type Lock Violation",
+                                        "`match` target has type NUMBER, cannot match against an enum variant.",
+                                        "Use NUMBER literals (`0 -> ...`) or `_ -> ...`.",
+                                        enum_span,
+                                    ));
+                                }
+                                MatchPattern::Text { span, .. } => {
+                                    self.diags.push(Diagnostic::error(
+                                        "E001",
+                                        "Strict Type Lock Violation",
+                                        "`match` target has type NUMBER, cannot match against a TEXT pattern.",
+                                        "Use NUMBER literals (`0 -> ...`) or `_ -> ...`.",
+                                        span,
+                                    ));
+                                }
+                            }
+                            self.push_scope();
+                            self.check_block(&arm.body, next_depth);
+                            self.pop_scope();
+                        }
+                    }
+                    Some(Type::Text) => {
+                        let mut seen_texts: Vec<&'src str> = Vec::new();
+                        let mut seen_wildcard = false;
+                        for arm in arms {
+                            if seen_wildcard {
+                                self.diags.push(Diagnostic::warning(
+                                    "W004",
+                                    "Unreachable Match Arm",
+                                    "This `match` arm follows the wildcard `_` arm and can never match.",
+                                    "Remove this unreachable arm or move it before `_`.",
+                                    arm.span,
+                                ));
+                            }
+                            match arm.pattern {
+                                MatchPattern::Wildcard(_) => {
+                                    seen_wildcard = true;
+                                }
+                                MatchPattern::Text { value, span } => {
+                                    if seen_texts.contains(&value) {
+                                        self.diags.push(Diagnostic::warning(
+                                            "W004",
+                                            "Duplicate Match Arm",
+                                            format!("String `\"{value}\"` is already matched above."),
+                                            "Remove the duplicate match arm.",
+                                            span,
+                                        ));
+                                    } else {
+                                        seen_texts.push(value);
+                                    }
+                                }
+                                MatchPattern::Num { span, .. } => {
+                                    self.diags.push(Diagnostic::error(
+                                        "E001",
+                                        "Strict Type Lock Violation",
+                                        "`match` target has type TEXT, cannot match against a NUMBER pattern.",
+                                        "Use TEXT literals (`\"ok\" -> ...`) or `_ -> ...`.",
+                                        span,
+                                    ));
+                                }
+                                MatchPattern::EnumVariant { enum_span, .. } => {
+                                    self.diags.push(Diagnostic::error(
+                                        "E001",
+                                        "Strict Type Lock Violation",
+                                        "`match` target has type TEXT, cannot match against an enum variant.",
+                                        "Use TEXT literals (`\"ok\" -> ...`) or `_ -> ...`.",
+                                        enum_span,
+                                    ));
+                                }
+                            }
+                            self.push_scope();
+                            self.check_block(&arm.body, next_depth);
+                            self.pop_scope();
+                        }
+                    }
+                    Some(other_ty) => {
+                        let ty_name = self.fmt_ty(other_ty);
+                        self.diags.push(Diagnostic::error(
+                            "E001",
+                            "Unsupported Type in `match`",
+                            format!("`match` supports `enum`, `NUMBER`, or `TEXT`, found {ty_name}."),
+                            "Use `if` / `else` for FLAG values or match on a scalar `enum`, `NUMBER`, or `TEXT`.",
+                            self.program.expr(target).span,
+                        ));
+                        for arm in arms {
+                            self.push_scope();
+                            self.check_block(&arm.body, next_depth);
+                            self.pop_scope();
+                        }
+                    }
+                    None => {
+                        for arm in arms {
+                            self.push_scope();
+                            self.check_block(&arm.body, next_depth);
+                            self.pop_scope();
+                        }
+                    }
+                }
             }
 
             StmtKind::Do { name, name_span } => {
@@ -1219,12 +1942,15 @@ impl<'src> Checker<'src> {
                         let eval = self.check_expr(v);
                         self.current_task_tainted_return |= eval.tainted;
                         if let Some(got_ty) = eval.ty {
-                            if got_ty != exp_ty {
+                            let slice_from_text = exp_ty == Type::Slice && got_ty == Type::Text;
+                            if got_ty != exp_ty && !slice_from_text {
+                                let exp_str = self.fmt_ty(exp_ty);
+                                let got_str = self.fmt_ty(got_ty);
                                 self.diags.push(Diagnostic::error(
                                     "E001",
                                     "Return Type Mismatch",
-                                    format!("Task expects return type {exp_ty}, but `return` evaluated to {got_ty}."),
-                                    format!("Return a {exp_ty} expression or update the task's `-> {got_ty}` annotation."),
+                                    format!("Task expects return type {exp_str}, but `return` evaluated to {got_str}."),
+                                    format!("Return a {exp_str} expression or update the task's `-> {got_str}` annotation."),
                                     self.program.expr(v).span,
                                 ));
                             }
@@ -1276,6 +2002,7 @@ impl<'src> Checker<'src> {
                 name,
                 target,
                 target_span,
+                default_val,
                 guard,
             } => {
                 let name_eval = self.check_expr(name);
@@ -1290,8 +2017,23 @@ impl<'src> Checker<'src> {
                         ));
                     }
                 }
-                self.check_guard(&guard, "env", stmt.span, depth);
-                // Environment variables are external untrusted input.
+                if let Some(def_id) = default_val {
+                    let def_eval = self.check_expr(def_id);
+                    if let Some(dt) = def_eval.ty {
+                        if dt != Type::Text {
+                            self.diags.push(Diagnostic::error(
+                                "E001",
+                                "Strict Type Lock Violation",
+                                format!("`env` fallback default must be TEXT, found {dt}."),
+                                "Provide a TEXT fallback value, e.g. `env \"EDITOR\" or \"nvim\" into [editor]`.",
+                                self.program.expr(def_id).span,
+                            ));
+                        }
+                    }
+                } else {
+                    self.check_guard(&guard, "env", stmt.span, depth);
+                }
+                // Environment variables are external untrusted input even with fallback defaults.
                 self.check_arrow_target(target, target_span, Type::Text, true, "env");
             }
 
@@ -1328,12 +2070,13 @@ impl<'src> Checker<'src> {
                     self.diags.push(Diagnostic::error(
                         "E002",
                         "Immutability Violation",
-                        format!("Cannot modify `{map}` via `set` because maps are immutable by default."),
+                        format!("Cannot modify `{map}` via `set` because maps are immutable by default. (Universal concept: immutable bindings by default prevent accidental state bugs, like `let` in Rust or `const` in JS.)"),
                         format!("Change the declaration to `mut {map}: map of ...`."),
                         map_span,
                     ));
                     return;
                 }
+                self.sym_writes[sym_idx] += 1;
                 let expected_val_ty = match self.symbols[sym_idx].ty {
                     Type::MapText => Type::Text,
                     Type::MapNumber => Type::Number,
@@ -1395,12 +2138,13 @@ impl<'src> Checker<'src> {
                     self.diags.push(Diagnostic::error(
                         "E002",
                         "Immutability Violation",
-                        format!("Cannot remove from `{map}` because maps are immutable by default."),
+                        format!("Cannot remove from `{map}` because maps are immutable by default. (Universal concept: immutable bindings by default prevent accidental state bugs, like `let` in Rust or `const` in JS.)"),
                         format!("Change the declaration to `mut {map}: map of ...`."),
                         map_span,
                     ));
                     return;
                 }
+                self.sym_writes[sym_idx] += 1;
                 if !matches!(self.symbols[sym_idx].ty, Type::MapText | Type::MapNumber) {
                     let other = self.symbols[sym_idx].ty;
                     self.diags.push(Diagnostic::error(
@@ -1422,37 +2166,79 @@ impl<'src> Checker<'src> {
                 default_val,
                 guard,
             } => {
-                let key_eval = self.check_expr(key);
-                if let Some(kt) = key_eval.ty {
-                    if kt != Type::Text {
-                        self.diags.push(Diagnostic::error(
-                            "E001",
-                            "Strict Type Lock Violation",
-                            format!("Map lookup keys must be TEXT, found {kt}."),
-                            "Pass a TEXT key inside `get map[key]`.",
-                            self.program.expr(key).span,
-                        ));
-                    }
-                }
                 let Some(sym_idx) = self.lookup(map) else {
                     self.diags.push(Diagnostic::error(
                         "E007",
                         "Undefined Variable",
-                        format!("Map variable `{map}` has not been declared yet."),
+                        format!("Variable `{map}` has not been declared yet."),
                         format!("Declare `{map}` before reading from it."),
                         map_span,
                     ));
                     return;
                 };
-                let (val_ty, map_tainted) = match self.symbols[sym_idx].ty {
-                    Type::MapText => (Type::Text, self.symbols[sym_idx].tainted),
-                    Type::MapNumber => (Type::Number, self.symbols[sym_idx].tainted),
+                self.sym_reads[sym_idx] += 1;
+                let sym_ty = self.symbols[sym_idx].ty;
+                let sym_tainted = self.symbols[sym_idx].tainted;
+                let key_eval = self.check_expr(key);
+                let (val_ty, container_tainted) = match sym_ty {
+                    Type::MapText => {
+                        if let Some(kt) = key_eval.ty {
+                            if kt != Type::Text {
+                                self.diags.push(Diagnostic::error(
+                                    "E001",
+                                    "Strict Type Lock Violation",
+                                    format!("Map lookup keys must be TEXT, found {kt}."),
+                                    "Pass a TEXT key inside `get map[key]`.",
+                                    self.program.expr(key).span,
+                                ));
+                            }
+                        }
+                        (Type::Text, sym_tainted)
+                    }
+                    Type::MapNumber => {
+                        if let Some(kt) = key_eval.ty {
+                            if kt != Type::Text {
+                                self.diags.push(Diagnostic::error(
+                                    "E001",
+                                    "Strict Type Lock Violation",
+                                    format!("Map lookup keys must be TEXT, found {kt}."),
+                                    "Pass a TEXT key inside `get map[key]`.",
+                                    self.program.expr(key).span,
+                                ));
+                            }
+                        }
+                        (Type::Number, sym_tainted)
+                    }
+                    Type::List(elem_opt) => {
+                        if let Some(kt) = key_eval.ty {
+                            if kt != Type::Number {
+                                self.diags.push(Diagnostic::error(
+                                    "E001",
+                                    "Strict Type Lock Violation",
+                                    format!("List index in `get` must be NUMBER, found {kt}."),
+                                    "Pass a numeric index inside `get [list][idx]`.",
+                                    self.program.expr(key).span,
+                                ));
+                            }
+                        }
+                        let Some(elem) = elem_opt else {
+                            self.diags.push(Diagnostic::error(
+                                "E001",
+                                "Strict Type Lock Violation",
+                                "Cannot index into an empty untyped list `[]`.",
+                                "Populate the list with typed items before indexing with `get`.",
+                                map_span,
+                            ));
+                            return;
+                        };
+                        (elem.to_type(), sym_tainted)
+                    }
                     other => {
                         self.diags.push(Diagnostic::error(
                             "E001",
                             "Strict Type Lock Violation",
-                            format!("`get` requires a MAP variable, but `{map}` is {other}."),
-                            "Pass a MAP<TEXT, TEXT> or MAP<TEXT, NUMBER> variable to `get`.",
+                            format!("`get` requires a MAP or LIST variable, but `{map}` is {other}."),
+                            "Pass a MAP or LIST variable to `get`.",
                             map_span,
                         ));
                         return;
@@ -1477,12 +2263,12 @@ impl<'src> Checker<'src> {
                         target,
                         target_span,
                         val_ty,
-                        map_tainted || def_eval.tainted,
+                        container_tainted || def_eval.tainted,
                         "get",
                     );
                 } else {
                     self.check_guard(&guard, "get", stmt.span, depth);
-                    self.check_arrow_target(target, target_span, val_ty, map_tainted, "get");
+                    self.check_arrow_target(target, target_span, val_ty, container_tainted, "get");
                 }
             }
 
@@ -1509,6 +2295,109 @@ impl<'src> Checker<'src> {
                 self.check_guard(&guard, "extract", template_span, depth);
                 self.check_arrow_target(target, target_span, Type::MapText, src_eval.tainted, "extract");
             }
+
+            StmtKind::SplitDestruct {
+                text,
+                sep,
+                targets,
+                guard,
+            } => {
+                let t_eval = self.check_expr(text);
+                let s_eval = self.check_expr(sep);
+                if let Some(tt) = t_eval.ty {
+                    if tt != Type::Text {
+                        self.diags.push(Diagnostic::error(
+                            "E001",
+                            "Strict Type Lock Violation",
+                            format!("`split` input must be TEXT, found {tt}."),
+                            "Pass a TEXT value to `split`.",
+                            self.program.expr(text).span,
+                        ));
+                    }
+                }
+                if let Some(st) = s_eval.ty {
+                    if st != Type::Text {
+                        self.diags.push(Diagnostic::error(
+                            "E001",
+                            "Strict Type Lock Violation",
+                            format!("`split` delimiter must be TEXT, found {st}."),
+                            "Pass a TEXT delimiter after `by`, e.g. `by \"\\t\"`.",
+                            self.program.expr(sep).span,
+                        ));
+                    }
+                }
+                self.check_guard(&guard, "split", stmt.span, depth);
+                let tainted = t_eval.tainted || s_eval.tainted;
+                for (t_name, t_span) in targets {
+                    self.check_arrow_target(t_name, t_span, Type::Text, tainted, "split");
+                }
+            }
+
+            StmtKind::Test {
+                name,
+                name_span,
+                body,
+            } => {
+                if depth > 0 {
+                    self.diags.push(Diagnostic::error(
+                        "E010",
+                        "`test` Block Must Be Top-Level",
+                        "`test` blocks cannot be nested inside `if`, `each`, `task`, or another `test`.",
+                        "Move this `test \"...\":` block to the top level of the file.",
+                        name_span,
+                    ));
+                    return;
+                }
+                let global_consts: Vec<usize> = self
+                    .scopes
+                    .first()
+                    .map(|s| {
+                        s.iter()
+                            .copied()
+                            .filter(|&idx| !self.symbols[idx].mutable)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let saved_scopes =
+                    std::mem::replace(&mut self.scopes, vec![global_consts, Vec::new()]);
+                let saved_loop_depth = self.loop_depth;
+                let saved_scope_label = std::mem::replace(
+                    &mut self.current_scope_label,
+                    format!("test \"{name}\""),
+                );
+                let saved_in_test = self.in_test_block;
+                self.loop_depth = 0;
+                self.in_test_block = true;
+                self.check_block(&body, 1);
+                self.in_test_block = saved_in_test;
+                self.current_scope_label = saved_scope_label;
+                self.loop_depth = saved_loop_depth;
+                self.scopes = saved_scopes;
+            }
+
+            StmtKind::Assert { cond, .. } => {
+                if !self.in_test_block {
+                    self.diags.push(Diagnostic::error(
+                        "E001",
+                        "`assert` Outside `test` Block",
+                        "`assert` statements may only be used inside `test \"...\":` blocks.",
+                        "Wrap this assertion in a `test \"description\":` block or use `stop \"...\" if not (<cond>)`.",
+                        stmt.span,
+                    ));
+                }
+                let eval = self.check_expr(cond);
+                if let Some(ty) = eval.ty {
+                    if ty != Type::Flag {
+                        self.diags.push(Diagnostic::error(
+                            "E003",
+                            "Boolean Condition Required",
+                            format!("`assert` condition must evaluate to FLAG, found {ty}."),
+                            "Write a boolean comparison such as `assert call foo(1) is 2` or `assert [x] > 0`.",
+                            self.program.expr(cond).span,
+                        ));
+                    }
+                }
+            }
         }
     }
 
@@ -1518,17 +2407,12 @@ impl<'src> Checker<'src> {
             ExprKind::Str { parts, .. } => {
                 let mut tainted = false;
                 for part in parts {
-                    if let InterpPart::Var(name, var_span) = part {
+                    if let InterpPart::Var(name, _) = part {
                         if let Some(sym_idx) = self.lookup(name) {
+                            self.sym_reads[sym_idx] += 1;
                             tainted |= self.symbols[sym_idx].tainted;
-                        } else {
-                            self.diags.push(Diagnostic::error(
-                                "E007",
-                                "Undefined Variable in String Interpolation",
-                                format!("Variable `[{name}]` is not declared."),
-                                format!("Declare `{name}` before interpolating `[{name}]`."),
-                                var_span,
-                            ));
+                        } else if name == "args" {
+                            tainted = true;
                         }
                     }
                 }
@@ -1552,6 +2436,50 @@ impl<'src> Checker<'src> {
                 }),
                 tainted: false,
             },
+            ExprKind::EnumVariant {
+                enum_name,
+                enum_span,
+                variant_name,
+                variant_span,
+            } => {
+                if let Some((enum_id, def)) = self
+                    .enums
+                    .iter()
+                    .enumerate()
+                    .find(|(_, e)| e.name == enum_name)
+                {
+                    if def.variants.iter().any(|v| v == variant_name) {
+                        ExprEval {
+                            ty: Some(Type::Enum(enum_id as u16)),
+                            tainted: false,
+                        }
+                    } else {
+                        self.diags.push(Diagnostic::error(
+                            "E007",
+                            "Undefined Enum Variant",
+                            format!("Enum `{enum_name}` has no variant named `{variant_name}`."),
+                            format!("Available variants: {}.", def.variants.join(", ")),
+                            variant_span,
+                        ));
+                        ExprEval {
+                            ty: None,
+                            tainted: false,
+                        }
+                    }
+                } else {
+                    self.diags.push(Diagnostic::error(
+                        "E007",
+                        "Undefined Enum",
+                        format!("Enum `{enum_name}` has not been defined."),
+                        format!("Define `enum {enum_name}:` at the top level."),
+                        enum_span,
+                    ));
+                    ExprEval {
+                        ty: None,
+                        tainted: false,
+                    }
+                }
+            }
             ExprKind::Args => ExprEval {
                 ty: Some(Type::List(Some(ElemType::Text))),
                 tainted: true,
@@ -1844,10 +2772,16 @@ impl<'src> Checker<'src> {
             }
             ExprKind::Var(name) => {
                 if let Some(sym_idx) = self.lookup(name) {
+                    self.sym_reads[sym_idx] += 1;
                     let sym = &self.symbols[sym_idx];
                     ExprEval {
                         ty: Some(sym.ty),
                         tainted: sym.tainted,
+                    }
+                } else if name == "args" {
+                    ExprEval {
+                        ty: Some(Type::List(Some(ElemType::Text))),
+                        tainted: true,
                     }
                 } else {
                     self.diags.push(Diagnostic::error(
@@ -1900,16 +2834,24 @@ impl<'src> Checker<'src> {
                             tainted: false,
                         }
                     }
-                    (UnaryOp::Trim, Some(Type::Text)) => ExprEval {
-                        ty: Some(Type::Text),
-                        tainted: inner.tainted,
-                    },
-                    (UnaryOp::Trim, Some(other)) => {
+                    (UnaryOp::Trim | UnaryOp::Lower | UnaryOp::Upper, Some(Type::Text)) => {
+                        ExprEval {
+                            ty: Some(Type::Text),
+                            tainted: inner.tainted,
+                        }
+                    }
+                    (op @ (UnaryOp::Trim | UnaryOp::Lower | UnaryOp::Upper), Some(other)) => {
+                        let fn_name = match op {
+                            UnaryOp::Trim => "trim",
+                            UnaryOp::Lower => "lower",
+                            UnaryOp::Upper => "upper",
+                            _ => unreachable!(),
+                        };
                         self.diags.push(Diagnostic::error(
                             "E001",
                             "Strict Type Lock Violation",
-                            format!("`trim` requires TEXT, found {other}."),
-                            "Apply `trim` only to TEXT values.",
+                            format!("`{fn_name}` requires TEXT, found {other}."),
+                            format!("Apply `{fn_name}` only to TEXT values."),
                             expr.span,
                         ));
                         ExprEval {
@@ -1931,7 +2873,9 @@ impl<'src> Checker<'src> {
                     "is not empty"
                 };
                 match inner.ty {
-                    Some(Type::Text | Type::List(_) | Type::MapText | Type::MapNumber) => {
+                    Some(
+                        Type::Text | Type::Slice | Type::List(_) | Type::MapText | Type::MapNumber,
+                    ) => {
                         ExprEval {
                             ty: Some(Type::Flag),
                             tainted: false,
@@ -1959,10 +2903,12 @@ impl<'src> Checker<'src> {
             ExprKind::CountOf(inner_id) => {
                 let inner = self.check_expr(inner_id);
                 match inner.ty {
-                    Some(Type::List(_) | Type::MapText | Type::MapNumber) => ExprEval {
-                        ty: Some(Type::Number),
-                        tainted: inner.tainted,
-                    },
+                    Some(Type::Slice | Type::List(_) | Type::MapText | Type::MapNumber) => {
+                        ExprEval {
+                            ty: Some(Type::Number),
+                            tainted: inner.tainted,
+                        }
+                    }
                     Some(other) => {
                         self.diags.push(Diagnostic::error(
                             "E001",
@@ -2066,14 +3012,18 @@ impl<'src> Checker<'src> {
                                         (lt, rt),
                                         (Type::List(None), Type::List(_))
                                             | (Type::List(_), Type::List(None))
+                                            | (Type::Slice, Type::Text)
+                                            | (Type::Text, Type::Slice)
                                     );
                                 if same_or_empty_list {
                                     Some(Type::Flag)
                                 } else {
+                                    let lt_str = self.fmt_ty(lt);
+                                    let rt_str = self.fmt_ty(rt);
                                     self.diags.push(Diagnostic::error(
                                         "E001",
                                         "Strict Type Lock Violation",
-                                        format!("Cannot compare {lt} with {rt}; Chant forbids implicit coercion."),
+                                        format!("Cannot compare {lt_str} with {rt_str}; Chant forbids implicit coercion."),
                                         "Compare values of the exact same type.",
                                         expr.span,
                                     ));
@@ -2095,7 +3045,9 @@ impl<'src> Checker<'src> {
                                 }
                             }
                             BinOp::Contains | BinOp::StartsWith | BinOp::EndsWith => {
-                                if lt == Type::Text && rt == Type::Text {
+                                if matches!(lt, Type::Text | Type::Slice)
+                                    && matches!(rt, Type::Text | Type::Slice)
+                                {
                                     Some(Type::Flag)
                                 } else {
                                     self.diags.push(Diagnostic::error(
@@ -2103,6 +3055,39 @@ impl<'src> Checker<'src> {
                                         "Strict Type Lock Violation",
                                         format!("Text predicate requires TEXT on both sides, found {lt} and {rt}."),
                                         "Compare two TEXT values with `contains`, `starts with`, or `ends with`.",
+                                        expr.span,
+                                    ));
+                                    None
+                                }
+                            }
+                            BinOp::Matches => {
+                                if lt == Type::Text && rt == Type::Text {
+                                    if let ExprKind::Str { parts, .. } = &self.program.expr(rhs).kind {
+                                        if parts.iter().all(|p| matches!(p, InterpPart::Lit(_))) {
+                                            let mut pat = String::new();
+                                            for p in parts {
+                                                if let InterpPart::Lit(lit) = p {
+                                                    pat.push_str(&crate::ir::unescape_chant_str(lit));
+                                                }
+                                            }
+                                            if let Err(reason) = validate_posix_ere(&pat) {
+                                                self.diags.push(Diagnostic::error(
+                                                    "E012",
+                                                    "Invalid Regular Expression Pattern",
+                                                    format!("Invalid POSIX ERE pattern `{pat}`: {reason}."),
+                                                    "Fix the POSIX Extended Regular Expression syntax (check brackets `[...]`, groups `(...)`, or `{m,n}` bounds).",
+                                                    self.program.expr(rhs).span,
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    Some(Type::Flag)
+                                } else {
+                                    self.diags.push(Diagnostic::error(
+                                        "E001",
+                                        "Strict Type Lock Violation",
+                                        format!("`matches` requires TEXT on both sides, found {lt} and {rt}."),
+                                        "Compare a TEXT value with a TEXT regex pattern, e.g. `[line] matches \"^[0-9]+\"`.",
                                         expr.span,
                                     ));
                                     None
@@ -2193,14 +3178,17 @@ impl<'src> Checker<'src> {
                 arg_evals.iter().zip(expected_params.iter()).enumerate()
             {
                 if let Some(got_ty) = ev.ty {
-                    if got_ty != *p_ty {
+                    let slice_from_text = *p_ty == Type::Slice && got_ty == Type::Text;
+                    if got_ty != *p_ty && !slice_from_text {
+                        let p_str = self.fmt_ty(*p_ty);
+                        let got_str = self.fmt_ty(got_ty);
                         self.diags.push(Diagnostic::error(
                             "E001",
                             "Task Argument Type Mismatch",
                             format!(
-                                "Parameter `{p_name}` of task `{name}` expects {p_ty}, got {got_ty}."
+                                "Parameter `{p_name}` of task `{name}` expects {p_str}, got {got_str}."
                             ),
-                            format!("Pass a {p_ty} expression for `{p_name}`."),
+                            format!("Pass a {p_str} expression for `{p_name}`."),
                             self.program.expr(*arg_id).span,
                         ));
                     }
@@ -2210,7 +3198,7 @@ impl<'src> Checker<'src> {
                         "E006",
                         "Command Injection Shield Triggered",
                         format!(
-                            "Tainted argument passed to parameter `{p_name}` of task `{name}`, which executes it inside a shell command."
+                            "Tainted argument passed to parameter `{p_name}` of task `{name}`, which executes it inside a shell command. (Universal concept: never pass untrusted input to a shell parser; use shell-free argv arrays like Rust `Command::args` or Python `subprocess.run([...])`.)"
                         ),
                         "Use shell-free `run exec [...]` inside the task, or pass a validated untainted value.",
                         self.program.expr(*arg_id).span,
@@ -2276,7 +3264,9 @@ fn block_has_daemon_pacing_or_exit<'src>(program: &Program<'src>, stmts: &[StmtI
                     return true;
                 }
             }
-            StmtKind::Each { body, .. } | StmtKind::Repeat { body, .. } => {
+            StmtKind::Each { body, .. }
+            | StmtKind::EachFileLine { body, .. }
+            | StmtKind::Repeat { body, .. } => {
                 if block_has_daemon_pacing_or_exit(program, body) {
                     return true;
                 }
@@ -2286,11 +3276,13 @@ fn block_has_daemon_pacing_or_exit<'src>(program: &Program<'src>, stmts: &[StmtI
             | StmtKind::Read { guard, .. }
             | StmtKind::Write { guard, .. }
             | StmtKind::Capture { guard, .. }
+            | StmtKind::CaptureExec { guard, .. }
             | StmtKind::Run { guard, .. }
             | StmtKind::RunExec { guard, .. }
             | StmtKind::Env { guard, .. }
             | StmtKind::Arg { guard, .. }
-            | StmtKind::Extract { guard, .. } => {
+            | StmtKind::Extract { guard, .. }
+            | StmtKind::SplitDestruct { guard, .. } => {
                 if guard_has_pacing_or_exit(program, guard.as_ref()) {
                     return true;
                 }
@@ -2318,7 +3310,11 @@ fn guard_has_pacing_or_exit<'src>(program: &Program<'src>, guard: Option<&Guard>
     }
 }
 
-fn block_definitely_returns<'src>(program: &Program<'src>, stmts: &[StmtId]) -> bool {
+fn block_definitely_returns<'src>(
+    program: &Program<'src>,
+    stmts: &[StmtId],
+    enums: &[EnumDef],
+) -> bool {
     for &id in stmts {
         match &program.stmt(id).kind {
             StmtKind::Return { .. } | StmtKind::Stop { .. } | StmtKind::Exit { .. } => return true,
@@ -2327,8 +3323,57 @@ fn block_definitely_returns<'src>(program: &Program<'src>, stmts: &[StmtId]) -> 
                 else_body: Some(eb),
                 ..
             } => {
-                if block_definitely_returns(program, then_body)
-                    && block_definitely_returns(program, eb)
+                if block_definitely_returns(program, then_body, enums)
+                    && block_definitely_returns(program, eb, enums)
+                {
+                    return true;
+                }
+            }
+            StmtKind::Match { arms, .. } => {
+                let has_wildcard = arms
+                    .iter()
+                    .any(|a| matches!(a.pattern, MatchPattern::Wildcard(_)));
+                let all_enum_variants = if !has_wildcard {
+                    let mut target_enum: Option<(usize, Vec<bool>)> = None;
+                    let mut valid = !arms.is_empty();
+                    for arm in arms {
+                        if let MatchPattern::EnumVariant {
+                            enum_name,
+                            variant_name,
+                            ..
+                        } = arm.pattern
+                        {
+                            if let Some((e_idx, def)) =
+                                enums.iter().enumerate().find(|(_, e)| e.name == enum_name)
+                            {
+                                let (eid, seen) = target_enum
+                                    .get_or_insert_with(|| (e_idx, vec![false; def.variants.len()]));
+                                if *eid != e_idx {
+                                    valid = false;
+                                    break;
+                                }
+                                if let Some(v_idx) =
+                                    def.variants.iter().position(|v| v == variant_name)
+                                {
+                                    seen[v_idx] = true;
+                                }
+                            } else {
+                                valid = false;
+                                break;
+                            }
+                        } else {
+                            valid = false;
+                            break;
+                        }
+                    }
+                    valid && target_enum.is_some_and(|(_, seen)| seen.into_iter().all(|s| s))
+                } else {
+                    false
+                };
+                if (has_wildcard || all_enum_variants)
+                    && arms
+                        .iter()
+                        .all(|a| block_definitely_returns(program, &a.body, enums))
                 {
                     return true;
                 }
@@ -2364,11 +3409,8 @@ fn expr_is_precheckable<'src>(checker: &Checker<'src>, id: ExprId) -> bool {
                 && expr_is_precheckable(checker, *new)
                 && expr_is_precheckable(checker, *text)
         }
-        ExprKind::Var(name) => checker.lookup(name).is_some(),
-        ExprKind::Str { parts, .. } => parts.iter().all(|p| match p {
-            InterpPart::Lit(_) => true,
-            InterpPart::Var(v, _) => checker.lookup(v).is_some(),
-        }),
+        ExprKind::Var(name) => *name != "args" && checker.lookup(name).is_some(),
+        ExprKind::Str { .. } => true,
         ExprKind::List(items) => items.iter().all(|&e| expr_is_precheckable(checker, e)),
         ExprKind::Unary { expr, .. }
         | ExprKind::IsEmpty(expr)
@@ -2379,6 +3421,167 @@ fn expr_is_precheckable<'src>(checker: &Checker<'src>, id: ExprId) -> bool {
         ExprKind::Binary { lhs, rhs, .. } => {
             expr_is_precheckable(checker, *lhs) && expr_is_precheckable(checker, *rhs)
         }
-        ExprKind::Num { .. } | ExprKind::Bool(_) | ExprKind::MapInit(_) => true,
+        ExprKind::Num { .. }
+        | ExprKind::Bool(_)
+        | ExprKind::MapInit(_)
+        | ExprKind::EnumVariant { .. } => true,
     }
+}
+
+/// Validates POSIX Extended Regular Expression (ERE) syntax for compile-time literal checks.
+fn validate_posix_ere(pattern: &str) -> Result<(), &'static str> {
+    let bytes = pattern.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut paren_depth = 0usize;
+    let mut has_atom = false;
+
+    while i < len {
+        match bytes[i] {
+            b'\\' => {
+                if i + 1 >= len {
+                    return Err("trailing backslash `\\` at end of pattern");
+                }
+                i += 2;
+                has_atom = true;
+            }
+            b'[' => {
+                i += 1;
+                if i < len && bytes[i] == b'^' {
+                    i += 1;
+                }
+                if i < len && bytes[i] == b']' {
+                    i += 1;
+                }
+                let mut closed = false;
+                let mut prev_char: Option<u8> = None;
+                let mut in_range = false;
+                while i < len {
+                    if bytes[i] == b']' {
+                        i += 1;
+                        closed = true;
+                        break;
+                    }
+                    if bytes[i] == b'[' && i + 1 < len && matches!(bytes[i + 1], b':' | b'.' | b'=') {
+                        let delim = bytes[i + 1];
+                        i += 2;
+                        let mut sub_closed = false;
+                        while i + 1 < len {
+                            if bytes[i] == delim && bytes[i + 1] == b']' {
+                                i += 2;
+                                sub_closed = true;
+                                break;
+                            }
+                            i += 1;
+                        }
+                        if !sub_closed {
+                            return Err("unclosed POSIX character class inside `[...]`");
+                        }
+                        prev_char = None;
+                        in_range = false;
+                        continue;
+                    }
+                    if bytes[i] == b'-' && !in_range && prev_char.is_some() && i + 1 < len && bytes[i + 1] != b']' {
+                        in_range = true;
+                        i += 1;
+                        continue;
+                    }
+                    let ch = bytes[i];
+                    if in_range {
+                        if let Some(start_ch) = prev_char {
+                            if start_ch > ch {
+                                return Err("invalid character range inside `[...]` (start > end)");
+                            }
+                        }
+                        in_range = false;
+                        prev_char = None;
+                    } else {
+                        prev_char = Some(ch);
+                    }
+                    i += 1;
+                }
+                if !closed {
+                    return Err("unclosed character class `[`");
+                }
+                has_atom = true;
+            }
+            b'(' => {
+                paren_depth += 1;
+                i += 1;
+                has_atom = false;
+            }
+            b')' => {
+                if paren_depth > 0 {
+                    paren_depth -= 1;
+                    has_atom = true;
+                }
+                i += 1;
+            }
+            b'|' | b'^' | b'$' => {
+                i += 1;
+                has_atom = false;
+            }
+            b'*' | b'+' | b'?' => {
+                if !has_atom {
+                    return Err("quantifier has no preceding expression to repeat");
+                }
+                i += 1;
+            }
+            b'{' => {
+                if !has_atom {
+                    return Err("interval quantifier `{...}` has no preceding expression");
+                }
+                i += 1;
+                let m_start = i;
+                while i < len && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if i == m_start {
+                    return Err("invalid interval quantifier `{...}` (expected digits)");
+                }
+                let m: u32 = std::str::from_utf8(&bytes[m_start..i])
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .ok_or("interval count out of range")?;
+                if i >= len {
+                    return Err("unclosed interval quantifier `{`");
+                }
+                if bytes[i] == b'}' {
+                    i += 1;
+                } else if bytes[i] == b',' {
+                    i += 1;
+                    if i < len && bytes[i] == b'}' {
+                        i += 1;
+                    } else {
+                        let n_start = i;
+                        while i < len && bytes[i].is_ascii_digit() {
+                            i += 1;
+                        }
+                        if i == n_start || i >= len || bytes[i] != b'}' {
+                            return Err("invalid interval quantifier `{m,n}`");
+                        }
+                        let n: u32 = std::str::from_utf8(&bytes[n_start..i])
+                            .ok()
+                            .and_then(|s| s.parse().ok())
+                            .ok_or("interval bound out of range")?;
+                        if m > n {
+                            return Err("invalid interval bounds `{m,n}` where m > n");
+                        }
+                        i += 1;
+                    }
+                } else {
+                    return Err("invalid interval quantifier `{...}`");
+                }
+            }
+            _ => {
+                i += 1;
+                has_atom = true;
+            }
+        }
+    }
+
+    if paren_depth > 0 {
+        return Err("unclosed group `(`");
+    }
+    Ok(())
 }

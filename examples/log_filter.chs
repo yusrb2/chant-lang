@@ -7,10 +7,10 @@ task print_banner:
 
 do print_banner
 
-arg 1 into [log_path] or stop "Usage: log_filter <logfile> <keyword>"
-arg 2 into [needle] or stop "Usage: log_filter <logfile> <keyword>"
+arg 1 -> [log_path] or stop "Usage: log_filter <logfile> <keyword>"
+arg 2 -> [needle] or stop "Usage: log_filter <logfile> <keyword>"
 
-read lines from [log_path] into [rows] or stop "Cannot read log file"
+read lines from [log_path] -> [rows] or stop "Cannot read log file"
 
 mut matches: []
 each row in [rows]:

@@ -46,10 +46,14 @@ chant run app.chs --verbose
 chant run app.chs --no-cache -- arg1 arg2
 chant -e 'mut m = map of NUMBER; set m["ok"] = 1; get m["ok"] or 0 into [n]; show "ok=[n]"'
 
-# Compile to a stripped native Linux binary (~14 KB dynamic, or portable static)
+# Compile to a stripped native Linux binary (~14 KB dynamic, release LTO+strip, or portable static)
 chant build app.chs -o app
+chant build app.chs --release --stats -o app
 chant build app.chs --static -o app-static
 ./app
+
+# Batch-build all utilities in scripts_bin/*.chs in release mode with stats
+make build-scripts
 
 # Live check/run loop on save (150ms polling)
 chant watch app.chs

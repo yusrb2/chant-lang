@@ -42,6 +42,7 @@ pub enum TokenKind<'src> {
 
     Colon,
     Comma,
+    Dot,
     LBracket,
     RBracket,
     LParen,
@@ -54,6 +55,7 @@ pub enum TokenKind<'src> {
     Star,
     Slash,
     Percent,
+    Pipe,
     Ge,
     Le,
     EqEq,
@@ -76,6 +78,8 @@ pub enum InterpPart<'src> {
 }
 
 /// Parses `[var]` interpolation segments from a raw string slice without allocating strings.
+/// Unpaired `[`, nested `[`, or bracketed sequences that are not valid identifiers (e.g. ANSI
+/// escapes like `\e[1;32m` or `\x1b[0m`) are kept as literal text.
 pub fn parse_interpolation<'src>(
     raw: &'src str,
     str_span: Span,
@@ -93,9 +97,6 @@ pub fn parse_interpolation<'src>(
             continue;
         }
         if bytes[i] == b'[' {
-            if i > lit_start {
-                parts.push(InterpPart::Lit(&raw[lit_start..i]));
-            }
             let open_pos = i;
             let mut close_pos = None;
             let mut j = i + 1;
@@ -104,39 +105,30 @@ pub fn parse_interpolation<'src>(
                     close_pos = Some(j);
                     break;
                 }
+                if bytes[j] == b'[' || bytes[j] == b'\\' {
+                    break;
+                }
                 j += 1;
             }
-            let Some(end) = close_pos else {
-                let col = base_col.saturating_add(raw[..open_pos].chars().count() as u16);
-                return Err(Diagnostic::error(
-                    "L003",
-                    "Unclosed Interpolation Bracket",
-                    "Found `[` inside string literal without a matching `]`.",
-                    "Close the variable reference like `[name]`, or remove the stray `[`.",
-                    Span::new(str_span.line, col, col.saturating_add(1)),
-                ));
-            };
-
-            let inner = &raw[open_pos + 1..end];
-            if !is_valid_ident(inner) {
-                let col_s = base_col.saturating_add(raw[..open_pos].chars().count() as u16);
-                let col_e = base_col.saturating_add(raw[..=end].chars().count() as u16);
-                return Err(Diagnostic::error(
-                    "L004",
-                    "Invalid Interpolation Variable",
-                    format!("`[{inner}]` is not a valid variable name inside string interpolation."),
-                    "Use a valid identifier inside brackets, e.g., `[user_name]`.",
-                    Span::new(str_span.line, col_s, col_e),
-                ));
+            if let Some(end) = close_pos {
+                let inner = &raw[open_pos + 1..end];
+                if is_valid_ident(inner) {
+                    if open_pos > lit_start {
+                        parts.push(InterpPart::Lit(&raw[lit_start..open_pos]));
+                    }
+                    let var_col_s =
+                        base_col.saturating_add(raw[..open_pos].chars().count() as u16);
+                    let var_col_e = base_col.saturating_add(raw[..=end].chars().count() as u16);
+                    parts.push(InterpPart::Var(
+                        inner,
+                        Span::new(str_span.line, var_col_s, var_col_e),
+                    ));
+                    i = end + 1;
+                    lit_start = i;
+                    continue;
+                }
             }
-            let var_col_s = base_col.saturating_add(raw[..open_pos].chars().count() as u16);
-            let var_col_e = base_col.saturating_add(raw[..=end].chars().count() as u16);
-            parts.push(InterpPart::Var(
-                inner,
-                Span::new(str_span.line, var_col_s, var_col_e),
-            ));
-            i = end + 1;
-            lit_start = i;
+            i += 1;
         } else {
             i += 1;
         }
@@ -408,6 +400,7 @@ pub fn tokenize<'src>(source: &'src str) -> Result<Vec<Token<'src>>, Vec<Diagnos
             let next_b = if pos + 1 < len { Some(bytes[pos + 1]) } else { None };
             let two_char = match (b, next_b) {
                 (b'-', Some(b'>')) => Some(TokenKind::Arrow),
+                (b'|', Some(b'>')) => Some(TokenKind::Pipe),
                 (b'+', Some(b'=')) => Some(TokenKind::PlusEq),
                 (b'+', Some(b'+')) => Some(TokenKind::PlusPlus),
                 (b'>', Some(b'=')) => Some(TokenKind::Ge),
@@ -430,6 +423,7 @@ pub fn tokenize<'src>(source: &'src str) -> Result<Vec<Token<'src>>, Vec<Diagnos
             let one_char = match b {
                 b':' => Some(TokenKind::Colon),
                 b',' => Some(TokenKind::Comma),
+                b'.' => Some(TokenKind::Dot),
                 b'[' => Some(TokenKind::LBracket),
                 b']' => Some(TokenKind::RBracket),
                 b'(' => Some(TokenKind::LParen),

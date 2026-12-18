@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::ast::{Expr, ExprId, ExprKind, Guard, Program, Stmt, StmtId, StmtKind};
+use crate::ast::{Expr, ExprId, ExprKind, Guard, MatchArm, MatchPattern, Program, Stmt, StmtId, StmtKind};
 use crate::checker::{self, CheckedProgram};
 use crate::diagnostics::Diagnostic;
 use crate::lexer;
@@ -257,6 +257,7 @@ pub fn compile_loaded<'src>(
                     // Already resolved during `load_sources`.
                 }
                 StmtKind::Task { .. }
+                | StmtKind::Enum { .. }
                 | StmtKind::Decl { mutable: false, .. }
                 | StmtKind::Calc { .. } => {
                     merged.root.push(rebased_id);
@@ -372,6 +373,17 @@ fn rebase_expr<'src>(expr: &Expr<'src>, expr_offset: u32) -> Expr<'src> {
             index: reb(*index),
             default: default.map(|d| reb(d)),
         },
+        ExprKind::EnumVariant {
+            enum_name,
+            enum_span,
+            variant_name,
+            variant_span,
+        } => ExprKind::EnumVariant {
+            enum_name,
+            enum_span: *enum_span,
+            variant_name,
+            variant_span: *variant_span,
+        },
     };
     Expr {
         kind,
@@ -381,8 +393,13 @@ fn rebase_expr<'src>(expr: &Expr<'src>, expr_offset: u32) -> Expr<'src> {
 
 fn rebase_guard(guard: &Guard, expr_offset: u32, stmt_offset: u32) -> Guard {
     match guard {
-        Guard::Stop { message, span } => Guard::Stop {
+        Guard::Stop {
+            message,
+            explicit_message,
+            span,
+        } => Guard::Stop {
             message: ExprId(message.0 + expr_offset),
+            explicit_message: *explicit_message,
             span: *span,
         },
         Guard::Skip { span } => Guard::Skip { span: *span },
@@ -403,11 +420,13 @@ fn rebase_stmt<'src>(stmt: &Stmt<'src>, expr_offset: u32, stmt_offset: u32) -> S
             mutable,
             name,
             name_span,
+            declared_ty,
             value,
         } => StmtKind::Decl {
             mutable: *mutable,
             name,
             name_span: *name_span,
+            declared_ty: *declared_ty,
             value: re(*value),
         },
         StmtKind::Assign {
@@ -511,6 +530,19 @@ fn rebase_stmt<'src>(stmt: &Stmt<'src>, expr_offset: u32, stmt_offset: u32) -> S
             list_span: *list_span,
             body: body.iter().copied().map(rs).collect(),
         },
+        StmtKind::EachFileLine {
+            item,
+            item_span,
+            path,
+            guard,
+            body,
+        } => StmtKind::EachFileLine {
+            item,
+            item_span: *item_span,
+            path: re(*path),
+            guard: rg(guard),
+            body: body.iter().copied().map(rs).collect(),
+        },
         StmtKind::Repeat { kind, body } => StmtKind::Repeat {
             kind: match kind {
                 crate::ast::RepeatKind::Forever => crate::ast::RepeatKind::Forever,
@@ -535,11 +567,13 @@ fn rebase_stmt<'src>(stmt: &Stmt<'src>, expr_offset: u32, stmt_offset: u32) -> S
             name,
             target,
             target_span,
+            default_val,
             guard,
         } => StmtKind::Env {
             name: re(*name),
             target,
             target_span: *target_span,
+            default_val: default_val.map(re),
             guard: rg(guard),
         },
         StmtKind::Read {
@@ -579,15 +613,28 @@ fn rebase_stmt<'src>(stmt: &Stmt<'src>, expr_offset: u32, stmt_offset: u32) -> S
             target_span: *target_span,
             guard: rg(guard),
         },
+        StmtKind::CaptureExec {
+            args,
+            target,
+            target_span,
+            guard,
+        } => StmtKind::CaptureExec {
+            args: re(*args),
+            target,
+            target_span: *target_span,
+            guard: rg(guard),
+        },
         StmtKind::Arg {
             index,
             target,
             target_span,
+            default_val,
             guard,
         } => StmtKind::Arg {
             index: re(*index),
             target,
             target_span: *target_span,
+            default_val: default_val.map(re),
             guard: rg(guard),
         },
         StmtKind::Task {
@@ -680,6 +727,71 @@ fn rebase_stmt<'src>(stmt: &Stmt<'src>, expr_offset: u32, stmt_offset: u32) -> S
             target,
             target_span: *target_span,
             guard: rg(guard),
+        },
+        StmtKind::SplitDestruct {
+            text,
+            sep,
+            targets,
+            guard,
+        } => StmtKind::SplitDestruct {
+            text: re(*text),
+            sep: re(*sep),
+            targets: targets.clone(),
+            guard: rg(guard),
+        },
+        StmtKind::Test {
+            name,
+            name_span,
+            body,
+        } => StmtKind::Test {
+            name,
+            name_span: *name_span,
+            body: body.iter().map(|s| rs(*s)).collect(),
+        },
+        StmtKind::Assert { cond, line } => StmtKind::Assert {
+            cond: re(*cond),
+            line: *line,
+        },
+        StmtKind::Enum {
+            name,
+            name_span,
+            variants,
+        } => StmtKind::Enum {
+            name,
+            name_span: *name_span,
+            variants: variants.clone(),
+        },
+        StmtKind::Match { target, arms } => StmtKind::Match {
+            target: re(*target),
+            arms: arms
+                .iter()
+                .map(|arm| MatchArm {
+                    pattern: match &arm.pattern {
+                        MatchPattern::EnumVariant {
+                            enum_name,
+                            enum_span,
+                            variant_name,
+                            variant_span,
+                        } => MatchPattern::EnumVariant {
+                            enum_name,
+                            enum_span: *enum_span,
+                            variant_name,
+                            variant_span: *variant_span,
+                        },
+                        MatchPattern::Num { value, span } => MatchPattern::Num {
+                            value: *value,
+                            span: *span,
+                        },
+                        MatchPattern::Text { value, span } => MatchPattern::Text {
+                            value,
+                            span: *span,
+                        },
+                        MatchPattern::Wildcard(span) => MatchPattern::Wildcard(*span),
+                    },
+                    body: arm.body.iter().map(|s| rs(*s)).collect(),
+                    span: arm.span,
+                })
+                .collect(),
         },
     };
     Stmt {

@@ -2,8 +2,8 @@ use std::collections::{HashMap, HashSet};
 
 use crate::ast::{AssignOp, BinOp, UnaryOp};
 use crate::ir::{
-    normalize_zero, IrGuard, IrInstr, IrInterpPart, IrOp, IrProgram, IrRepeatKind, IrTask,
-    IrValue,
+    normalize_zero, IrGuard, IrInstr, IrInterpPart, IrMatchArm, IrOp, IrProgram, IrRepeatKind,
+    IrTask, IrValue,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -11,6 +11,7 @@ enum ConstInfo {
     Num(f64),
     Text(String),
     Flag(bool),
+    Enum(u16, u16),
     ListLen(usize),
 }
 
@@ -20,6 +21,10 @@ impl ConstInfo {
             ConstInfo::Num(n) => Some(IrValue::ConstNum(*n)),
             ConstInfo::Text(s) => Some(IrValue::ConstText(s.clone())),
             ConstInfo::Flag(b) => Some(IrValue::ConstFlag(*b)),
+            ConstInfo::Enum(e, v) => Some(IrValue::ConstEnum {
+                enum_id: *e,
+                variant_id: *v,
+            }),
             ConstInfo::ListLen(_) => None,
         }
     }
@@ -55,6 +60,24 @@ pub fn optimize_ir(program: &mut IrProgram) {
             let free = optimize_task(task, &main_const_vars, &mut stats);
             task_free_vars.extend(free);
         }
+        for test in &mut program.tests {
+            let mut const_temps = HashMap::new();
+            let mut const_vars = main_const_vars.clone();
+            let mut not_origins = HashMap::new();
+            let mut folded_body = Vec::with_capacity(test.body.len());
+            fold_block(
+                std::mem::take(&mut test.body),
+                &mut const_temps,
+                &mut const_vars,
+                &mut not_origins,
+                &mut folded_body,
+                &mut stats,
+            );
+            let mut live_temps = HashSet::new();
+            let mut live_vars = HashSet::new();
+            test.body = dce_block(folded_body, &mut live_temps, &mut live_vars, &mut stats.eliminated);
+            task_free_vars.extend(live_vars);
+        }
 
         let mut main_live_temps = HashSet::new();
         let mut main_live_vars = task_free_vars;
@@ -65,6 +88,13 @@ pub fn optimize_ir(program: &mut IrProgram) {
             &mut stats.eliminated,
         );
 
+        let keep_tasks = reachable_task_names(program, true);
+        if keep_tasks.len() < program.tasks.len() {
+            let before = program.tasks.len();
+            program.tasks.retain(|t| keep_tasks.contains(&t.name));
+            stats.eliminated += before - program.tasks.len();
+        }
+
         program.folded_constants += stats.folded;
         program.eliminated_instrs += stats.eliminated;
 
@@ -72,6 +102,84 @@ pub fn optimize_ir(program: &mut IrProgram) {
             break;
         }
     }
+}
+
+/// Computes all `IrTask` names transitively reachable from `main` (and `tests` when `include_tests`).
+pub fn reachable_task_names(ir: &IrProgram, include_tests: bool) -> HashSet<String> {
+    fn scan_guard(guard: &IrGuard, out: &mut Vec<String>) {
+        if let IrGuard::Block(b) = guard {
+            scan_block(b, out);
+        }
+    }
+    fn scan_block(instrs: &[IrInstr], out: &mut Vec<String>) {
+        for instr in instrs {
+            match instr {
+                IrInstr::AssignTemp {
+                    op: IrOp::Call { name, .. },
+                    ..
+                }
+                | IrInstr::CallTask { name, .. } => out.push(name.clone()),
+                IrInstr::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    scan_block(then_body, out);
+                    scan_block(else_body, out);
+                }
+                IrInstr::Match { arms, .. } => {
+                    for arm in arms {
+                        scan_block(&arm.body, out);
+                    }
+                }
+                IrInstr::Each { body, .. }
+                | IrInstr::EachMap { body, .. }
+                | IrInstr::Repeat { body, .. } => scan_block(body, out),
+                IrInstr::EachFileLine { guard, body, .. } => {
+                    scan_guard(guard, out);
+                    scan_block(body, out);
+                }
+                IrInstr::Ask { guard, .. }
+                | IrInstr::ToNumber { guard, .. }
+                | IrInstr::Read { guard, .. }
+                | IrInstr::Write { guard, .. }
+                | IrInstr::Capture { guard, .. }
+                | IrInstr::RunShell { guard, .. }
+                | IrInstr::RunExec { guard, .. }
+                | IrInstr::CaptureExec { guard, .. }
+                | IrInstr::Env { guard, .. }
+                | IrInstr::Arg { guard, .. }
+                | IrInstr::Extract { guard, .. }
+                | IrInstr::SplitDestruct { guard, .. } => scan_guard(guard, out),
+                IrInstr::MapGet { guard: Some(g), .. }
+                | IrInstr::ListGet { guard: Some(g), .. } => scan_guard(g, out),
+                _ => {}
+            }
+        }
+    }
+
+    let task_map: HashMap<&str, &[IrInstr]> = ir
+        .tasks
+        .iter()
+        .map(|t| (t.name.as_str(), t.body.as_slice()))
+        .collect();
+    let mut visited = HashSet::new();
+    let mut worklist = Vec::new();
+    scan_block(&ir.main, &mut worklist);
+    if include_tests {
+        for test in &ir.tests {
+            scan_block(&test.body, &mut worklist);
+        }
+    }
+    while let Some(name) = worklist.pop() {
+        if !visited.insert(name.clone()) {
+            continue;
+        }
+        if let Some(body) = task_map.get(name.as_str()) {
+            scan_block(body, &mut worklist);
+        }
+    }
+    visited
 }
 
 fn optimize_task(
@@ -172,6 +280,12 @@ fn fold_block(
                     IrOp::Value(IrValue::ConstFlag(b)) => {
                         const_temps.insert(dst, ConstInfo::Flag(*b));
                     }
+                    IrOp::Value(IrValue::ConstEnum {
+                        enum_id,
+                        variant_id,
+                    }) => {
+                        const_temps.insert(dst, ConstInfo::Enum(*enum_id, *variant_id));
+                    }
                     IrOp::MakeList { items, .. } => {
                         const_temps.insert(dst, ConstInfo::ListLen(items.len()));
                     }
@@ -209,6 +323,13 @@ fn fold_block(
                         }
                         IrValue::ConstFlag(b) => {
                             const_vars.insert(name.clone(), ConstInfo::Flag(*b));
+                        }
+                        IrValue::ConstEnum {
+                            enum_id,
+                            variant_id,
+                        } => {
+                            const_vars
+                                .insert(name.clone(), ConstInfo::Enum(*enum_id, *variant_id));
                         }
                         IrValue::Temp(id) => {
                             if let Some(info) = const_temps.get(id) {
@@ -301,6 +422,36 @@ fn fold_block(
                 }
             }
 
+            IrInstr::Match {
+                target,
+                target_ty,
+                arms,
+            } => {
+                let target = resolve_val(&target, const_temps, const_vars, stats);
+                let mut folded_arms = Vec::with_capacity(arms.len());
+                for arm in arms {
+                    let mut arm_folded = Vec::with_capacity(arm.body.len());
+                    fold_block(
+                        arm.body,
+                        &mut const_temps.clone(),
+                        &mut const_vars.clone(),
+                        &mut not_origins.clone(),
+                        &mut arm_folded,
+                        stats,
+                    );
+                    folded_arms.push(IrMatchArm {
+                        pattern: arm.pattern,
+                        body: arm_folded,
+                    });
+                }
+                const_vars.clear();
+                out.push(IrInstr::Match {
+                    target,
+                    target_ty,
+                    arms: folded_arms,
+                });
+            }
+
             IrInstr::Repeat { kind, body } => {
                 let kind = match kind {
                     IrRepeatKind::Forever => IrRepeatKind::Forever,
@@ -346,6 +497,33 @@ fn fold_block(
                     item,
                     item_ty,
                     list,
+                    body: child_body,
+                });
+            }
+
+            IrInstr::EachFileLine {
+                item,
+                path,
+                guard,
+                body,
+            } => {
+                let path = resolve_val(&path, const_temps, const_vars, stats);
+                let guard = fold_guard(guard, const_temps, const_vars, not_origins, stats);
+                let mut child_vars = const_vars.clone();
+                child_vars.remove(&item);
+                let mut child_body = Vec::with_capacity(body.len());
+                fold_block(
+                    body,
+                    &mut const_temps.clone(),
+                    &mut child_vars,
+                    &mut not_origins.clone(),
+                    &mut child_body,
+                    stats,
+                );
+                out.push(IrInstr::EachFileLine {
+                    item,
+                    path,
+                    guard,
                     body: child_body,
                 });
             }
@@ -459,6 +637,23 @@ fn fold_block(
                 });
             }
 
+            IrInstr::CaptureExec {
+                args,
+                target,
+                target_is_decl,
+                guard,
+            } => {
+                let args = resolve_val(&args, const_temps, const_vars, stats);
+                let guard = fold_guard(guard, const_temps, const_vars, not_origins, stats);
+                const_vars.remove(&target);
+                out.push(IrInstr::CaptureExec {
+                    args,
+                    target,
+                    target_is_decl,
+                    guard,
+                });
+            }
+
             IrInstr::RunShell {
                 command,
                 target,
@@ -485,15 +680,18 @@ fn fold_block(
                 name,
                 target,
                 target_is_decl,
+                default_val,
                 guard,
             } => {
                 let name = resolve_val(&name, const_temps, const_vars, stats);
+                let default_val = default_val.map(|d| resolve_val(&d, const_temps, const_vars, stats));
                 let guard = fold_guard(guard, const_temps, const_vars, not_origins, stats);
                 const_vars.remove(&target);
                 out.push(IrInstr::Env {
                     name,
                     target,
                     target_is_decl,
+                    default_val,
                     guard,
                 });
             }
@@ -502,15 +700,18 @@ fn fold_block(
                 index,
                 target,
                 target_is_decl,
+                default_val,
                 guard,
             } => {
                 let index = resolve_val(&index, const_temps, const_vars, stats);
+                let default_val = default_val.map(|d| resolve_val(&d, const_temps, const_vars, stats));
                 let guard = fold_guard(guard, const_temps, const_vars, not_origins, stats);
                 const_vars.remove(&target);
                 out.push(IrInstr::Arg {
                     index,
                     target,
                     target_is_decl,
+                    default_val,
                     guard,
                 });
             }
@@ -574,6 +775,51 @@ fn fold_block(
                 });
             }
 
+            IrInstr::ListGet {
+                list,
+                elem_ty,
+                index,
+                target,
+                target_is_decl,
+                default_val,
+                guard,
+            } => {
+                let index = resolve_val(&index, const_temps, const_vars, stats);
+                let default_val =
+                    default_val.map(|v| resolve_val(&v, const_temps, const_vars, stats));
+                let guard = guard.map(|g| fold_guard(g, const_temps, const_vars, not_origins, stats));
+                const_vars.remove(&target);
+                out.push(IrInstr::ListGet {
+                    list,
+                    elem_ty,
+                    index,
+                    target,
+                    target_is_decl,
+                    default_val,
+                    guard,
+                });
+            }
+
+            IrInstr::SplitDestruct {
+                text,
+                sep,
+                targets,
+                guard,
+            } => {
+                let text = resolve_val(&text, const_temps, const_vars, stats);
+                let sep = resolve_val(&sep, const_temps, const_vars, stats);
+                let guard = fold_guard(guard, const_temps, const_vars, not_origins, stats);
+                for (t, _) in &targets {
+                    const_vars.remove(t);
+                }
+                out.push(IrInstr::SplitDestruct {
+                    text,
+                    sep,
+                    targets,
+                    guard,
+                });
+            }
+
             IrInstr::EachMap {
                 item,
                 map,
@@ -633,6 +879,11 @@ fn fold_block(
                 out.push(IrInstr::Return { val, ty });
             }
 
+            IrInstr::Assert { cond, line } => {
+                let cond = resolve_val(&cond, const_temps, const_vars, stats);
+                out.push(IrInstr::Assert { cond, line });
+            }
+
             other @ (IrInstr::Break | IrInstr::Continue) => {
                 out.push(other);
             }
@@ -651,6 +902,7 @@ fn fold_guard(
         IrGuard::Stop { message } => IrGuard::Stop {
             message: resolve_val(&message, const_temps, const_vars, stats),
         },
+        IrGuard::Break => IrGuard::Break,
         IrGuard::Skip => IrGuard::Skip,
         IrGuard::Block(body) => {
             let mut out = Vec::with_capacity(body.len());
@@ -697,6 +949,14 @@ fn fold_op(
                 (UnaryOp::Trim, IrValue::ConstText(s)) => {
                     (IrOp::Value(IrValue::ConstText(s.trim().to_string())), true)
                 }
+                (UnaryOp::Lower, IrValue::ConstText(s)) => (
+                    IrOp::Value(IrValue::ConstText(s.to_ascii_lowercase())),
+                    true,
+                ),
+                (UnaryOp::Upper, IrValue::ConstText(s)) => (
+                    IrOp::Value(IrValue::ConstText(s.to_ascii_uppercase())),
+                    true,
+                ),
                 _ => (IrOp::Unary { op, val: v }, false),
             }
         }
@@ -711,6 +971,22 @@ fn fold_op(
 
             if let Some(simplified) = simplify_identity(op, &l, &r) {
                 return (IrOp::Value(simplified), true);
+            }
+
+            match (op, &l, &r) {
+                (BinOp::Eq | BinOp::Is, other, IrValue::ConstFlag(false))
+                | (BinOp::Eq | BinOp::Is, IrValue::ConstFlag(false), other)
+                | (BinOp::Ne, other, IrValue::ConstFlag(true))
+                | (BinOp::Ne, IrValue::ConstFlag(true), other) => {
+                    return (
+                        IrOp::Unary {
+                            op: UnaryOp::Not,
+                            val: other.clone(),
+                        },
+                        true,
+                    );
+                }
+                _ => {}
             }
 
             (
@@ -949,6 +1225,21 @@ fn eval_const_binary(op: BinOp, lhs: &IrValue, rhs: &IrValue) -> Option<IrValue>
             _ => None,
         },
 
+        (
+            IrValue::ConstEnum {
+                enum_id: ea,
+                variant_id: va,
+            },
+            IrValue::ConstEnum {
+                enum_id: eb,
+                variant_id: vb,
+            },
+        ) => match op {
+            BinOp::Eq | BinOp::Is => Some(IrValue::ConstFlag(ea == eb && va == vb)),
+            BinOp::Ne => Some(IrValue::ConstFlag(ea != eb || va != vb)),
+            _ => None,
+        },
+
         _ => None,
     }
 }
@@ -1004,6 +1295,18 @@ fn simplify_identity(op: BinOp, lhs: &IrValue, rhs: &IrValue) -> Option<IrValue>
             (IrValue::ConstFlag(false), _) => Some(rhs.clone()),
             (_, IrValue::ConstFlag(true)) | (IrValue::ConstFlag(true), _) => {
                 Some(IrValue::ConstFlag(true))
+            }
+            _ => None,
+        },
+        BinOp::Eq | BinOp::Is => match (lhs, rhs) {
+            (other, IrValue::ConstFlag(true)) | (IrValue::ConstFlag(true), other) => {
+                Some(other.clone())
+            }
+            _ => None,
+        },
+        BinOp::Ne => match (lhs, rhs) {
+            (other, IrValue::ConstFlag(false)) | (IrValue::ConstFlag(false), other) => {
+                Some(other.clone())
             }
             _ => None,
         },
@@ -1092,6 +1395,11 @@ fn count_instrs(instrs: &[IrInstr]) -> usize {
             } => {
                 count += count_instrs(then_body) + count_instrs(else_body);
             }
+            IrInstr::Match { arms, .. } => {
+                for arm in arms {
+                    count += count_instrs(&arm.body);
+                }
+            }
             IrInstr::Each { body, .. }
             | IrInstr::EachMap { body, .. }
             | IrInstr::Repeat { body, .. } => {
@@ -1115,7 +1423,11 @@ fn mark_val_live(
         IrValue::Var(name) => {
             live_vars.insert(name.clone());
         }
-        IrValue::ConstNum(_) | IrValue::ConstText(_) | IrValue::ConstFlag(_) | IrValue::Args => {}
+        IrValue::ConstNum(_)
+        | IrValue::ConstText(_)
+        | IrValue::ConstFlag(_)
+        | IrValue::ConstEnum { .. }
+        | IrValue::Args => {}
     }
 }
 
@@ -1186,6 +1498,7 @@ fn dce_guard(
             mark_val_live(&message, live_temps, live_vars);
             IrGuard::Stop { message }
         }
+        IrGuard::Break => IrGuard::Break,
         IrGuard::Skip => IrGuard::Skip,
         IrGuard::Block(body) => {
             let mut g_temps = live_temps.clone();
@@ -1284,6 +1597,35 @@ fn dce_block(
                 });
             }
 
+            IrInstr::Match {
+                target,
+                target_ty,
+                arms,
+            } => {
+                let mut merged_temps = HashSet::new();
+                let mut merged_vars = HashSet::new();
+                let mut kept_arms = Vec::with_capacity(arms.len());
+                for arm in arms {
+                    let mut arm_temps = live_temps.clone();
+                    let mut arm_vars = live_vars.clone();
+                    let arm_dce = dce_block(arm.body, &mut arm_temps, &mut arm_vars, eliminated);
+                    merged_temps.extend(arm_temps);
+                    merged_vars.extend(arm_vars);
+                    kept_arms.push(IrMatchArm {
+                        pattern: arm.pattern,
+                        body: arm_dce,
+                    });
+                }
+                *live_temps = merged_temps;
+                *live_vars = merged_vars;
+                mark_val_live(&target, live_temps, live_vars);
+                kept_rev.push(IrInstr::Match {
+                    target,
+                    target_ty,
+                    arms: kept_arms,
+                });
+            }
+
             IrInstr::Repeat { kind, body } => {
                 let mut loop_out_temps = live_temps.clone();
                 let mut loop_out_vars = live_vars.clone();
@@ -1353,6 +1695,51 @@ fn dce_block(
                     item,
                     item_ty,
                     list,
+                    body: body_dce,
+                });
+            }
+
+            IrInstr::EachFileLine {
+                item,
+                path,
+                guard,
+                body,
+            } => {
+                let guard = dce_guard(guard, live_temps, live_vars, eliminated);
+                let mut loop_out_temps = live_temps.clone();
+                let mut loop_out_vars = live_vars.clone();
+                for _ in 0..8 {
+                    let mut iter_temps = loop_out_temps.clone();
+                    let mut iter_vars = loop_out_vars.clone();
+                    let mut dummy_elim = 0usize;
+                    let _ = dce_block(
+                        body.clone(),
+                        &mut iter_temps,
+                        &mut iter_vars,
+                        &mut dummy_elim,
+                    );
+                    iter_vars.remove(&item);
+                    mark_val_live(&path, &mut iter_temps, &mut iter_vars);
+
+                    let prev_t_len = loop_out_temps.len();
+                    let prev_v_len = loop_out_vars.len();
+                    loop_out_temps.extend(iter_temps);
+                    loop_out_vars.extend(iter_vars);
+                    if loop_out_temps.len() == prev_t_len && loop_out_vars.len() == prev_v_len {
+                        break;
+                    }
+                }
+
+                let body_dce = dce_block(body, &mut loop_out_temps, &mut loop_out_vars, eliminated);
+                live_temps.extend(loop_out_temps);
+                live_vars.extend(loop_out_vars);
+                live_vars.remove(&item);
+                mark_val_live(&path, live_temps, live_vars);
+
+                kept_rev.push(IrInstr::EachFileLine {
+                    item,
+                    path,
+                    guard,
                     body: body_dce,
                 });
             }
@@ -1474,6 +1861,25 @@ fn dce_block(
                 });
             }
 
+            IrInstr::CaptureExec {
+                args,
+                target,
+                target_is_decl,
+                guard,
+            } => {
+                let guard = dce_guard(guard, live_temps, live_vars, eliminated);
+                if target_is_decl {
+                    live_vars.remove(&target);
+                }
+                mark_val_live(&args, live_temps, live_vars);
+                kept_rev.push(IrInstr::CaptureExec {
+                    args,
+                    target,
+                    target_is_decl,
+                    guard,
+                });
+            }
+
             IrInstr::RunShell {
                 command,
                 target,
@@ -1503,6 +1909,7 @@ fn dce_block(
                 name,
                 target,
                 target_is_decl,
+                default_val,
                 guard,
             } => {
                 let guard = dce_guard(guard, live_temps, live_vars, eliminated);
@@ -1510,10 +1917,14 @@ fn dce_block(
                     live_vars.remove(&target);
                 }
                 mark_val_live(&name, live_temps, live_vars);
+                if let Some(ref d) = default_val {
+                    mark_val_live(d, live_temps, live_vars);
+                }
                 kept_rev.push(IrInstr::Env {
                     name,
                     target,
                     target_is_decl,
+                    default_val,
                     guard,
                 });
             }
@@ -1522,6 +1933,7 @@ fn dce_block(
                 index,
                 target,
                 target_is_decl,
+                default_val,
                 guard,
             } => {
                 let guard = dce_guard(guard, live_temps, live_vars, eliminated);
@@ -1529,10 +1941,14 @@ fn dce_block(
                     live_vars.remove(&target);
                 }
                 mark_val_live(&index, live_temps, live_vars);
+                if let Some(ref d) = default_val {
+                    mark_val_live(d, live_temps, live_vars);
+                }
                 kept_rev.push(IrInstr::Arg {
                     index,
                     target,
                     target_is_decl,
+                    default_val,
                     guard,
                 });
             }
@@ -1597,6 +2013,57 @@ fn dce_block(
                     target,
                     target_is_decl,
                     default_val,
+                    guard,
+                });
+            }
+
+            IrInstr::ListGet {
+                list,
+                elem_ty,
+                index,
+                target,
+                target_is_decl,
+                default_val,
+                guard,
+            } => {
+                let guard = guard.map(|g| dce_guard(g, live_temps, live_vars, eliminated));
+                if target_is_decl {
+                    live_vars.remove(&target);
+                }
+                live_vars.insert(list.clone());
+                mark_val_live(&index, live_temps, live_vars);
+                if let Some(ref dv) = default_val {
+                    mark_val_live(dv, live_temps, live_vars);
+                }
+                kept_rev.push(IrInstr::ListGet {
+                    list,
+                    elem_ty,
+                    index,
+                    target,
+                    target_is_decl,
+                    default_val,
+                    guard,
+                });
+            }
+
+            IrInstr::SplitDestruct {
+                text,
+                sep,
+                targets,
+                guard,
+            } => {
+                let guard = dce_guard(guard, live_temps, live_vars, eliminated);
+                for (t, is_decl) in &targets {
+                    if *is_decl {
+                        live_vars.remove(t);
+                    }
+                }
+                mark_val_live(&text, live_temps, live_vars);
+                mark_val_live(&sep, live_temps, live_vars);
+                kept_rev.push(IrInstr::SplitDestruct {
+                    text,
+                    sep,
+                    targets,
                     guard,
                 });
             }
@@ -1675,6 +2142,11 @@ fn dce_block(
                     mark_val_live(v, live_temps, live_vars);
                 }
                 kept_rev.push(IrInstr::Return { val, ty });
+            }
+
+            IrInstr::Assert { cond, line } => {
+                mark_val_live(&cond, live_temps, live_vars);
+                kept_rev.push(IrInstr::Assert { cond, line });
             }
 
             other @ (IrInstr::Break | IrInstr::Continue) => {

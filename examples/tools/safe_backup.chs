@@ -1,8 +1,8 @@
 # Safely copies a file or directory using shell-free `run exec` (`execvp`).
 # Usage: safe_backup <source_path> <dest_dir>
 
-arg 1 into [src_path] or stop "Usage: safe_backup <source_path> <dest_dir>"
-arg 2 into [dest_dir] or stop "Usage: safe_backup <source_path> <dest_dir>"
+arg 1 -> [src_path] or stop "Usage: safe_backup <source_path> <dest_dir>"
+arg 2 -> [dest_dir] or stop "Usage: safe_backup <source_path> <dest_dir>"
 
 if [src_path] does not exist -> stop "Source path does not exist"
 

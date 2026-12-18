@@ -1,6 +1,7 @@
 use crate::ast::{
-    AssignOp, BinOp, ElemType, Expr, ExprId, ExprKind, Guard, MapValType, Program, ReadMode,
-    RepeatKind, SleepUnit, Stmt, StmtId, StmtKind, TaskParam, Type, UnaryOp,
+    AssignOp, BinOp, ElemType, Expr, ExprId, ExprKind, Guard, MapValType, MatchArm, MatchPattern,
+    Program, ReadMode, RepeatKind, SleepUnit, Stmt, StmtId, StmtKind, TaskParam, Type, TypeSpec,
+    UnaryOp,
 };
 use crate::diagnostics::Diagnostic;
 use crate::lexer::{parse_interpolation, InterpPart, Token, TokenKind};
@@ -168,6 +169,10 @@ impl<'a, 'src> Parser<'a, 'src> {
         None
     }
 
+    fn at_target_sep(&self) -> bool {
+        matches!(self.current().kind, TokenKind::Ident("into") | TokenKind::Arrow)
+    }
+
     fn expect_arrow(&mut self, context: &str) -> bool {
         if self.at(TokenKind::Arrow) {
             self.advance();
@@ -246,9 +251,10 @@ impl<'a, 'src> Parser<'a, 'src> {
 
         if self.at(TokenKind::Stop) {
             let stop_tok = self.advance();
-            let (msg, msg_span) = if self.at(TokenKind::Newline)
+            let (msg, explicit_message, msg_span) = if self.at(TokenKind::Newline)
                 || self.at(TokenKind::Dedent)
                 || self.at(TokenKind::Eof)
+                || self.at(TokenKind::Colon)
             {
                 let msg_id = self.program.alloc_expr(Expr {
                     kind: ExprKind::Str {
@@ -257,14 +263,15 @@ impl<'a, 'src> Parser<'a, 'src> {
                     },
                     span: stop_tok.span,
                 });
-                (msg_id, stop_tok.span)
+                (msg_id, false, stop_tok.span)
             } else {
                 let msg_id = self.parse_expr(true)?;
                 let span = self.program.expr(msg_id).span;
-                (msg_id, span)
+                (msg_id, true, span)
             };
             return Some(Ok(Some(Guard::Stop {
                 message: msg,
+                explicit_message,
                 span: or_tok.span.merge(msg_span),
             })));
         }
@@ -335,6 +342,38 @@ impl<'a, 'src> Parser<'a, 'src> {
             {
                 self.parse_task()
             }
+            TokenKind::Ident("enum")
+                if !matches!(
+                    self.peek(1).kind,
+                    TokenKind::Colon | TokenKind::Eq | TokenKind::PlusEq | TokenKind::PlusPlus
+                ) =>
+            {
+                self.parse_enum()
+            }
+            TokenKind::Ident("match")
+                if !matches!(
+                    self.peek(1).kind,
+                    TokenKind::Colon | TokenKind::Eq | TokenKind::PlusEq | TokenKind::PlusPlus
+                ) =>
+            {
+                self.parse_match()
+            }
+            TokenKind::Ident("test")
+                if !matches!(
+                    self.peek(1).kind,
+                    TokenKind::Colon | TokenKind::Eq | TokenKind::PlusEq | TokenKind::PlusPlus
+                ) =>
+            {
+                self.parse_test()
+            }
+            TokenKind::Ident("assert")
+                if !matches!(
+                    self.peek(1).kind,
+                    TokenKind::Colon | TokenKind::Eq | TokenKind::PlusEq | TokenKind::PlusPlus
+                ) =>
+            {
+                self.parse_assert()
+            }
             TokenKind::Ident("do")
                 if !matches!(
                     self.peek(1).kind,
@@ -399,6 +438,58 @@ impl<'a, 'src> Parser<'a, 'src> {
             {
                 self.parse_extract()
             }
+            TokenKind::Ident("split")
+                if !matches!(
+                    self.peek(1).kind,
+                    TokenKind::Colon
+                        | TokenKind::Eq
+                        | TokenKind::PlusEq
+                        | TokenKind::PlusPlus
+                        | TokenKind::LParen
+                ) =>
+            {
+                self.parse_split_stmt()
+            }
+            TokenKind::Ident("break")
+                if !matches!(
+                    self.peek(1).kind,
+                    TokenKind::Colon
+                        | TokenKind::Eq
+                        | TokenKind::PlusEq
+                        | TokenKind::PlusPlus
+                        | TokenKind::LParen
+                ) =>
+            {
+                let b_tok = self.advance();
+                if self.at(TokenKind::If) {
+                    self.advance();
+                    let cond = self.parse_expr(true)?;
+                    let cond_span = self.program.expr(cond).span;
+                    if !self.expect_line_end("`break if` guard") {
+                        return None;
+                    }
+                    let brk = self.program.alloc_stmt(Stmt {
+                        kind: StmtKind::Break,
+                        span: b_tok.span,
+                    });
+                    return Some(self.program.alloc_stmt(Stmt {
+                        kind: StmtKind::If {
+                            cond,
+                            then_body: vec![brk],
+                            else_body: None,
+                            inline: true,
+                        },
+                        span: b_tok.span.merge(cond_span),
+                    }));
+                }
+                if !self.expect_line_end("`break`") {
+                    return None;
+                }
+                Some(self.program.alloc_stmt(Stmt {
+                    kind: StmtKind::Break,
+                    span: b_tok.span,
+                }))
+            }
             TokenKind::Ident("exit")
                 if !matches!(
                     self.peek(1).kind,
@@ -447,6 +538,27 @@ impl<'a, 'src> Parser<'a, 'src> {
             TokenKind::Each => self.parse_each(),
             TokenKind::Skip => {
                 let t = self.advance();
+                if self.at(TokenKind::If) {
+                    self.advance();
+                    let cond = self.parse_expr(true)?;
+                    let cond_span = self.program.expr(cond).span;
+                    if !self.expect_line_end("`skip if` guard") {
+                        return None;
+                    }
+                    let skip_stmt = self.program.alloc_stmt(Stmt {
+                        kind: StmtKind::Skip,
+                        span: t.span,
+                    });
+                    return Some(self.program.alloc_stmt(Stmt {
+                        kind: StmtKind::If {
+                            cond,
+                            then_body: vec![skip_stmt],
+                            else_body: None,
+                            inline: true,
+                        },
+                        span: t.span.merge(cond_span),
+                    }));
+                }
                 if !self.expect_line_end("`skip`") {
                     return None;
                 }
@@ -467,13 +579,35 @@ impl<'a, 'src> Parser<'a, 'src> {
                 ));
                 None
             }
+            TokenKind::LBracket
+                if matches!(self.peek(1).kind, TokenKind::Ident(_))
+                    && self.peek(2).kind == TokenKind::RBracket
+                    && matches!(self.peek(3).kind, TokenKind::Ident("at")) =>
+            {
+                let var = match self.peek(1).kind {
+                    TokenKind::Ident(v) => v,
+                    _ => "list",
+                };
+                self.advance();
+                self.advance();
+                self.advance();
+                self.advance();
+                self.diags.push(Diagnostic::error(
+                    "P010",
+                    "List Indexing Requires `get` or Target Binding",
+                    "`[list] at <idx>` is an expression and cannot stand alone as a statement.",
+                    format!("Use `get [{var}][1] -> [val] or skip` (or `item: [{var}] at 1`)."),
+                    tok.span,
+                ));
+                None
+            }
             _ => {
                 self.advance();
                 self.diags.push(Diagnostic::error(
                     "P010",
                     "Unexpected Statement Start",
                     "Cannot start a statement with this token.",
-                    "Start statements with a variable declaration (`name: ...`), `ask`, `to number`, `calc`, `show`, `if`, `run`, or `stop`.",
+                    "Start statements with a variable declaration (`name: ...`), `ask`, `to number`, `calc`, `show`, `if`, `get`, `run`, or `stop`.",
                     tok.span,
                 ));
                 None
@@ -512,8 +646,14 @@ impl<'a, 'src> Parser<'a, 'src> {
             ));
             return None;
         }
+        let had_colon = self.at(TokenKind::Colon);
         self.advance();
 
+        let declared_ty = if had_colon {
+            self.try_parse_decl_type_eq()
+        } else {
+            None
+        };
         let value = self.parse_expr(true)?;
         let end_span = self.program.expr(value).span;
         if !self.expect_line_end("mutable declaration") {
@@ -524,6 +664,7 @@ impl<'a, 'src> Parser<'a, 'src> {
                 mutable: true,
                 name,
                 name_span: name_tok.span,
+                declared_ty,
                 value,
             },
             span: mut_tok.span.merge(end_span),
@@ -540,6 +681,7 @@ impl<'a, 'src> Parser<'a, 'src> {
         match next.kind {
             TokenKind::Colon => {
                 self.advance();
+                let declared_ty = self.try_parse_decl_type_eq();
                 let value = self.parse_expr(true)?;
                 let end_span = self.program.expr(value).span;
                 if !self.expect_line_end("declaration") {
@@ -550,6 +692,7 @@ impl<'a, 'src> Parser<'a, 'src> {
                         mutable: false,
                         name,
                         name_span: name_tok.span,
+                        declared_ty,
                         value,
                     },
                     span: name_tok.span.merge(end_span),
@@ -776,13 +919,34 @@ impl<'a, 'src> Parser<'a, 'src> {
             }));
         }
         let message = self.parse_expr(true)?;
-        let end_span = self.program.expr(message).span;
+        let msg_span = self.program.expr(message).span;
+        if self.at(TokenKind::If) {
+            self.advance();
+            let cond = self.parse_expr(true)?;
+            let cond_span = self.program.expr(cond).span;
+            if !self.expect_line_end("`stop ... if` guard") {
+                return None;
+            }
+            let stop_stmt = self.program.alloc_stmt(Stmt {
+                kind: StmtKind::Stop { message },
+                span: stop_tok.span.merge(msg_span),
+            });
+            return Some(self.program.alloc_stmt(Stmt {
+                kind: StmtKind::If {
+                    cond,
+                    then_body: vec![stop_stmt],
+                    else_body: None,
+                    inline: true,
+                },
+                span: stop_tok.span.merge(cond_span),
+            }));
+        }
         if !self.expect_line_end("`stop` statement") {
             return None;
         }
         Some(self.program.alloc_stmt(Stmt {
             kind: StmtKind::Stop { message },
-            span: stop_tok.span.merge(end_span),
+            span: stop_tok.span.merge(msg_span),
         }))
     }
 
@@ -959,6 +1123,41 @@ impl<'a, 'src> Parser<'a, 'src> {
         }
         self.advance();
 
+        if matches!(self.current().kind, TokenKind::Ident("file")) {
+            self.advance();
+            let path = self.parse_expr(false)?;
+            let guard = match self.parse_optional_guard()? {
+                Ok(g) => g,
+                Err(()) => return None,
+            };
+            if matches!(guard, Some(Guard::Block { .. })) {
+                let t = self.current();
+                self.diags.push(Diagnostic::error(
+                    "P008",
+                    "Invalid `or` Guard Clause on `each ... in file`",
+                    "`each <item> in file <path>` only supports `or stop \"...\"` or `or skip` before `:`.",
+                    "Write `each line in file [path] or stop \"Failed to open file\":`.",
+                    t.span,
+                ));
+                return None;
+            }
+            let body = self.parse_block("`each ... in file` loop")?;
+            let end_span = body
+                .last()
+                .map(|id| self.program.stmt(*id).span)
+                .unwrap_or_else(|| self.program.expr(path).span);
+            return Some(self.program.alloc_stmt(Stmt {
+                kind: StmtKind::EachFileLine {
+                    item,
+                    item_span: item_tok.span,
+                    path,
+                    guard,
+                    body,
+                },
+                span: each_tok.span.merge(end_span),
+            }));
+        }
+
         let (list, list_span) = self.expect_var_target("`each` list")?;
         let body = self.parse_block("`each` loop")?;
         let end_span = body
@@ -1076,13 +1275,43 @@ impl<'a, 'src> Parser<'a, 'src> {
     fn parse_env(&mut self) -> Option<StmtId> {
         let env_tok = self.advance();
         let name = self.parse_expr(false)?;
-        if !matches!(self.current().kind, TokenKind::Ident("into")) {
+        if self.at(TokenKind::Or) {
+            self.advance();
+            let default_val = self.parse_expr(false)?;
+            if !self.at_target_sep() {
+                let t = self.current();
+                self.diags.push(Diagnostic::error(
+                    "P035",
+                    "Expected `into` or `->` After Fallback in `env` Statement",
+                    "Environment variable default syntax is `env <name> or <default> -> [target]` (or `into [target]`).",
+                    "Write `env \"EDITOR\" or \"nvim\" -> [editor]`.",
+                    t.span,
+                ));
+                return None;
+            }
+            self.advance();
+            let (target, target_span) = self.expect_var_target("`env` target")?;
+            if !self.expect_line_end("`env` statement") {
+                return None;
+            }
+            return Some(self.program.alloc_stmt(Stmt {
+                kind: StmtKind::Env {
+                    name,
+                    target,
+                    target_span,
+                    default_val: Some(default_val),
+                    guard: None,
+                },
+                span: env_tok.span.merge(target_span),
+            }));
+        }
+        if !self.at_target_sep() {
             let t = self.current();
             self.diags.push(Diagnostic::error(
                 "P035",
-                "Expected `into` in `env` Statement",
-                "Environment variable syntax is `env <name> into [target] or ...`.",
-                "Write `env \"HOME\" into [home_dir] or stop \"HOME is unset\"`.",
+                "Expected `into` or `->` in `env` Statement",
+                "Environment variable syntax is `env <name> -> [target] or ...` (or `into [target]`).",
+                "Write `env \"HOME\" -> [home_dir] or stop \"HOME is unset\"`.",
                 t.span,
             ));
             return None;
@@ -1109,6 +1338,7 @@ impl<'a, 'src> Parser<'a, 'src> {
                 name,
                 target,
                 target_span,
+                default_val: None,
                 guard,
             },
             span: env_tok.span.merge(end_span),
@@ -1156,13 +1386,13 @@ impl<'a, 'src> Parser<'a, 'src> {
         self.advance();
 
         let path = self.parse_expr(false)?;
-        if !matches!(self.current().kind, TokenKind::Ident("into")) {
+        if !self.at_target_sep() {
             let t = self.current();
             self.diags.push(Diagnostic::error(
                 "P028",
-                "Expected `into` in `read` Statement",
-                "File read syntax is `read text|lines from <path> into [target] or ...`.",
-                "Add `into [variable]` after the file path.",
+                "Expected `into` or `->` in `read` Statement",
+                "File read syntax is `read text|lines from <path> -> [target] or ...` (or `into [target]`).",
+                "Add `-> [variable]` or `into [variable]` after the file path.",
                 t.span,
             ));
             return None;
@@ -1242,6 +1472,49 @@ impl<'a, 'src> Parser<'a, 'src> {
 
     fn parse_capture(&mut self) -> Option<StmtId> {
         let cap_tok = self.advance();
+        if matches!(self.current().kind, TokenKind::Ident("exec")) {
+            self.advance();
+            let args = self.parse_expr(false)?;
+            if !self.at_target_sep() {
+                let t = self.current();
+                self.diags.push(Diagnostic::error(
+                    "P031",
+                    "Expected `into` or `->` in `capture exec` Statement",
+                    "Capture exec syntax is `capture exec [\"cmd\", ...] -> [target] or ...` (or `into [target]`).",
+                    "Add `-> [variable]` or `into [variable]` after the argument list.",
+                    t.span,
+                ));
+                return None;
+            }
+            self.advance();
+
+            let (target, target_span) = self.expect_var_target("`capture exec` target")?;
+            let guard = match self.parse_optional_guard()? {
+                Ok(g) => g,
+                Err(()) => return None,
+            };
+            let end_span = match &guard {
+                Some(
+                    Guard::Stop { span, .. } | Guard::Skip { span } | Guard::Block { span, .. },
+                ) => *span,
+                None => target_span,
+            };
+            if !matches!(guard, Some(Guard::Block { .. }))
+                && !self.expect_line_end("`capture exec` statement")
+            {
+                return None;
+            }
+            return Some(self.program.alloc_stmt(Stmt {
+                kind: StmtKind::CaptureExec {
+                    args,
+                    target,
+                    target_span,
+                    guard,
+                },
+                span: cap_tok.span.merge(end_span),
+            }));
+        }
+
         let mode = self.expect_read_mode("capture")?;
         if !matches!(self.current().kind, TokenKind::Ident("from")) {
             let t = self.current();
@@ -1257,13 +1530,13 @@ impl<'a, 'src> Parser<'a, 'src> {
         self.advance();
 
         let command = self.parse_expr(false)?;
-        if !matches!(self.current().kind, TokenKind::Ident("into")) {
+        if !self.at_target_sep() {
             let t = self.current();
             self.diags.push(Diagnostic::error(
                 "P031",
-                "Expected `into` in `capture` Statement",
-                "Capture syntax is `capture text|lines from <cmd> into [target] or ...`.",
-                "Add `into [variable]` after the command.",
+                "Expected `into` or `->` in `capture` Statement",
+                "Capture syntax is `capture text|lines from <cmd> -> [target] or ...` (or `into [target]`).",
+                "Add `-> [variable]` or `into [variable]` after the command.",
                 t.span,
             ));
             return None;
@@ -1301,13 +1574,43 @@ impl<'a, 'src> Parser<'a, 'src> {
     fn parse_arg(&mut self) -> Option<StmtId> {
         let arg_tok = self.advance();
         let index = self.parse_expr(false)?;
-        if !matches!(self.current().kind, TokenKind::Ident("into")) {
+        if self.at(TokenKind::Or) {
+            self.advance();
+            let default_val = self.parse_expr(false)?;
+            if !self.at_target_sep() {
+                let t = self.current();
+                self.diags.push(Diagnostic::error(
+                    "P032",
+                    "Expected `into` or `->` After Fallback in `arg` Statement",
+                    "CLI argument default syntax is `arg <index> or <default> -> [target]` (or `into [target]`).",
+                    "Write `arg 1 or \"default\" -> [mode]`.",
+                    t.span,
+                ));
+                return None;
+            }
+            self.advance();
+            let (target, target_span) = self.expect_var_target("`arg` target")?;
+            if !self.expect_line_end("`arg` statement") {
+                return None;
+            }
+            return Some(self.program.alloc_stmt(Stmt {
+                kind: StmtKind::Arg {
+                    index,
+                    target,
+                    target_span,
+                    default_val: Some(default_val),
+                    guard: None,
+                },
+                span: arg_tok.span.merge(target_span),
+            }));
+        }
+        if !self.at_target_sep() {
             let t = self.current();
             self.diags.push(Diagnostic::error(
                 "P032",
-                "Expected `into` in `arg` Statement",
-                "CLI argument syntax is `arg <index> into [target] or ...`.",
-                "Write `arg 1 into [input] or stop \"Usage: ...\"`.",
+                "Expected `into` or `->` in `arg` Statement",
+                "CLI argument syntax is `arg <index> -> [target] or ...` or `arg <index> or <default> -> [target]`.",
+                "Write `arg 1 -> [input] or stop \"Usage: ...\"`.",
                 t.span,
             ));
             return None;
@@ -1334,6 +1637,7 @@ impl<'a, 'src> Parser<'a, 'src> {
                 index,
                 target,
                 target_span,
+                default_val: None,
                 guard,
             },
             span: arg_tok.span.merge(end_span),
@@ -1398,14 +1702,46 @@ impl<'a, 'src> Parser<'a, 'src> {
 
     fn parse_map_get(&mut self) -> Option<StmtId> {
         let get_tok = self.advance();
-        let (map, map_span) = self.expect_var_target("`get` source map")?;
+        if matches!(
+            self.current().kind,
+            TokenKind::Number(_) | TokenKind::Str(_)
+        ) && matches!(self.peek(1).kind, TokenKind::Ident("from"))
+        {
+            let bad_tok = self.advance();
+            self.advance(); // `from`
+            let sample_src = if let TokenKind::LBracket = self.current().kind {
+                if let TokenKind::Ident(v) = self.peek(1).kind {
+                    v
+                } else {
+                    "cols"
+                }
+            } else if let TokenKind::Ident(v) = self.current().kind {
+                v
+            } else {
+                "cols"
+            };
+            let idx_ex = match bad_tok.kind {
+                TokenKind::Number(n) => n.to_string(),
+                TokenKind::Str(s) => format!("\"{s}\""),
+                _ => "1".to_string(),
+            };
+            self.diags.push(Diagnostic::error(
+                "P037",
+                "Expected Source Container Before Key/Index in `get`",
+                "Chant places the container before the key/index (`get [container][key]`), not `get <key> from <container>`.",
+                format!("Write `get [{sample_src}][{idx_ex}] -> [val] or skip`."),
+                get_tok.span.merge(bad_tok.span),
+            ));
+            return None;
+        }
+        let (map, map_span) = self.expect_var_target("`get` source map or list")?;
         if !self.at(TokenKind::LBracket) {
             let t = self.current();
             self.diags.push(Diagnostic::error(
                 "P037",
-                "Expected `[key]` After Map Name",
-                "Map lookup syntax is `get <map>[\"key\"] or <default> into [target]` or `get <map>[\"key\"] into [target] or <guard>`.",
-                format!("Write `get {map}[\"key\"] or 0 into [val]`."),
+                "Expected `[key]` or `[index]` After Variable Name",
+                "Lookup syntax is `get <map>[\"key\"] or <default> -> [target]` or `get <list>[idx] -> [target] or <guard>`.",
+                format!("Write `get [{map}][1] -> [val] or skip`."),
                 t.span,
             ));
             return None;
@@ -1428,13 +1764,13 @@ impl<'a, 'src> Parser<'a, 'src> {
         if self.at(TokenKind::Or) {
             self.advance();
             let default_val = self.parse_expr(false)?;
-            if !matches!(self.current().kind, TokenKind::Ident("into")) {
+            if !self.at_target_sep() {
                 let t = self.current();
                 self.diags.push(Diagnostic::error(
                     "P039",
-                    "Expected `into` After Default Value in `get`",
-                    "Map default lookup syntax is `get <map>[<key>] or <default> into [target]`.",
-                    "Add `into [variable]` after the default value.",
+                    "Expected `into` or `->` After Default Value in `get`",
+                    "Lookup default syntax is `get <container>[<key>] or <default> -> [target]` (or `into [target]`).",
+                    "Add `-> [variable]` or `into [variable]` after the default value.",
                     t.span,
                 ));
                 return None;
@@ -1458,13 +1794,13 @@ impl<'a, 'src> Parser<'a, 'src> {
             }));
         }
 
-        if !matches!(self.current().kind, TokenKind::Ident("into")) {
+        if !self.at_target_sep() {
             let t = self.current();
             self.diags.push(Diagnostic::error(
                 "P039",
-                "Expected `or <default>` or `into [target]` in `get`",
-                "Map lookup syntax is `get <map>[<key>] or <default> into [target]` or `get <map>[<key>] into [target] or <guard>`.",
-                "Provide a default fallback or an `into [target] or stop/skip` clause.",
+                "Expected `or <default>`, `->`, or `into [target]` in `get`",
+                "Lookup syntax is `get <container>[<key>] or <default> -> [target]` or `get <container>[<key>] -> [target] or <guard>`.",
+                "Provide a default fallback or `-> [target] or stop/skip`.",
                 t.span,
             ));
             return None;
@@ -1496,6 +1832,112 @@ impl<'a, 'src> Parser<'a, 'src> {
                 guard,
             },
             span: get_tok.span.merge(end_span),
+        }))
+    }
+
+    fn parse_split_stmt(&mut self) -> Option<StmtId> {
+        let split_tok = self.advance();
+        let text = self.parse_additive()?;
+        if !matches!(self.current().kind, TokenKind::Ident("by")) {
+            self.diags.push(Diagnostic::error(
+                "P033",
+                "Expected `by` in `split` Statement",
+                "Expected `by` followed by a delimiter after the text to split.",
+                "Write `split [text] by \"\\t\" into [c0, c1] or skip`.",
+                self.current().span,
+            ));
+            return None;
+        }
+        self.advance();
+        let sep = self.parse_additive()?;
+
+        if !self.at_target_sep() {
+            self.diags.push(Diagnostic::error(
+                "P047",
+                "Expected `into` or `->` in `split` Statement",
+                "Destructuring `split` statement syntax is `split <text> by <sep> -> [v0, v1, ...] or <guard>` (or `into [...]`).",
+                "Write `split [line] by \"\\t\" -> [c0, c1] or skip`, or assign a list with `cols: split [line] by \"\\t\"`.",
+                self.current().span,
+            ));
+            return None;
+        }
+        self.advance();
+
+        if !self.at(TokenKind::LBracket) {
+            let t = self.current();
+            self.diags.push(Diagnostic::error(
+                "P047",
+                "Expected `[var1, var2, ...]` After `into` in `split`",
+                "Destructuring `split` requires a bracketed list of target variables.",
+                "Write `into [c0, c1, c2]`.",
+                t.span,
+            ));
+            return None;
+        }
+        self.advance();
+
+        let mut targets = Vec::new();
+        loop {
+            let tok = self.current();
+            let TokenKind::Ident(name) = tok.kind else {
+                self.diags.push(Diagnostic::error(
+                    "P003",
+                    "Expected Variable Name in `split` Target List",
+                    "Expected an identifier inside `into [...]`.",
+                    "Provide comma-separated variable names like `into [c0, c1, c2]`.",
+                    tok.span,
+                ));
+                return None;
+            };
+            self.advance();
+            targets.push((name, tok.span));
+            if self.at(TokenKind::Comma) {
+                self.advance();
+                if self.at(TokenKind::RBracket) {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+
+        if !self.at(TokenKind::RBracket) {
+            let t = self.current();
+            self.diags.push(Diagnostic::error(
+                "P004",
+                "Unclosed Target List in `split`",
+                "Expected closing `]` after destructuring variable list.",
+                "Add `]` after the last target variable.",
+                t.span,
+            ));
+            return None;
+        }
+        let close_tok = self.advance();
+
+        let guard = match self.parse_optional_guard()? {
+            Ok(g) => g,
+            Err(()) => return None,
+        };
+        let end_span = match &guard {
+            Some(Guard::Stop { span, .. } | Guard::Skip { span } | Guard::Block { span, .. }) => {
+                *span
+            }
+            None => close_tok.span,
+        };
+        if !matches!(guard, Some(Guard::Block { .. }))
+            && !self.expect_line_end("`split` statement")
+        {
+            return None;
+        }
+
+        Some(self.program.alloc_stmt(Stmt {
+            kind: StmtKind::SplitDestruct {
+                text,
+                sep,
+                targets,
+                guard,
+            },
+            span: split_tok.span.merge(end_span),
         }))
     }
 
@@ -1536,13 +1978,13 @@ impl<'a, 'src> Parser<'a, 'src> {
         self.advance();
 
         let source = self.parse_expr(false)?;
-        if !matches!(self.current().kind, TokenKind::Ident("into")) {
+        if !self.at_target_sep() {
             let t = self.current();
             self.diags.push(Diagnostic::error(
                 "P043",
-                "Expected `into` in `extract` Statement",
-                "Extract syntax is `extract \"<template>\" from <text> into [map] or ...`.",
-                "Add `into [fields]` after the source text expression.",
+                "Expected `into` or `->` in `extract` Statement",
+                "Extract syntax is `extract \"<template>\" from <text> -> [map] or ...` (or `into [map]`).",
+                "Add `-> [fields]` or `into [fields]` after the source text expression.",
                 t.span,
             ));
             return None;
@@ -1581,24 +2023,53 @@ impl<'a, 'src> Parser<'a, 'src> {
         }))
     }
 
-    fn parse_type_annotation(&mut self) -> Option<(Type, Span)> {
+    fn try_parse_decl_type_eq(&mut self) -> Option<(TypeSpec<'src>, Span)> {
+        let is_type_kw = matches!(self.current().kind, TokenKind::NumberKw)
+            || matches!(
+                self.current().kind,
+                TokenKind::Ident(s)
+                    if matches!(s, "TEXT" | "NUMBER" | "FLAG" | "LIST" | "MAP")
+            )
+            || (matches!(self.current().kind, TokenKind::Ident(_))
+                && self.peek(1).kind == TokenKind::Eq);
+        if !is_type_kw {
+            return None;
+        }
+        let saved_pos = self.pos;
+        let saved_diags = self.diags.len();
+        if let Some((ty, span)) = self.parse_type_annotation() {
+            if self.at(TokenKind::Eq) {
+                self.advance();
+                return Some((ty, span));
+            }
+        }
+        self.pos = saved_pos;
+        self.diags.truncate(saved_diags);
+        None
+    }
+
+    fn parse_type_annotation(&mut self) -> Option<(TypeSpec<'src>, Span)> {
         let tok = self.current();
         match tok.kind {
             TokenKind::NumberKw => {
                 self.advance();
-                Some((Type::Number, tok.span))
+                Some((TypeSpec::Known(Type::Number), tok.span))
             }
             TokenKind::Ident(s) if s.eq_ignore_ascii_case("NUMBER") => {
                 self.advance();
-                Some((Type::Number, tok.span))
+                Some((TypeSpec::Known(Type::Number), tok.span))
             }
             TokenKind::Ident(s) if s.eq_ignore_ascii_case("TEXT") => {
                 self.advance();
-                Some((Type::Text, tok.span))
+                Some((TypeSpec::Known(Type::Text), tok.span))
+            }
+            TokenKind::Ident(s) if s.eq_ignore_ascii_case("SLICE") => {
+                self.advance();
+                Some((TypeSpec::Known(Type::Slice), tok.span))
             }
             TokenKind::Ident(s) if s.eq_ignore_ascii_case("FLAG") => {
                 self.advance();
-                Some((Type::Flag, tok.span))
+                Some((TypeSpec::Known(Type::Flag), tok.span))
             }
             TokenKind::Ident(s) if s.eq_ignore_ascii_case("LIST") => {
                 self.advance();
@@ -1634,9 +2105,12 @@ impl<'a, 'src> Parser<'a, 'src> {
                         return None;
                     }
                     let close_tok = self.advance();
-                    Some((Type::List(Some(elem)), tok.span.merge(close_tok.span)))
+                    Some((
+                        TypeSpec::Known(Type::List(Some(elem))),
+                        tok.span.merge(close_tok.span),
+                    ))
                 } else {
-                    Some((Type::List(None), tok.span))
+                    Some((TypeSpec::Known(Type::List(None)), tok.span))
                 }
             }
             TokenKind::Ident(s) if s.eq_ignore_ascii_case("MAP") => {
@@ -1705,14 +2179,18 @@ impl<'a, 'src> Parser<'a, 'src> {
                     return None;
                 }
                 let close_tok = self.advance();
-                Some((map_ty, tok.span.merge(close_tok.span)))
+                Some((TypeSpec::Known(map_ty), tok.span.merge(close_tok.span)))
+            }
+            TokenKind::Ident(name) => {
+                self.advance();
+                Some((TypeSpec::Named(name), tok.span))
             }
             _ => {
                 self.diags.push(Diagnostic::error(
                     "P042",
                     "Expected Chant Type Annotation",
-                    "Expected a valid Chant type (`TEXT`, `NUMBER`, `FLAG`, `LIST<...>`, or `MAP<TEXT, ...>`).",
-                    "Use `TEXT`, `NUMBER`, `FLAG`, `LIST<TEXT>`, or `MAP<TEXT, NUMBER>`.",
+                    "Expected a valid Chant type (`TEXT`, `NUMBER`, `FLAG`, `LIST<...>`, `MAP<TEXT, ...>`, or an enum name).",
+                    "Use `TEXT`, `NUMBER`, `FLAG`, `LIST<TEXT>`, `MAP<TEXT, NUMBER>`, or an enum name.",
                     tok.span,
                 ));
                 None
@@ -1931,6 +2409,366 @@ impl<'a, 'src> Parser<'a, 'src> {
         }))
     }
 
+    fn parse_test(&mut self) -> Option<StmtId> {
+        let test_tok = self.advance();
+        let name_tok = self.current();
+        let TokenKind::Str(name) = name_tok.kind else {
+            self.diags.push(Diagnostic::error(
+                "P049",
+                "Expected Test Name String After `test`",
+                "Test blocks require a quoted name: `test \"description\":`.",
+                "Write `test \"computes expected score\":`.",
+                name_tok.span,
+            ));
+            return None;
+        };
+        self.advance();
+        let body = self.parse_block("`test` block")?;
+        let end_span = body
+            .last()
+            .map(|id| self.program.stmt(*id).span)
+            .unwrap_or(name_tok.span);
+        Some(self.program.alloc_stmt(Stmt {
+            kind: StmtKind::Test {
+                name,
+                name_span: name_tok.span,
+                body,
+            },
+            span: test_tok.span.merge(end_span),
+        }))
+    }
+
+    fn parse_enum(&mut self) -> Option<StmtId> {
+        let enum_tok = self.advance();
+        let name_tok = self.current();
+        let TokenKind::Ident(name) = name_tok.kind else {
+            self.diags.push(Diagnostic::error(
+                "P050",
+                "Expected Enum Name After `enum`",
+                "Enum definitions require a type name: `enum Status:`.",
+                "Write `enum Status:` followed by indented variant names.",
+                name_tok.span,
+            ));
+            return None;
+        };
+        self.advance();
+        if !self.at(TokenKind::Colon) {
+            let t = self.current();
+            self.diags.push(Diagnostic::error(
+                "P050",
+                "Expected `:` After Enum Name",
+                format!("Expected `:` at the end of `enum {name}` header."),
+                format!("Write `enum {name}:` followed by indented variants."),
+                t.span,
+            ));
+            return None;
+        }
+        self.advance();
+        if !self.expect_line_end("`enum` header") {
+            return None;
+        }
+        self.skip_newlines();
+        if !self.at(TokenKind::Indent) {
+            let t = self.current();
+            self.diags.push(Diagnostic::error(
+                "P050",
+                "Expected Indented Variants in `enum`",
+                format!("Expected indented variant names inside `enum {name}`."),
+                "Indent each enum variant by 4 spaces.",
+                t.span,
+            ));
+            return None;
+        }
+        self.advance();
+        let mut variants = Vec::new();
+        self.skip_newlines();
+        while !self.at(TokenKind::Dedent) && !self.at(TokenKind::Eof) {
+            let v_tok = self.current();
+            let TokenKind::Ident(v_name) = v_tok.kind else {
+                self.diags.push(Diagnostic::error(
+                    "P050",
+                    "Invalid Enum Variant Name",
+                    "Each line inside an `enum` block must be a valid variant identifier.",
+                    "Write one uppercase variant name per line, e.g., `IDLE`.",
+                    v_tok.span,
+                ));
+                self.recover_line();
+                self.skip_newlines();
+                continue;
+            };
+            self.advance();
+            if !self.expect_line_end("`enum` variant") {
+                self.recover_line();
+                self.skip_newlines();
+                continue;
+            }
+            variants.push((v_name, v_tok.span));
+            self.skip_newlines();
+        }
+        if self.at(TokenKind::Dedent) {
+            self.advance();
+        }
+        if variants.is_empty() {
+            self.diags.push(Diagnostic::error(
+                "P050",
+                "Empty Enum Definition",
+                format!("Enum `{name}` must declare at least one variant."),
+                "Add at least one indented variant name inside the `enum` block.",
+                name_tok.span,
+            ));
+            return None;
+        }
+        let end_span = variants.last().map(|&(_, sp)| sp).unwrap_or(name_tok.span);
+        Some(self.program.alloc_stmt(Stmt {
+            kind: StmtKind::Enum {
+                name,
+                name_span: name_tok.span,
+                variants,
+            },
+            span: enum_tok.span.merge(end_span),
+        }))
+    }
+
+    fn parse_match(&mut self) -> Option<StmtId> {
+        let match_tok = self.advance();
+        let target = self.parse_expr(true)?;
+        if !self.at(TokenKind::Colon) {
+            let t = self.current();
+            self.diags.push(Diagnostic::error(
+                "P051",
+                "Expected `:` After `match` Expression",
+                "Expected `:` at the end of the `match` header.",
+                "Write `match [value]:` followed by indented `pattern -> statement` arms.",
+                t.span,
+            ));
+            return None;
+        }
+        self.advance();
+        if !self.expect_line_end("`match` header") {
+            return None;
+        }
+        self.skip_newlines();
+        if !self.at(TokenKind::Indent) {
+            let t = self.current();
+            self.diags.push(Diagnostic::error(
+                "P051",
+                "Expected Indented Arms in `match`",
+                "Expected indented `pattern -> action` arms inside `match`.",
+                "Indent each match arm by 4 spaces.",
+                t.span,
+            ));
+            return None;
+        }
+        self.advance();
+        let mut arms = Vec::new();
+        self.skip_newlines();
+        while !self.at(TokenKind::Dedent) && !self.at(TokenKind::Eof) {
+            let pat_tok = self.current();
+            let pattern = match pat_tok.kind {
+                TokenKind::Ident("_") => {
+                    self.advance();
+                    MatchPattern::Wildcard(pat_tok.span)
+                }
+                TokenKind::Ident(enum_name) if self.peek(1).kind == TokenKind::Dot => {
+                    self.advance(); // enum_name
+                    self.advance(); // `.`
+                    let v_tok = self.current();
+                    let TokenKind::Ident(variant_name) = v_tok.kind else {
+                        self.diags.push(Diagnostic::error(
+                            "P051",
+                            "Expected Variant Name After `.`",
+                            format!("Expected variant name after `{enum_name}.` in match pattern."),
+                            format!("Write `{enum_name}.VARIANT -> ...`."),
+                            v_tok.span,
+                        ));
+                        self.recover_line();
+                        self.skip_newlines();
+                        continue;
+                    };
+                    self.advance();
+                    MatchPattern::EnumVariant {
+                        enum_name,
+                        enum_span: pat_tok.span,
+                        variant_name,
+                        variant_span: v_tok.span,
+                    }
+                }
+                TokenKind::Number(raw) => {
+                    self.advance();
+                    let Ok(value) = raw.parse::<f64>() else {
+                        self.diags.push(Diagnostic::error(
+                            "P051",
+                            "Invalid Numeric Match Pattern",
+                            format!("Could not parse `{raw}` as a number pattern."),
+                            "Use a numeric literal like `0 -> ...`.",
+                            pat_tok.span,
+                        ));
+                        self.recover_line();
+                        self.skip_newlines();
+                        continue;
+                    };
+                    MatchPattern::Num {
+                        value,
+                        span: pat_tok.span,
+                    }
+                }
+                TokenKind::Minus if matches!(self.peek(1).kind, TokenKind::Number(_)) => {
+                    self.advance();
+                    let n_tok = self.current();
+                    let TokenKind::Number(raw) = n_tok.kind else {
+                        unreachable!();
+                    };
+                    self.advance();
+                    let Ok(value) = raw.parse::<f64>() else {
+                        self.diags.push(Diagnostic::error(
+                            "P051",
+                            "Invalid Numeric Match Pattern",
+                            format!("Could not parse `-{raw}` as a number pattern."),
+                            "Use a numeric literal like `-1 -> ...`.",
+                            pat_tok.span.merge(n_tok.span),
+                        ));
+                        self.recover_line();
+                        self.skip_newlines();
+                        continue;
+                    };
+                    MatchPattern::Num {
+                        value: -value,
+                        span: pat_tok.span.merge(n_tok.span),
+                    }
+                }
+                TokenKind::Str(raw) => {
+                    self.advance();
+                    match parse_interpolation(raw, pat_tok.span) {
+                        Ok(parts)
+                            if parts
+                                .iter()
+                                .all(|p| matches!(p, InterpPart::Lit(_))) =>
+                        {
+                            MatchPattern::Text {
+                                value: raw,
+                                span: pat_tok.span,
+                            }
+                        }
+                        Ok(_) => {
+                            self.diags.push(Diagnostic::error(
+                                "P051",
+                                "Dynamic Interpolation Not Allowed in Match Pattern",
+                                "String patterns in `match` must be constant literals without `[var]` interpolation.",
+                                "Use a constant string literal like `\"ok\" -> ...`.",
+                                pat_tok.span,
+                            ));
+                            self.recover_line();
+                            self.skip_newlines();
+                            continue;
+                        }
+                        Err(diag) => {
+                            self.diags.push(diag);
+                            self.recover_line();
+                            self.skip_newlines();
+                            continue;
+                        }
+                    }
+                }
+                _ => {
+                    self.diags.push(Diagnostic::error(
+                        "P051",
+                        "Invalid `match` Pattern",
+                        "Expected `Enum.VARIANT`, a number literal, a string literal, or `_`.",
+                        "Write e.g. `Status.IDLE -> show \"idle\"` or `_ -> show \"other\"`.",
+                        pat_tok.span,
+                    ));
+                    self.recover_line();
+                    self.skip_newlines();
+                    continue;
+                }
+            };
+
+            if !self.at(TokenKind::Arrow) {
+                let t = self.current();
+                self.diags.push(Diagnostic::error(
+                    "P051",
+                    "Expected `->` After `match` Pattern",
+                    "Each `match` arm separates its pattern from its action using `->`.",
+                    "Write `pattern -> statement` or `pattern ->:` for a multi-line block.",
+                    t.span,
+                ));
+                self.recover_line();
+                self.skip_newlines();
+                continue;
+            }
+            self.advance();
+
+            let arm_body = if self.at(TokenKind::Colon) {
+                let Some(b) = self.parse_block("`match` arm") else {
+                    self.skip_newlines();
+                    continue;
+                };
+                b
+            } else {
+                let Some(single) = self.parse_stmt() else {
+                    self.recover_line();
+                    self.skip_newlines();
+                    continue;
+                };
+                vec![single]
+            };
+
+            let arm_start = match &pattern {
+                MatchPattern::EnumVariant { enum_span, .. } => *enum_span,
+                MatchPattern::Num { span, .. }
+                | MatchPattern::Text { span, .. }
+                | MatchPattern::Wildcard(span) => *span,
+            };
+            let arm_end = arm_body
+                .last()
+                .map(|id| self.program.stmt(*id).span)
+                .unwrap_or(arm_start);
+            arms.push(MatchArm {
+                pattern,
+                body: arm_body,
+                span: arm_start.merge(arm_end),
+            });
+            self.skip_newlines();
+        }
+        if self.at(TokenKind::Dedent) {
+            self.advance();
+        }
+        if arms.is_empty() {
+            self.diags.push(Diagnostic::error(
+                "P051",
+                "Empty `match` Statement",
+                "`match` requires at least one pattern arm.",
+                "Add indented `pattern -> action` arms inside `match`.",
+                match_tok.span,
+            ));
+            return None;
+        }
+        let end_span = arms
+            .last()
+            .map(|a| a.span)
+            .unwrap_or(self.program.expr(target).span);
+        Some(self.program.alloc_stmt(Stmt {
+            kind: StmtKind::Match { target, arms },
+            span: match_tok.span.merge(end_span),
+        }))
+    }
+
+    fn parse_assert(&mut self) -> Option<StmtId> {
+        let assert_tok = self.advance();
+        let cond = self.parse_expr(true)?;
+        let cond_span = self.program.expr(cond).span;
+        if !self.expect_line_end("`assert` statement") {
+            return None;
+        }
+        Some(self.program.alloc_stmt(Stmt {
+            kind: StmtKind::Assert {
+                cond,
+                line: assert_tok.span.line,
+            },
+            span: assert_tok.span.merge(cond_span),
+        }))
+    }
+
     fn parse_return(&mut self) -> Option<StmtId> {
         let ret_tok = self.advance();
         if self.at(TokenKind::Newline) || self.at(TokenKind::Dedent) || self.at(TokenKind::Eof) {
@@ -2143,6 +2981,7 @@ impl<'a, 'src> Parser<'a, 'src> {
                 TokenKind::Ge => BinOp::Ge,
                 TokenKind::Ident("has") => BinOp::Has,
                 TokenKind::Ident("contains") => BinOp::Contains,
+                TokenKind::Ident("matches") => BinOp::Matches,
                 TokenKind::Ident("starts")
                     if matches!(self.peek(1).kind, TokenKind::Ident("with")) =>
                 {
@@ -2154,6 +2993,114 @@ impl<'a, 'src> Parser<'a, 'src> {
                 {
                     self.advance();
                     BinOp::EndsWith
+                }
+                TokenKind::Ident("does")
+                    if self.peek(1).kind == TokenKind::Not
+                        && matches!(self.peek(2).kind, TokenKind::Ident("start"))
+                        && matches!(self.peek(3).kind, TokenKind::Ident("with")) =>
+                {
+                    self.advance();
+                    self.advance();
+                    self.advance();
+                    self.advance();
+                    let rhs = self.parse_additive()?;
+                    let span = self.program.expr(lhs).span.merge(self.program.expr(rhs).span);
+                    let inner = self.program.alloc_expr(Expr {
+                        kind: ExprKind::Binary {
+                            op: BinOp::StartsWith,
+                            lhs,
+                            rhs,
+                        },
+                        span,
+                    });
+                    lhs = self.program.alloc_expr(Expr {
+                        kind: ExprKind::Unary {
+                            op: UnaryOp::Not,
+                            expr: inner,
+                        },
+                        span,
+                    });
+                    continue;
+                }
+                TokenKind::Ident("does")
+                    if self.peek(1).kind == TokenKind::Not
+                        && matches!(self.peek(2).kind, TokenKind::Ident("end"))
+                        && matches!(self.peek(3).kind, TokenKind::Ident("with")) =>
+                {
+                    self.advance();
+                    self.advance();
+                    self.advance();
+                    self.advance();
+                    let rhs = self.parse_additive()?;
+                    let span = self.program.expr(lhs).span.merge(self.program.expr(rhs).span);
+                    let inner = self.program.alloc_expr(Expr {
+                        kind: ExprKind::Binary {
+                            op: BinOp::EndsWith,
+                            lhs,
+                            rhs,
+                        },
+                        span,
+                    });
+                    lhs = self.program.alloc_expr(Expr {
+                        kind: ExprKind::Unary {
+                            op: UnaryOp::Not,
+                            expr: inner,
+                        },
+                        span,
+                    });
+                    continue;
+                }
+                TokenKind::Ident("does")
+                    if self.peek(1).kind == TokenKind::Not
+                        && matches!(self.peek(2).kind, TokenKind::Ident("contain")) =>
+                {
+                    self.advance();
+                    self.advance();
+                    self.advance();
+                    let rhs = self.parse_additive()?;
+                    let span = self.program.expr(lhs).span.merge(self.program.expr(rhs).span);
+                    let inner = self.program.alloc_expr(Expr {
+                        kind: ExprKind::Binary {
+                            op: BinOp::Contains,
+                            lhs,
+                            rhs,
+                        },
+                        span,
+                    });
+                    lhs = self.program.alloc_expr(Expr {
+                        kind: ExprKind::Unary {
+                            op: UnaryOp::Not,
+                            expr: inner,
+                        },
+                        span,
+                    });
+                    continue;
+                }
+                TokenKind::Ident("does")
+                    if self.peek(1).kind == TokenKind::Not
+                        && matches!(self.peek(2).kind, TokenKind::Ident("match")) =>
+                {
+                    self.advance();
+                    self.advance();
+                    self.advance();
+                    let rhs = self.parse_additive()?;
+                    let span = self.program.expr(lhs).span.merge(self.program.expr(rhs).span);
+                    let inner = self.program.alloc_expr(Expr {
+                        kind: ExprKind::Binary {
+                            op: BinOp::Matches,
+                            lhs,
+                            rhs,
+                        },
+                        span,
+                    });
+                    lhs = self.program.alloc_expr(Expr {
+                        kind: ExprKind::Unary {
+                            op: UnaryOp::Not,
+                            expr: inner,
+                        },
+                        span,
+                    });
+                    continue;
                 }
                 TokenKind::Is => {
                     self.advance();
@@ -2246,7 +3193,7 @@ impl<'a, 'src> Parser<'a, 'src> {
     }
 
     fn parse_multiplicative(&mut self) -> Option<ExprId> {
-        let mut lhs = self.parse_unary()?;
+        let mut lhs = self.parse_pipe()?;
         loop {
             let op = match self.current().kind {
                 TokenKind::Star => BinOp::Mul,
@@ -2255,7 +3202,7 @@ impl<'a, 'src> Parser<'a, 'src> {
                 _ => break,
             };
             self.advance();
-            let rhs = self.parse_unary()?;
+            let rhs = self.parse_pipe()?;
             let span = self.program.expr(lhs).span.merge(self.program.expr(rhs).span);
             lhs = self.program.alloc_expr(Expr {
                 kind: ExprKind::Binary { op, lhs, rhs },
@@ -2263,6 +3210,36 @@ impl<'a, 'src> Parser<'a, 'src> {
             });
         }
         Some(lhs)
+    }
+
+    fn parse_pipe(&mut self) -> Option<ExprId> {
+        let mut current = self.parse_unary()?;
+        while self.at(TokenKind::Pipe) {
+            self.advance();
+            let fn_tok = self.current();
+            let op = match fn_tok.kind {
+                TokenKind::Ident("trim") => UnaryOp::Trim,
+                TokenKind::Ident("lower") => UnaryOp::Lower,
+                TokenKind::Ident("upper") => UnaryOp::Upper,
+                _ => {
+                    self.diags.push(Diagnostic::error(
+                        "P048",
+                        "Invalid Pipe Transform",
+                        "Pipe operator `|>` only supports pure side-effect-free text transforms: `trim`, `lower`, and `upper`.",
+                        "Write e.g. `trim [line] |> lower` or `[line] |> trim |> upper`.",
+                        fn_tok.span,
+                    ));
+                    return None;
+                }
+            };
+            self.advance();
+            let span = self.program.expr(current).span.merge(fn_tok.span);
+            current = self.program.alloc_expr(Expr {
+                kind: ExprKind::Unary { op, expr: current },
+                span,
+            });
+        }
+        Some(current)
     }
 
     fn parse_unary(&mut self) -> Option<ExprId> {
@@ -2299,6 +3276,30 @@ impl<'a, 'src> Parser<'a, 'src> {
                 Some(self.program.alloc_expr(Expr {
                     kind: ExprKind::Unary {
                         op: UnaryOp::Trim,
+                        expr: inner,
+                    },
+                    span,
+                }))
+            }
+            TokenKind::Ident("lower") => {
+                self.advance();
+                let inner = self.parse_unary()?;
+                let span = tok.span.merge(self.program.expr(inner).span);
+                Some(self.program.alloc_expr(Expr {
+                    kind: ExprKind::Unary {
+                        op: UnaryOp::Lower,
+                        expr: inner,
+                    },
+                    span,
+                }))
+            }
+            TokenKind::Ident("upper") => {
+                self.advance();
+                let inner = self.parse_unary()?;
+                let span = tok.span.merge(self.program.expr(inner).span);
+                Some(self.program.alloc_expr(Expr {
+                    kind: ExprKind::Unary {
+                        op: UnaryOp::Upper,
                         expr: inner,
                     },
                     span,
@@ -2636,12 +3637,14 @@ impl<'a, 'src> Parser<'a, 'src> {
                     span,
                 }))
             }
-            TokenKind::Ident("do") if token_as_task_name(self.peek(1).kind).is_some() => {
-                let do_tok = self.advance();
+            TokenKind::Ident("do" | "call")
+                if token_as_task_name(self.peek(1).kind).is_some() =>
+            {
+                let kw_tok = self.advance();
                 let name = token_as_task_name(self.current().kind).unwrap();
                 let name_tok = self.advance();
                 let (args, end_span) = if self.at(TokenKind::LParen) {
-                    self.parse_arg_list("`do` call")?
+                    self.parse_arg_list("task call")?
                 } else {
                     (Vec::new(), name_tok.span)
                 };
@@ -2651,7 +3654,7 @@ impl<'a, 'src> Parser<'a, 'src> {
                         name_span: name_tok.span,
                         args,
                     },
-                    span: do_tok.span.merge(end_span),
+                    span: kw_tok.span.merge(end_span),
                 }))
             }
             kind if token_as_task_name(kind).is_some()
@@ -2667,6 +3670,31 @@ impl<'a, 'src> Parser<'a, 'src> {
                         args,
                     },
                     span: name_tok.span.merge(close_span),
+                }))
+            }
+            TokenKind::Ident(enum_name) if self.peek(1).kind == TokenKind::Dot => {
+                let e_tok = self.advance();
+                self.advance(); // `.`
+                let v_tok = self.current();
+                let TokenKind::Ident(variant_name) = v_tok.kind else {
+                    self.diags.push(Diagnostic::error(
+                        "P050",
+                        "Expected Variant Name After `.`",
+                        format!("Expected variant name after `{enum_name}.`."),
+                        format!("Write `{enum_name}.VARIANT`."),
+                        v_tok.span,
+                    ));
+                    return None;
+                };
+                self.advance();
+                Some(self.program.alloc_expr(Expr {
+                    kind: ExprKind::EnumVariant {
+                        enum_name,
+                        enum_span: e_tok.span,
+                        variant_name,
+                        variant_span: v_tok.span,
+                    },
+                    span: e_tok.span.merge(v_tok.span),
                 }))
             }
             TokenKind::Ident(name) => {

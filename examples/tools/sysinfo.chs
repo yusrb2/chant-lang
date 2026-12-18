@@ -3,11 +3,11 @@
 
 show "=== Chant System Info ==="
 
-read text from "/proc/loadavg" into [raw_load] or stop "Cannot read /proc/loadavg"
+read text from "/proc/loadavg" -> [raw_load] or stop "Cannot read /proc/loadavg"
 load: trim [raw_load]
 show "Loadavg: [load]"
 
-read lines from "/proc/meminfo" into [mem_lines] or stop "Cannot read /proc/meminfo"
+read lines from "/proc/meminfo" -> [mem_lines] or stop "Cannot read /proc/meminfo"
 each line in [mem_lines]:
     clean: trim [line]
     if [clean] starts with "MemTotal:":
