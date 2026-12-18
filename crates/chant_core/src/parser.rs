@@ -747,6 +747,37 @@ impl<'a, 'src> Parser<'a, 'src> {
                     span: name_tok.span.merge(end_span),
                 }))
             }
+            TokenKind::Dot
+                if token_as_task_name(self.peek(1).kind).is_some()
+                    && self.peek(2).kind == TokenKind::LParen =>
+            {
+                let recv_id = self.program.alloc_expr(Expr {
+                    kind: ExprKind::Var(name),
+                    span: name_tok.span,
+                });
+                let call_id = self.parse_postfix_methods(recv_id)?;
+                if !self.expect_line_end("method call") {
+                    return None;
+                }
+                if let ExprKind::Call {
+                    name,
+                    name_span,
+                    args,
+                } = self.program.expr(call_id).kind.clone()
+                {
+                    let span = self.program.expr(call_id).span;
+                    Some(self.program.alloc_stmt(Stmt {
+                        kind: StmtKind::Call {
+                            name,
+                            name_span,
+                            args,
+                        },
+                        span,
+                    }))
+                } else {
+                    None
+                }
+            }
             TokenKind::Newline | TokenKind::Dedent | TokenKind::Eof => {
                 if !self.expect_line_end("task invocation") {
                     return None;
@@ -2569,7 +2600,10 @@ impl<'a, 'src> Parser<'a, 'src> {
                     self.advance();
                     MatchPattern::Wildcard(pat_tok.span)
                 }
-                TokenKind::Ident(enum_name) if self.peek(1).kind == TokenKind::Dot => {
+                TokenKind::Ident(enum_name)
+                if self.peek(1).kind == TokenKind::Dot
+                    && self.peek(3).kind != TokenKind::LParen =>
+            {
                     self.advance(); // enum_name
                     self.advance(); // `.`
                     let v_tok = self.current();
@@ -3311,7 +3345,7 @@ impl<'a, 'src> Parser<'a, 'src> {
 
     fn parse_primary(&mut self) -> Option<ExprId> {
         let tok = self.current();
-        match tok.kind {
+        let base_id = match tok.kind {
             TokenKind::Str(raw) => {
                 self.advance();
                 match parse_interpolation(raw, tok.span) {
@@ -3672,7 +3706,10 @@ impl<'a, 'src> Parser<'a, 'src> {
                     span: name_tok.span.merge(close_span),
                 }))
             }
-            TokenKind::Ident(enum_name) if self.peek(1).kind == TokenKind::Dot => {
+            TokenKind::Ident(enum_name)
+                if self.peek(1).kind == TokenKind::Dot
+                    && self.peek(3).kind != TokenKind::LParen =>
+            {
                 let e_tok = self.advance();
                 self.advance(); // `.`
                 let v_tok = self.current();
@@ -3714,7 +3751,37 @@ impl<'a, 'src> Parser<'a, 'src> {
                 ));
                 None
             }
+        }?;
+        self.parse_postfix_methods(base_id)
+    }
+
+    fn parse_postfix_methods(&mut self, mut expr_id: ExprId) -> Option<ExprId> {
+        while self.at(TokenKind::Dot) {
+            if token_as_task_name(self.peek(1).kind).is_some()
+                && self.peek(2).kind == TokenKind::LParen
+            {
+                self.advance(); // `.`
+                let m_tok = self.current();
+                let method_name = token_as_task_name(m_tok.kind).unwrap();
+                self.advance();
+                let (mut rest_args, close_span) = self.parse_arg_list("method call")?;
+                let mut all_args = Vec::with_capacity(1 + rest_args.len());
+                all_args.push(expr_id);
+                all_args.append(&mut rest_args);
+                let recv_span = self.program.expr(expr_id).span;
+                expr_id = self.program.alloc_expr(Expr {
+                    kind: ExprKind::Call {
+                        name: method_name,
+                        name_span: m_tok.span,
+                        args: all_args,
+                    },
+                    span: recv_span.merge(close_span),
+                });
+            } else {
+                break;
+            }
         }
+        Some(expr_id)
     }
 }
 

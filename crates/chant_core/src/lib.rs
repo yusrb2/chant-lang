@@ -936,4 +936,37 @@ show "done"
             "unused effectful task must be preserved"
         );
     }
+
+    #[test]
+    fn ufcs_desugars_method_call_and_chaining_and_rejects_bad_receiver() {
+        let src = r#"
+task add_one(x: NUMBER) -> NUMBER:
+    return [x] + 1
+
+task add_n(x: NUMBER, n: NUMBER) -> NUMBER:
+    return [x] + [n]
+
+res: 10.add_one().add_n(5)
+show "[res]"
+"#;
+        let checked = compile_frontend(src).expect("UFCS chaining must typecheck");
+        let ir = compile_to_ir(&checked);
+        assert!(ir.tasks.iter().any(|t| t.name == "add_one"));
+        assert!(ir.tasks.iter().any(|t| t.name == "add_n"));
+
+        // Receiver type mismatch -> E001
+        let bad_recv = r#"
+task add_one(x: NUMBER) -> NUMBER:
+    return [x] + 1
+
+bad: "hello".add_one()
+"#;
+        let errs = compile_frontend(bad_recv).expect_err("wrong receiver type must fail");
+        assert!(errs.iter().any(|d| d.code == "E001"));
+
+        // Unknown method -> E007
+        let missing = "x: 10\ny: x.no_such_method()\n";
+        let errs2 = compile_frontend(missing).expect_err("missing method must fail");
+        assert!(errs2.iter().any(|d| d.code == "E007"));
+    }
 }
