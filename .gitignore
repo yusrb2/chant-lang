@@ -1,5 +1,10 @@
 /target
+*.o
 *.out
+*.log
+*.bak
+*.swp
+tmp*
 .chant-cache/
-logs/*.log
+logs/
 *.chs:*
