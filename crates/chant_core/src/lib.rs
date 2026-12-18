@@ -6,6 +6,7 @@ pub mod ir_opt;
 pub mod lexer;
 pub mod loader;
 pub mod parser;
+pub mod pkg;
 pub mod span;
 
 use crate::checker::CheckedProgram;

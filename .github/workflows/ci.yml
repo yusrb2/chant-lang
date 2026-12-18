@@ -27,6 +27,13 @@ jobs:
       - name: Verify canonical formatting on examples
         run: ./target/release/chant fmt --check examples/*.chs examples/tools/*.chs benchmarks/log_bench.chs
 
+      - name: Run strict regression checks on numbered examples
+        run: |
+          for file in examples/01_hello_vars.chs examples/02_input_guards.chs examples/03_lists_and_loops.chs examples/04_stream_file.chs examples/05_safe_exec.chs examples/06_functions_and_tests.chs examples/09_enum_match.chs; do
+            echo "==> Strict checking $file"
+            ./target/release/chant check --strict "$file"
+          done
+
       - name: Check & build valid examples under 32 KB budget
         run: |
           for file in examples/hello.chs examples/list_ops.chs examples/file_and_capture.chs examples/log_filter.chs examples/safe_exec.chs examples/ir_opt_demo.chs examples/log_extract_map.chs examples/tools/sysinfo.chs examples/tools/log_audit.chs examples/tools/safe_backup.chs benchmarks/log_bench.chs; do

@@ -50,6 +50,9 @@ struct LoaderState {
     visited: HashSet<PathBuf>,
     files: Vec<LoadedFile>,
     errors: Vec<FileDiagnostic>,
+    project_root: Option<PathBuf>,
+    vendor_root: Option<PathBuf>,
+    cache_root: PathBuf,
 }
 
 /// Recursively resolves relative `import "..."` statements starting from an entry source buffer.
@@ -60,11 +63,22 @@ pub fn load_sources(
     entry_source: String,
     entry_path: Option<&Path>,
 ) -> Result<LoadedSources, Vec<FileDiagnostic>> {
+    let search_start = entry_path
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let project_root = crate::pkg::find_project_root(&search_start);
+    let vendor_root = crate::pkg::find_vendor_root(&search_start);
+    let cache_root = crate::pkg::resolve_pkg_cache_dir();
+
     let mut state = LoaderState {
         visiting: Vec::new(),
         visited: HashSet::new(),
         files: Vec::new(),
         errors: Vec::new(),
+        project_root,
+        vendor_root,
+        cache_root,
     };
 
     let display_path = entry_path
@@ -129,7 +143,29 @@ fn visit_module(
 
     for &stmt_id in &program.root {
         if let StmtKind::Import { path, path_span } = program.stmt(stmt_id).kind {
-            let joined = base_dir.join(path);
+            let joined = match crate::pkg::resolve_package_import(
+                path,
+                state.project_root.as_deref(),
+                state.vendor_root.as_deref(),
+                &state.cache_root,
+            ) {
+                Ok(Some(resolved)) => resolved,
+                Ok(None) => base_dir.join(path),
+                Err(msg) => {
+                    state.errors.push(FileDiagnostic {
+                        path: display_path.clone(),
+                        source: source.clone(),
+                        diag: Diagnostic::error(
+                            "E011",
+                            "Package Import Resolution Failed",
+                            msg,
+                            "Check `chant.toml`, `chant.lock`, or run `chant sync` / `chant vendor`.",
+                            path_span,
+                        ),
+                    });
+                    continue;
+                }
+            };
             let dep_canon = match fs::canonicalize(&joined) {
                 Ok(c) => c,
                 Err(e) => {

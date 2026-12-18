@@ -1,4 +1,6 @@
+mod doc_cmd;
 mod lsp;
+mod pkg_cmd;
 
 use std::collections::{HashMap, HashSet};
 use std::env;
@@ -40,12 +42,17 @@ fn main() {
         "run" => cmd_run(&args[1..]),
         "test" => cmd_test(&args[1..]),
         "inspect" => cmd_inspect(&args[1..]),
-        "doc" => cmd_doc(&args[1..]),
+        "doc" => doc_cmd::cmd_doc(&args[1..]),
         "explain" => cmd_explain(&args[1..]),
         "peek" => cmd_peek(&args[1..]),
         "fmt" => cmd_fmt(&args[1..]),
         "lsp" => lsp::run_stdio(),
         "watch" => cmd_watch(&args[1..]),
+        "init" => pkg_cmd::cmd_init(&args[1..]),
+        "add" => pkg_cmd::cmd_add(&args[1..]),
+        "sync" => pkg_cmd::cmd_sync(&args[1..]),
+        "vendor" => pkg_cmd::cmd_vendor(&args[1..]),
+        "pkg" => pkg_cmd::cmd_pkg(&args[1..]),
         "-e" | "--eval" => cmd_eval(&args[1..]),
         other if other.ends_with(".chs") || Path::new(other).is_file() => {
             cmd_run_direct(other, &args[1..])
@@ -71,7 +78,8 @@ fn print_usage() {
          COMMANDS:\n\
          \tnew <file.chs>                         Scaffold a starter Chant script\n\
          \tcheck [--strict] [--audit] <file.chs> Validate syntax, types, and Mentor Guardrails (or print taint/effect audit)\n\
-         \tdoc <file.chs> [--out <file.md>]       Generate minimalist Markdown docs from # comments & signatures\n\
+         \tdoc <file_or_dir> [--format html|markdown] [-o <out>]\n\
+         \t                                       Generate static HTML or Markdown API docs\n\
          \tinspect [--map] <file.chs>             Inspect inferred types, mutability, taint & concept map\n\
          \tbuild <file.chs> [--release|--size|--debug] [--native] [--musl] [--static] [--no-cache] [--stats] [-o <out>]\n\
          \t                                       Compile to native ELF binary (optimized by default, cached)\n\
@@ -83,7 +91,12 @@ fn print_usage() {
          \tpeek <file.chs> --to rust|ir [--raw]   Show side-by-side Rust or lowered/optimized IR\n\
          \tfmt [--check] <file.chs>...            Format .chs files to canonical 4-space style\n\
          \twatch <file.chs> [--check-only]        Poll file and re-check + run automatically on save\n\
-         \tlsp                                    Start zero-dependency JSON-RPC LSP on stdio\n\n\
+         \tlsp                                    Start zero-dependency JSON-RPC LSP on stdio\n\
+         \tinit [--name <name>] [--force]         Initialize chant.toml in current directory\n\
+         \tadd <git-url>@<tag>                    Add Git dependency to chant.toml & chant.lock\n\
+         \tsync [--frozen]                        Fetch missing dependencies into global cache\n\
+         \tvendor                                 Copy active dependencies into ./vendor/\n\
+         \tpkg <list|clean>                       List dependency status or clean stale pkg cache\n\n\
          OPTIONS:\n\
          \t-h, --help                       Print help information\n\
          \t-V, --version                    Print version information\n"
@@ -890,7 +903,7 @@ fn cmd_inspect(args: &[String]) -> i32 {
     0
 }
 
-fn extract_leading_doc_comments(lines: &[&str], one_based_line: u32) -> Vec<String> {
+pub(crate) fn extract_leading_doc_comments(lines: &[&str], one_based_line: u32) -> Vec<String> {
     let mut idx = (one_based_line as usize).saturating_sub(1);
     let mut collected = Vec::new();
     while idx > 0 {
@@ -908,153 +921,6 @@ fn extract_leading_doc_comments(lines: &[&str], one_based_line: u32) -> Vec<Stri
     }
     collected.reverse();
     collected
-}
-
-fn cmd_doc(args: &[String]) -> i32 {
-    let mut file_path: Option<&str> = None;
-    let mut out_path: Option<&str> = None;
-    let mut i = 0usize;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--out" | "-o" => {
-                if i + 1 >= args.len() {
-                    eprintln!("Expected output Markdown path after `{}`.", args[i]);
-                    return 1;
-                }
-                out_path = Some(&args[i + 1]);
-                i += 2;
-            }
-            a if a.starts_with('-') => {
-                eprintln!("Unknown flag `{a}` for `doc`.\nUsage: chant doc <file.chs> [--out <file.md>]");
-                return 1;
-            }
-            a => {
-                if file_path.is_some() {
-                    eprintln!("Usage: chant doc <file.chs> [--out <file.md>]");
-                    return 1;
-                }
-                file_path = Some(a);
-                i += 1;
-            }
-        }
-    }
-
-    let Some(path) = file_path else {
-        eprintln!("Usage: chant doc <file.chs> [--out <file.md>]");
-        return 1;
-    };
-
-    let Ok((source, checked)) = read_and_check(path) else {
-        return 1;
-    };
-    let entry_prog = match lexer::tokenize(&source).and_then(|toks| parser::parse(&toks)) {
-        Ok(p) => p,
-        Err(diags) => {
-            for d in &diags {
-                eprintln!("{}", d.render(&source, path));
-            }
-            return 1;
-        }
-    };
-
-    let src_lines: Vec<&str> = source.lines().collect();
-    let title = Path::new(path)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(path);
-    let mut md = String::with_capacity(1024);
-    md.push_str(&format!("# `{title}`\n\n"));
-
-    let mut enums_md = Vec::new();
-    let mut tasks_md = Vec::new();
-    for &sid in &entry_prog.root {
-        let stmt = entry_prog.stmt(sid);
-        match &stmt.kind {
-            StmtKind::Enum { name, variants, .. } => {
-                let docs = extract_leading_doc_comments(&src_lines, stmt.span.line);
-                let mut block = String::new();
-                block.push_str(&format!("### `enum {name}`\n\n"));
-                if !docs.is_empty() {
-                    block.push_str(&docs.join("\n"));
-                    block.push_str("\n\n");
-                }
-                for (v_name, _) in variants {
-                    block.push_str(&format!("- `{v_name}`\n"));
-                }
-                block.push('\n');
-                enums_md.push(block);
-            }
-            StmtKind::Task {
-                name,
-                params,
-                return_ty,
-                ..
-            } => {
-                let docs = extract_leading_doc_comments(&src_lines, stmt.span.line);
-                let params_sig = params
-                    .iter()
-                    .map(|p| format!("{}: {}", p.name, p.ty))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let ret_sig = return_ty
-                    .map(|rt| format!(" -> {rt}"))
-                    .unwrap_or_default();
-                let mut visiting = HashSet::new();
-                let tag = if task_is_pure(&checked.program, name, &mut visiting) {
-                    "`[pure]`"
-                } else {
-                    "`[effect]`"
-                };
-                let mut block = String::new();
-                block.push_str(&format!(
-                    "### `task {name}({params_sig}){ret_sig}` {tag}\n\n"
-                ));
-                if !docs.is_empty() {
-                    block.push_str(&docs.join("\n"));
-                    block.push_str("\n\n");
-                }
-                if !params.is_empty() {
-                    block.push_str("- Parameters:\n");
-                    for p in params {
-                        block.push_str(&format!("  - `{}`: `{}`\n", p.name, p.ty));
-                    }
-                }
-                if let Some(rt) = return_ty {
-                    block.push_str(&format!("- Returns: `{rt}`\n"));
-                }
-                block.push('\n');
-                tasks_md.push(block);
-            }
-            _ => {}
-        }
-    }
-
-    if !enums_md.is_empty() {
-        md.push_str("## Enums\n\n");
-        for b in enums_md {
-            md.push_str(&b);
-        }
-    }
-    if !tasks_md.is_empty() {
-        md.push_str("## Tasks\n\n");
-        for b in tasks_md {
-            md.push_str(&b);
-        }
-    }
-    if md.ends_with("\n\n") {
-        md.pop();
-    }
-
-    if let Some(out_file) = out_path {
-        if let Err(e) = fs::write(out_file, &md) {
-            eprintln!("Failed to write `{out_file}`: {e}");
-            return 1;
-        }
-        println!("Wrote documentation to {out_file}");
-    } else {
-        print!("{md}");
-    }
-    0
 }
 
 fn collect_concept_mappings(checked: &CheckedProgram<'_>) -> Vec<(String, String)> {
@@ -1233,7 +1099,7 @@ fn inspect_tasks(program: &Program<'_>) -> Vec<(String, bool)> {
     out
 }
 
-fn task_is_pure<'a>(program: &Program<'a>, name: &'a str, visiting: &mut HashSet<&'a str>) -> bool {
+pub(crate) fn task_is_pure<'a>(program: &Program<'a>, name: &'a str, visiting: &mut HashSet<&'a str>) -> bool {
     if !visiting.insert(name) {
         return true;
     }
@@ -1549,7 +1415,7 @@ fn has_pure_doc_annotation(source: &str, task_line: u32, task_name: &str) -> boo
     false
 }
 
-fn check_pure_annotations(
+pub(crate) fn check_pure_annotations(
     loaded: &LoadedSources,
     checked: &CheckedProgram<'_>,
 ) -> Vec<chant_core::FileDiagnostic> {
@@ -2517,6 +2383,19 @@ fn fnv1a_64_loaded(loaded: &LoadedSources) -> u64 {
             hash = hash.wrapping_mul(PRIME);
         }
     }
+    if let Some(root) = chant_core::pkg::find_project_root(&loaded.entry().path)
+        .or_else(|| env::current_dir().ok().and_then(|d| chant_core::pkg::find_project_root(&d)))
+    {
+        let lock_path = root.join("chant.lock");
+        if let Ok(lock_bytes) = fs::read(&lock_path) {
+            hash ^= 0xfeu64;
+            hash = hash.wrapping_mul(PRIME);
+            for &b in &lock_bytes {
+                hash ^= b as u64;
+                hash = hash.wrapping_mul(PRIME);
+            }
+        }
+    }
     hash
 }
 
@@ -3169,7 +3048,7 @@ fn validate_syntax(source: &str) -> Result<(), Vec<chant_core::diagnostics::Diag
     Ok(())
 }
 
-fn format_chant_source(src: &str) -> String {
+pub(crate) fn format_chant_source(src: &str) -> String {
     let normalized = src.replace("\r\n", "\n").replace('\r', "\n");
     let mut out_lines: Vec<String> = Vec::new();
     let mut indent_stack: Vec<usize> = vec![0];

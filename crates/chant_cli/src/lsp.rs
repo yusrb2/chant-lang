@@ -1,9 +1,10 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use chant_core::ast::StmtKind;
 use chant_core::diagnostics::{Diagnostic, Severity};
-use chant_core::{compile_loaded, load_sources};
+use chant_core::{compile_loaded, lexer, load_sources, parser};
 
 /// Runs the zero-dependency Chant Language Server over stdio.
 pub fn run_stdio() -> i32 {
@@ -15,6 +16,7 @@ pub fn run_stdio() -> i32 {
 /// Serves LSP JSON-RPC messages over generic buffered streams (testable in-memory).
 pub fn serve<R: BufRead, W: Write>(mut reader: R, mut writer: W) -> i32 {
     let mut shutdown_requested = false;
+    let mut docs: HashMap<String, String> = HashMap::new();
 
     while let Some(body) = read_message(&mut reader) {
         let Ok(msg) = parse_json(&body) else {
@@ -29,7 +31,7 @@ pub fn serve<R: BufRead, W: Write>(mut reader: R, mut writer: W) -> i32 {
             "initialize" => {
                 if let Some(req_id) = id {
                     let resp = format!(
-                        "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"capabilities\":{{\"textDocumentSync\":1}},\"serverInfo\":{{\"name\":\"chant-lsp\",\"version\":\"{}\"}}}}}}",
+                        "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"capabilities\":{{\"textDocumentSync\":1,\"definitionProvider\":true,\"hoverProvider\":true,\"documentFormattingProvider\":true}},\"serverInfo\":{{\"name\":\"chant-lsp\",\"version\":\"{}\"}}}}}}",
                         req_id.to_json_raw(),
                         json_escape(env!("CARGO_PKG_VERSION"))
                     );
@@ -55,16 +57,15 @@ pub fn serve<R: BufRead, W: Write>(mut reader: R, mut writer: W) -> i32 {
                 return if shutdown_requested { 0 } else { 1 };
             }
             "textDocument/didOpen" => {
-                if let Some(params) = msg.get("params") {
-                    if let Some(doc) = params.get("textDocument") {
-                        if let (Some(uri), Some(text)) = (
-                            doc.get("uri").and_then(JsonVal::as_str),
-                            doc.get("text").and_then(JsonVal::as_str),
-                        ) {
-                            let note = build_publish_diagnostics(uri, text);
-                            if write_message(&mut writer, &note).is_err() {
-                                return 1;
-                            }
+                if let Some(doc) = msg.get("params").and_then(|p| p.get("textDocument")) {
+                    if let (Some(uri), Some(text)) = (
+                        doc.get("uri").and_then(JsonVal::as_str),
+                        doc.get("text").and_then(JsonVal::as_str),
+                    ) {
+                        docs.insert(uri.to_string(), text.to_string());
+                        let note = build_publish_diagnostics(uri, text);
+                        if write_message(&mut writer, &note).is_err() {
+                            return 1;
                         }
                     }
                 }
@@ -82,9 +83,33 @@ pub fn serve<R: BufRead, W: Write>(mut reader: R, mut writer: W) -> i32 {
                         .and_then(|c| c.get("text"))
                         .and_then(JsonVal::as_str);
                     if let (Some(uri), Some(text)) = (uri, text) {
+                        docs.insert(uri.to_string(), text.to_string());
                         let note = build_publish_diagnostics(uri, text);
                         if write_message(&mut writer, &note).is_err() {
                             return 1;
+                        }
+                    }
+                }
+            }
+            "textDocument/didSave" => {
+                if let Some(params) = msg.get("params") {
+                    let uri = params
+                        .get("textDocument")
+                        .and_then(|d| d.get("uri"))
+                        .and_then(JsonVal::as_str);
+                    if let Some(uri) = uri {
+                        let text_opt = params
+                            .get("text")
+                            .and_then(JsonVal::as_str)
+                            .map(str::to_string)
+                            .or_else(|| docs.get(uri).cloned())
+                            .or_else(|| uri_to_path(uri).and_then(|p| std::fs::read_to_string(p).ok()));
+                        if let Some(text) = text_opt {
+                            docs.insert(uri.to_string(), text.clone());
+                            let note = build_publish_diagnostics(uri, &text);
+                            if write_message(&mut writer, &note).is_err() {
+                                return 1;
+                            }
                         }
                     }
                 }
@@ -96,11 +121,51 @@ pub fn serve<R: BufRead, W: Write>(mut reader: R, mut writer: W) -> i32 {
                     .and_then(|d| d.get("uri"))
                     .and_then(JsonVal::as_str)
                 {
+                    docs.remove(uri);
                     let note = format!(
                         "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{{\"uri\":\"{}\",\"diagnostics\":[]}}}}",
                         json_escape(uri)
                     );
                     if write_message(&mut writer, &note).is_err() {
+                        return 1;
+                    }
+                }
+            }
+            "textDocument/definition" => {
+                if let Some(req_id) = id {
+                    let result = handle_definition(&msg, &docs);
+                    let resp = format!(
+                        "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{}}}",
+                        req_id.to_json_raw(),
+                        result
+                    );
+                    if write_message(&mut writer, &resp).is_err() {
+                        return 1;
+                    }
+                }
+            }
+            "textDocument/hover" => {
+                if let Some(req_id) = id {
+                    let result = handle_hover(&msg, &docs);
+                    let resp = format!(
+                        "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{}}}",
+                        req_id.to_json_raw(),
+                        result
+                    );
+                    if write_message(&mut writer, &resp).is_err() {
+                        return 1;
+                    }
+                }
+            }
+            "textDocument/formatting" => {
+                if let Some(req_id) = id {
+                    let result = handle_formatting(&msg, &docs);
+                    let resp = format!(
+                        "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{}}}",
+                        req_id.to_json_raw(),
+                        result
+                    );
+                    if write_message(&mut writer, &resp).is_err() {
                         return 1;
                     }
                 }
@@ -120,6 +185,231 @@ pub fn serve<R: BufRead, W: Write>(mut reader: R, mut writer: W) -> i32 {
     }
 
     0
+}
+
+fn get_doc_text(uri: &str, docs: &HashMap<String, String>) -> Option<String> {
+    if let Some(t) = docs.get(uri) {
+        return Some(t.clone());
+    }
+    uri_to_path(uri).and_then(|p| std::fs::read_to_string(p).ok())
+}
+
+fn extract_uri_and_pos(msg: &JsonVal) -> Option<(&str, usize, usize)> {
+    let params = msg.get("params")?;
+    let uri = params
+        .get("textDocument")
+        .and_then(|d| d.get("uri"))
+        .and_then(JsonVal::as_str)?;
+    let pos = params.get("position")?;
+    let line = pos.get("line").and_then(JsonVal::as_usize)?;
+    let ch = pos.get("character").and_then(JsonVal::as_usize)?;
+    Some((uri, line, ch))
+}
+
+fn ident_at_position(source: &str, line_0: usize, char_0: usize) -> Option<String> {
+    let line = source.lines().nth(line_0)?;
+    let bytes = line.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut idx = char_0.min(bytes.len().saturating_sub(1));
+    if !is_ident_char(bytes[idx]) && idx > 0 && is_ident_char(bytes[idx - 1]) {
+        idx -= 1;
+    }
+    if !is_ident_char(bytes[idx]) {
+        return None;
+    }
+    let mut start = idx;
+    while start > 0 && is_ident_char(bytes[start - 1]) {
+        start -= 1;
+    }
+    let mut end = idx + 1;
+    while end < bytes.len() && is_ident_char(bytes[end]) {
+        end += 1;
+    }
+    std::str::from_utf8(&bytes[start..end])
+        .ok()
+        .map(str::to_string)
+}
+
+fn is_ident_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn handle_definition(msg: &JsonVal, docs: &HashMap<String, String>) -> String {
+    let Some((uri, line, ch)) = extract_uri_and_pos(msg) else {
+        return "null".to_string();
+    };
+    let Some(source) = get_doc_text(uri, docs) else {
+        return "null".to_string();
+    };
+    let Some(sym) = ident_at_position(&source, line, ch) else {
+        return "null".to_string();
+    };
+    let entry_path = uri_to_path(uri);
+    let Ok(loaded) = load_sources(source, entry_path.as_deref()) else {
+        return "null".to_string();
+    };
+
+    for file in &loaded.files {
+        let Ok(toks) = lexer::tokenize(&file.source) else {
+            continue;
+        };
+        let Ok(prog) = parser::parse(&toks) else {
+            continue;
+        };
+        for &sid in &prog.root {
+            let stmt = prog.stmt(sid);
+            let matched = match &stmt.kind {
+                StmtKind::Task { name, .. } if *name == sym => true,
+                StmtKind::Enum { name, .. } if *name == sym => true,
+                StmtKind::Decl { name, .. } if *name == sym => true,
+                _ => false,
+            };
+            if matched {
+                let target_uri = if file.path == Path::new("<input>") {
+                    uri.to_string()
+                } else {
+                    path_to_uri(&file.path)
+                };
+                let l = stmt.span.line.saturating_sub(1);
+                let cs = stmt.span.col_start.saturating_sub(1);
+                let ce = stmt.span.col_end.saturating_sub(1).max(cs + 1);
+                return format!(
+                    "{{\"uri\":\"{}\",\"range\":{{\"start\":{{\"line\":{l},\"character\":{cs}}},\"end\":{{\"line\":{l},\"character\":{ce}}}}}}}",
+                    json_escape(&target_uri)
+                );
+            }
+        }
+    }
+
+    "null".to_string()
+}
+
+fn handle_hover(msg: &JsonVal, docs: &HashMap<String, String>) -> String {
+    let Some((uri, line, ch)) = extract_uri_and_pos(msg) else {
+        return "null".to_string();
+    };
+    let Some(source) = get_doc_text(uri, docs) else {
+        return "null".to_string();
+    };
+    let Some(sym) = ident_at_position(&source, line, ch) else {
+        return "null".to_string();
+    };
+    let entry_path = uri_to_path(uri);
+    let Ok(loaded) = load_sources(source, entry_path.as_deref()) else {
+        return "null".to_string();
+    };
+    let checked = compile_loaded(&loaded).ok();
+
+    for file in &loaded.files {
+        let Ok(toks) = lexer::tokenize(&file.source) else {
+            continue;
+        };
+        let Ok(prog) = parser::parse(&toks) else {
+            continue;
+        };
+        let lines: Vec<&str> = file.source.lines().collect();
+        for &sid in &prog.root {
+            let stmt = prog.stmt(sid);
+            match &stmt.kind {
+                StmtKind::Task {
+                    name,
+                    params,
+                    return_ty,
+                    ..
+                } if *name == sym => {
+                    let params_sig = params
+                        .iter()
+                        .map(|p| format!("{}: {}", p.name, p.ty))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let ret_sig = return_ty
+                        .map(|rt| format!(" -> {rt}"))
+                        .unwrap_or_default();
+                    let purity = if let Some(ref cp) = checked {
+                        let mut visiting = HashSet::new();
+                        if crate::task_is_pure(&cp.program, name, &mut visiting) {
+                            "[pure]"
+                        } else {
+                            "[effect]"
+                        }
+                    } else {
+                        ""
+                    };
+                    let doc_lines = crate::extract_leading_doc_comments(&lines, stmt.span.line);
+                    let mut md = format!("```chant\ntask {name}({params_sig}){ret_sig}\n```\n{purity}");
+                    if !doc_lines.is_empty() {
+                        md.push_str("\n\n");
+                        md.push_str(&doc_lines.join("\n"));
+                    }
+                    return format!(
+                        "{{\"contents\":{{\"kind\":\"markdown\",\"value\":\"{}\"}}}}",
+                        json_escape(&md)
+                    );
+                }
+                StmtKind::Enum { name, variants, .. } if *name == sym => {
+                    let doc_lines = crate::extract_leading_doc_comments(&lines, stmt.span.line);
+                    let vars = variants
+                        .iter()
+                        .map(|(v, _)| v.to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let mut md = format!("```chant\nenum {name}: {vars}\n```");
+                    if !doc_lines.is_empty() {
+                        md.push_str("\n\n");
+                        md.push_str(&doc_lines.join("\n"));
+                    }
+                    return format!(
+                        "{{\"contents\":{{\"kind\":\"markdown\",\"value\":\"{}\"}}}}",
+                        json_escape(&md)
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+
+    "null".to_string()
+}
+
+fn handle_formatting(msg: &JsonVal, docs: &HashMap<String, String>) -> String {
+    let Some(uri) = msg
+        .get("params")
+        .and_then(|p| p.get("textDocument"))
+        .and_then(|d| d.get("uri"))
+        .and_then(JsonVal::as_str)
+    else {
+        return "[]".to_string();
+    };
+    let Some(source) = get_doc_text(uri, docs) else {
+        return "[]".to_string();
+    };
+    let formatted = crate::format_chant_source(&source);
+    if formatted == source {
+        return "[]".to_string();
+    }
+    let line_count = source.lines().count();
+    let end_line = if source.ends_with('\n') {
+        line_count
+    } else {
+        line_count.saturating_sub(1)
+    };
+    let end_char = if source.ends_with('\n') {
+        0
+    } else {
+        source.lines().last().map(|l| l.len()).unwrap_or(0)
+    };
+
+    format!(
+        "[{{\"range\":{{\"start\":{{\"line\":0,\"character\":0}},\"end\":{{\"line\":{end_line},\"character\":{end_char}}}}},\"newText\":\"{}\"}}]",
+        json_escape(&formatted)
+    )
+}
+
+fn path_to_uri(path: &Path) -> String {
+    let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    format!("file://{}", abs.display())
 }
 
 fn uri_to_path(uri: &str) -> Option<PathBuf> {
@@ -145,10 +435,18 @@ fn uri_to_path(uri: &str) -> Option<PathBuf> {
 
 fn build_publish_diagnostics(uri: &str, source: &str) -> String {
     let entry_path = uri_to_path(uri);
-    let diags: Vec<Diagnostic> = match load_sources(source.to_string(), entry_path.as_deref())
-        .and_then(|loaded| compile_loaded(&loaded).map(|_| ()))
-    {
-        Ok(()) => Vec::new(),
+    let diags: Vec<Diagnostic> = match load_sources(source.to_string(), entry_path.as_deref()) {
+        Ok(loaded) => match compile_loaded(&loaded) {
+            Ok(checked) => {
+                let mut out = Vec::new();
+                let pure_errs = crate::check_pure_annotations(&loaded, &checked);
+                for fd in pure_errs {
+                    out.push(fd.diag);
+                }
+                out
+            }
+            Err(file_diags) => file_diags.into_iter().map(|fd| fd.diag).collect(),
+        },
         Err(file_diags) => file_diags.into_iter().map(|fd| fd.diag).collect(),
     };
 
@@ -251,6 +549,13 @@ impl JsonVal {
     fn as_str(&self) -> Option<&str> {
         match self {
             JsonVal::Str(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    fn as_usize(&self) -> Option<usize> {
+        match self {
+            JsonVal::Num(s) => s.parse::<usize>().ok(),
             _ => None,
         }
     }
@@ -482,5 +787,44 @@ mod tests {
         assert!(out_str.contains("\"chant-lsp\""));
         assert!(out_str.contains("\"code\":\"E002\""));
         assert!(out_str.contains("\"diagnostics\":[]"));
+    }
+
+    #[test]
+    fn lsp_supports_hover_definition_formatting_and_pure_audit() {
+        let src = "# Computes double.\n# @param x Input\n# @return 2*x\n# @pure\ntask dbl(x: NUMBER) -> NUMBER:\n    return [x] * 2\n\nval: call dbl(5)\n";
+        let mut input = String::new();
+        input.push_str(&frame(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+        ));
+        let open_msg = format!(
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{{\"textDocument\":{{\"uri\":\"file:///tmp/b.chs\",\"text\":\"{}\"}}}}}}",
+            json_escape(src)
+        );
+        input.push_str(&frame(&open_msg));
+        input.push_str(&frame(
+            r#"{"jsonrpc":"2.0","id":2,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///tmp/b.chs"},"position":{"line":7,"character":11}}}"#,
+        ));
+        input.push_str(&frame(
+            r#"{"jsonrpc":"2.0","id":3,"method":"textDocument/definition","params":{"textDocument":{"uri":"file:///tmp/b.chs"},"position":{"line":7,"character":11}}}"#,
+        ));
+        input.push_str(&frame(
+            r#"{"jsonrpc":"2.0","id":4,"method":"textDocument/formatting","params":{"textDocument":{"uri":"file:///tmp/b.chs"}}}"#,
+        ));
+        input.push_str(&frame(
+            r#"{"jsonrpc":"2.0","id":5,"method":"shutdown"}"#,
+        ));
+        input.push_str(&frame(r#"{"jsonrpc":"2.0","method":"exit"}"#));
+
+        let mut output = Vec::new();
+        let exit_code = serve(io::Cursor::new(input.into_bytes()), &mut output);
+        assert_eq!(exit_code, 0);
+
+        let out_str = String::from_utf8(output).expect("valid utf-8");
+        assert!(out_str.contains("\"definitionProvider\":true"));
+        assert!(out_str.contains("\"hoverProvider\":true"));
+        assert!(out_str.contains("\"documentFormattingProvider\":true"));
+        assert!(out_str.contains("task dbl(x: NUMBER) -> NUMBER"));
+        assert!(out_str.contains("[pure]"));
+        assert!(out_str.contains("\"start\":{\"line\":4,\"character\":0}"));
     }
 }
