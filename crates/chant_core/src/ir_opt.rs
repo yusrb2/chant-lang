@@ -38,9 +38,99 @@ struct OptStats {
 
 /// Runs iterative constant folding, algebraic simplification, immutable constant
 /// propagation, and dead code elimination over a typed Chant IR program.
+fn block_is_pure(instrs: &[IrInstr], pure_tasks: &HashSet<String>) -> bool {
+    for instr in instrs {
+        match instr {
+            IrInstr::AssignTemp { op, .. } => match op {
+                IrOp::Call { name, .. } => {
+                    if !pure_tasks.contains(name) {
+                        return false;
+                    }
+                }
+                IrOp::FilesIn { .. } => return false,
+                _ => {}
+            },
+            IrInstr::DeclVar { .. }
+            | IrInstr::AssignVar { .. }
+            | IrInstr::Break
+            | IrInstr::Continue
+            | IrInstr::Return { .. } => {}
+            IrInstr::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                if !block_is_pure(then_body, pure_tasks) || !block_is_pure(else_body, pure_tasks) {
+                    return false;
+                }
+            }
+            IrInstr::Match { arms, .. } => {
+                if !arms.iter().all(|a| block_is_pure(&a.body, pure_tasks)) {
+                    return false;
+                }
+            }
+            IrInstr::Repeat { body, .. }
+            | IrInstr::Each { body, .. }
+            | IrInstr::EachMap { body, .. } => {
+                if !block_is_pure(body, pure_tasks) {
+                    return false;
+                }
+            }
+            IrInstr::CallTask { name, .. } => {
+                if !pure_tasks.contains(name) {
+                    return false;
+                }
+            }
+            IrInstr::EachFileLine { .. }
+            | IrInstr::Show { .. }
+            | IrInstr::Stop { .. }
+            | IrInstr::Exit { .. }
+            | IrInstr::Sleep { .. }
+            | IrInstr::Ask { .. }
+            | IrInstr::ToNumber { .. }
+            | IrInstr::Read { .. }
+            | IrInstr::Write { .. }
+            | IrInstr::Capture { .. }
+            | IrInstr::CaptureExec { .. }
+            | IrInstr::RunShell { .. }
+            | IrInstr::RunExec { .. }
+            | IrInstr::Env { .. }
+            | IrInstr::Arg { .. }
+            | IrInstr::ListAdd { .. }
+            | IrInstr::ListRemove { .. }
+            | IrInstr::MapSet { .. }
+            | IrInstr::MapRemove { .. }
+            | IrInstr::MapGet { .. }
+            | IrInstr::ListGet { .. }
+            | IrInstr::SplitDestruct { .. }
+            | IrInstr::Extract { .. }
+            | IrInstr::Assert { .. } => return false,
+        }
+    }
+    true
+}
+
+fn compute_pure_tasks(tasks: &[IrTask]) -> HashSet<String> {
+    let mut pure: HashSet<String> = tasks.iter().map(|t| t.name.clone()).collect();
+    loop {
+        let mut changed = false;
+        for t in tasks {
+            if pure.contains(&t.name) && !block_is_pure(&t.body, &pure) {
+                pure.remove(&t.name);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    pure
+}
+
 pub fn optimize_ir(program: &mut IrProgram) {
     for _ in 0..8 {
         let mut stats = OptStats::default();
+        let pure_tasks = compute_pure_tasks(&program.tasks);
 
         let mut main_const_temps = HashMap::new();
         let mut main_const_vars = HashMap::new();
@@ -57,7 +147,7 @@ pub fn optimize_ir(program: &mut IrProgram) {
 
         let mut task_free_vars = HashSet::new();
         for task in &mut program.tasks {
-            let free = optimize_task(task, &main_const_vars, &mut stats);
+            let free = optimize_task(task, &main_const_vars, &pure_tasks, &mut stats);
             task_free_vars.extend(free);
         }
         for test in &mut program.tests {
@@ -75,7 +165,7 @@ pub fn optimize_ir(program: &mut IrProgram) {
             );
             let mut live_temps = HashSet::new();
             let mut live_vars = HashSet::new();
-            test.body = dce_block(folded_body, &mut live_temps, &mut live_vars, &mut stats.eliminated);
+            test.body = dce_block(folded_body, &mut live_temps, &mut live_vars, &pure_tasks, &mut stats.eliminated);
             task_free_vars.extend(live_vars);
         }
 
@@ -85,6 +175,7 @@ pub fn optimize_ir(program: &mut IrProgram) {
             folded_main,
             &mut main_live_temps,
             &mut main_live_vars,
+            &pure_tasks,
             &mut stats.eliminated,
         );
 
@@ -185,6 +276,7 @@ pub fn reachable_task_names(ir: &IrProgram, include_tests: bool) -> HashSet<Stri
 fn optimize_task(
     task: &mut IrTask,
     global_consts: &HashMap<String, ConstInfo>,
+    pure_tasks: &HashSet<String>,
     stats: &mut OptStats,
 ) -> HashSet<String> {
     let mut const_temps = HashMap::new();
@@ -204,7 +296,7 @@ fn optimize_task(
     );
     let mut live_temps = HashSet::new();
     let mut live_vars = HashSet::new();
-    task.body = dce_block(folded_body, &mut live_temps, &mut live_vars, &mut stats.eliminated);
+    task.body = dce_block(folded_body, &mut live_temps, &mut live_vars, pure_tasks, &mut stats.eliminated);
     for (p_name, _) in &task.params {
         live_vars.remove(p_name);
     }
@@ -1491,6 +1583,7 @@ fn dce_guard(
     guard: IrGuard,
     live_temps: &mut HashSet<u32>,
     live_vars: &mut HashSet<String>,
+    pure_tasks: &HashSet<String>,
     eliminated: &mut usize,
 ) -> IrGuard {
     match guard {
@@ -1503,7 +1596,7 @@ fn dce_guard(
         IrGuard::Block(body) => {
             let mut g_temps = live_temps.clone();
             let mut g_vars = live_vars.clone();
-            let new_body = dce_block(body, &mut g_temps, &mut g_vars, eliminated);
+            let new_body = dce_block(body, &mut g_temps, &mut g_vars, pure_tasks, eliminated);
             live_temps.extend(g_temps);
             live_vars.extend(g_vars);
             IrGuard::Block(new_body)
@@ -1515,6 +1608,7 @@ fn dce_block(
     instrs: Vec<IrInstr>,
     live_temps: &mut HashSet<u32>,
     live_vars: &mut HashSet<String>,
+    pure_tasks: &HashSet<String>,
     eliminated: &mut usize,
 ) -> Vec<IrInstr> {
     let mut kept_rev = Vec::with_capacity(instrs.len());
@@ -1522,7 +1616,12 @@ fn dce_block(
     for instr in instrs.into_iter().rev() {
         match instr {
             IrInstr::AssignTemp { dst, ty, op } => {
-                if !live_temps.contains(&dst) && !matches!(op, IrOp::Call { .. }) {
+                let dead_pure = !live_temps.contains(&dst)
+                    && match &op {
+                        IrOp::Call { name, .. } => pure_tasks.contains(name),
+                        _ => true,
+                    };
+                if dead_pure {
                     *eliminated += 1;
                     continue;
                 }
@@ -1571,11 +1670,11 @@ fn dce_block(
             } => {
                 let mut then_temps = live_temps.clone();
                 let mut then_vars = live_vars.clone();
-                let then_dce = dce_block(then_body, &mut then_temps, &mut then_vars, eliminated);
+                let then_dce = dce_block(then_body, &mut then_temps, &mut then_vars, pure_tasks, eliminated);
 
                 let mut else_temps = live_temps.clone();
                 let mut else_vars = live_vars.clone();
-                let else_dce = dce_block(else_body, &mut else_temps, &mut else_vars, eliminated);
+                let else_dce = dce_block(else_body, &mut else_temps, &mut else_vars, pure_tasks, eliminated);
 
                 if then_dce.is_empty() && else_dce.is_empty() {
                     *eliminated += 1;
@@ -1608,7 +1707,7 @@ fn dce_block(
                 for arm in arms {
                     let mut arm_temps = live_temps.clone();
                     let mut arm_vars = live_vars.clone();
-                    let arm_dce = dce_block(arm.body, &mut arm_temps, &mut arm_vars, eliminated);
+                    let arm_dce = dce_block(arm.body, &mut arm_temps, &mut arm_vars, pure_tasks, eliminated);
                     merged_temps.extend(arm_temps);
                     merged_vars.extend(arm_vars);
                     kept_arms.push(IrMatchArm {
@@ -1633,7 +1732,7 @@ fn dce_block(
                     let mut iter_temps = loop_out_temps.clone();
                     let mut iter_vars = loop_out_vars.clone();
                     let mut dummy_elim = 0usize;
-                    let _ = dce_block(body.clone(), &mut iter_temps, &mut iter_vars, &mut dummy_elim);
+                    let _ = dce_block(body.clone(), &mut iter_temps, &mut iter_vars, pure_tasks, &mut dummy_elim);
                     if let IrRepeatKind::Times(ref c) = kind {
                         mark_val_live(c, &mut iter_temps, &mut iter_vars);
                     }
@@ -1646,7 +1745,7 @@ fn dce_block(
                     }
                 }
 
-                let body_dce = dce_block(body, &mut loop_out_temps, &mut loop_out_vars, eliminated);
+                let body_dce = dce_block(body, &mut loop_out_temps, &mut loop_out_vars, pure_tasks, eliminated);
                 live_temps.extend(loop_out_temps);
                 live_vars.extend(loop_out_vars);
                 if let IrRepeatKind::Times(ref c) = kind {
@@ -1672,7 +1771,7 @@ fn dce_block(
                     let mut iter_temps = loop_out_temps.clone();
                     let mut iter_vars = loop_out_vars.clone();
                     let mut dummy_elim = 0usize;
-                    let _ = dce_block(body.clone(), &mut iter_temps, &mut iter_vars, &mut dummy_elim);
+                    let _ = dce_block(body.clone(), &mut iter_temps, &mut iter_vars, pure_tasks, &mut dummy_elim);
                     iter_vars.remove(&item);
                     mark_val_live(&list, &mut iter_temps, &mut iter_vars);
 
@@ -1685,7 +1784,7 @@ fn dce_block(
                     }
                 }
 
-                let body_dce = dce_block(body, &mut loop_out_temps, &mut loop_out_vars, eliminated);
+                let body_dce = dce_block(body, &mut loop_out_temps, &mut loop_out_vars, pure_tasks, eliminated);
                 live_temps.extend(loop_out_temps);
                 live_vars.extend(loop_out_vars);
                 live_vars.remove(&item);
@@ -1705,7 +1804,7 @@ fn dce_block(
                 guard,
                 body,
             } => {
-                let guard = dce_guard(guard, live_temps, live_vars, eliminated);
+                let guard = dce_guard(guard, live_temps, live_vars, pure_tasks, eliminated);
                 let mut loop_out_temps = live_temps.clone();
                 let mut loop_out_vars = live_vars.clone();
                 for _ in 0..8 {
@@ -1716,6 +1815,7 @@ fn dce_block(
                         body.clone(),
                         &mut iter_temps,
                         &mut iter_vars,
+                        pure_tasks,
                         &mut dummy_elim,
                     );
                     iter_vars.remove(&item);
@@ -1730,7 +1830,7 @@ fn dce_block(
                     }
                 }
 
-                let body_dce = dce_block(body, &mut loop_out_temps, &mut loop_out_vars, eliminated);
+                let body_dce = dce_block(body, &mut loop_out_temps, &mut loop_out_vars, pure_tasks, eliminated);
                 live_temps.extend(loop_out_temps);
                 live_vars.extend(loop_out_vars);
                 live_vars.remove(&item);
@@ -1770,7 +1870,7 @@ fn dce_block(
                 target_is_decl,
                 guard,
             } => {
-                let guard = dce_guard(guard, live_temps, live_vars, eliminated);
+                let guard = dce_guard(guard, live_temps, live_vars, pure_tasks, eliminated);
                 if target_is_decl {
                     live_vars.remove(&target);
                 }
@@ -1789,7 +1889,7 @@ fn dce_block(
                 target_is_decl,
                 guard,
             } => {
-                let guard = dce_guard(guard, live_temps, live_vars, eliminated);
+                let guard = dce_guard(guard, live_temps, live_vars, pure_tasks, eliminated);
                 if target_is_decl {
                     live_vars.remove(&target);
                 }
@@ -1809,7 +1909,7 @@ fn dce_block(
                 target_is_decl,
                 guard,
             } => {
-                let guard = dce_guard(guard, live_temps, live_vars, eliminated);
+                let guard = dce_guard(guard, live_temps, live_vars, pure_tasks, eliminated);
                 if target_is_decl {
                     live_vars.remove(&target);
                 }
@@ -1829,7 +1929,7 @@ fn dce_block(
                 append,
                 guard,
             } => {
-                let guard = dce_guard(guard, live_temps, live_vars, eliminated);
+                let guard = dce_guard(guard, live_temps, live_vars, pure_tasks, eliminated);
                 mark_val_live(&content, live_temps, live_vars);
                 mark_val_live(&path, live_temps, live_vars);
                 kept_rev.push(IrInstr::Write {
@@ -1847,7 +1947,7 @@ fn dce_block(
                 target_is_decl,
                 guard,
             } => {
-                let guard = dce_guard(guard, live_temps, live_vars, eliminated);
+                let guard = dce_guard(guard, live_temps, live_vars, pure_tasks, eliminated);
                 if target_is_decl {
                     live_vars.remove(&target);
                 }
@@ -1867,7 +1967,7 @@ fn dce_block(
                 target_is_decl,
                 guard,
             } => {
-                let guard = dce_guard(guard, live_temps, live_vars, eliminated);
+                let guard = dce_guard(guard, live_temps, live_vars, pure_tasks, eliminated);
                 if target_is_decl {
                     live_vars.remove(&target);
                 }
@@ -1885,7 +1985,7 @@ fn dce_block(
                 target,
                 guard,
             } => {
-                let guard = dce_guard(guard, live_temps, live_vars, eliminated);
+                let guard = dce_guard(guard, live_temps, live_vars, pure_tasks, eliminated);
                 if let Some((ref name, is_decl)) = target {
                     if is_decl {
                         live_vars.remove(name);
@@ -1900,7 +2000,7 @@ fn dce_block(
             }
 
             IrInstr::RunExec { args, guard } => {
-                let guard = dce_guard(guard, live_temps, live_vars, eliminated);
+                let guard = dce_guard(guard, live_temps, live_vars, pure_tasks, eliminated);
                 mark_val_live(&args, live_temps, live_vars);
                 kept_rev.push(IrInstr::RunExec { args, guard });
             }
@@ -1912,7 +2012,7 @@ fn dce_block(
                 default_val,
                 guard,
             } => {
-                let guard = dce_guard(guard, live_temps, live_vars, eliminated);
+                let guard = dce_guard(guard, live_temps, live_vars, pure_tasks, eliminated);
                 if target_is_decl {
                     live_vars.remove(&target);
                 }
@@ -1936,7 +2036,7 @@ fn dce_block(
                 default_val,
                 guard,
             } => {
-                let guard = dce_guard(guard, live_temps, live_vars, eliminated);
+                let guard = dce_guard(guard, live_temps, live_vars, pure_tasks, eliminated);
                 if target_is_decl {
                     live_vars.remove(&target);
                 }
@@ -1997,7 +2097,7 @@ fn dce_block(
                 default_val,
                 guard,
             } => {
-                let guard = guard.map(|g| dce_guard(g, live_temps, live_vars, eliminated));
+                let guard = guard.map(|g| dce_guard(g, live_temps, live_vars, pure_tasks, eliminated));
                 if target_is_decl {
                     live_vars.remove(&target);
                 }
@@ -2026,7 +2126,7 @@ fn dce_block(
                 default_val,
                 guard,
             } => {
-                let guard = guard.map(|g| dce_guard(g, live_temps, live_vars, eliminated));
+                let guard = guard.map(|g| dce_guard(g, live_temps, live_vars, pure_tasks, eliminated));
                 if target_is_decl {
                     live_vars.remove(&target);
                 }
@@ -2052,7 +2152,7 @@ fn dce_block(
                 targets,
                 guard,
             } => {
-                let guard = dce_guard(guard, live_temps, live_vars, eliminated);
+                let guard = dce_guard(guard, live_temps, live_vars, pure_tasks, eliminated);
                 for (t, is_decl) in &targets {
                     if *is_decl {
                         live_vars.remove(t);
@@ -2080,7 +2180,7 @@ fn dce_block(
                     let mut iter_temps = loop_out_temps.clone();
                     let mut iter_vars = loop_out_vars.clone();
                     let mut dummy_elim = 0usize;
-                    let _ = dce_block(body.clone(), &mut iter_temps, &mut iter_vars, &mut dummy_elim);
+                    let _ = dce_block(body.clone(), &mut iter_temps, &mut iter_vars, pure_tasks, &mut dummy_elim);
                     iter_vars.remove(&item);
                     iter_vars.insert(map.clone());
 
@@ -2093,7 +2193,7 @@ fn dce_block(
                     }
                 }
 
-                let body_dce = dce_block(body, &mut loop_out_temps, &mut loop_out_vars, eliminated);
+                let body_dce = dce_block(body, &mut loop_out_temps, &mut loop_out_vars, pure_tasks, eliminated);
                 live_temps.extend(loop_out_temps);
                 live_vars.extend(loop_out_vars);
                 live_vars.remove(&item);
@@ -2115,7 +2215,7 @@ fn dce_block(
                 target_is_decl,
                 guard,
             } => {
-                let guard = dce_guard(guard, live_temps, live_vars, eliminated);
+                let guard = dce_guard(guard, live_temps, live_vars, pure_tasks, eliminated);
                 if target_is_decl {
                     live_vars.remove(&target);
                 }

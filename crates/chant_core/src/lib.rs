@@ -861,4 +861,79 @@ show "[total_keys]"
             .iter()
             .any(|d| d.code == "E001"));
     }
+
+    #[test]
+    fn rejects_non_exhaustive_enum_match_and_accepts_exhaustive_or_wildcard() {
+        let non_exhaustive = r#"
+enum Status:
+    IDLE
+    RUNNING
+    DONE
+
+task label(s: Status) -> TEXT:
+    match [s]:
+        Status.IDLE -> return "idle"
+        Status.RUNNING -> return "running"
+"#;
+        let errs = compile_frontend(non_exhaustive).expect_err("missing DONE must fail E013");
+        assert!(
+            errs.iter()
+                .any(|d| d.code == "E013" && d.reason.contains("Status.DONE")),
+            "expected E013 naming Status.DONE, got: {:?}",
+            errs
+        );
+
+        let exhaustive = r#"
+enum Status:
+    IDLE
+    RUNNING
+    DONE
+
+task label(s: Status) -> TEXT:
+    match [s]:
+        Status.IDLE -> return "idle"
+        Status.RUNNING -> return "running"
+        Status.DONE -> return "done"
+"#;
+        assert!(compile_frontend(exhaustive).is_ok());
+
+        let with_wildcard = r#"
+enum Status:
+    IDLE
+    RUNNING
+    DONE
+
+task label(s: Status) -> TEXT:
+    match [s]:
+        Status.IDLE -> return "idle"
+        _ -> return "other"
+"#;
+        assert!(compile_frontend(with_wildcard).is_ok());
+    }
+
+    #[test]
+    fn pure_aware_dce_drops_unused_pure_call_and_keeps_effect_call() {
+        let src = r#"
+task pure_double(x: NUMBER) -> NUMBER:
+    return [x] * 2
+
+task effect_log(x: NUMBER) -> NUMBER:
+    show "side=[x]"
+    return [x] + 1
+
+unused_pure: call pure_double(5)
+unused_effect: call effect_log(7)
+show "done"
+"#;
+        let checked = compile_frontend(src).expect("frontend check");
+        let ir = compile_to_ir(&checked);
+        assert!(
+            !ir.tasks.iter().any(|t| t.name == "pure_double"),
+            "unused pure task should be eliminated by pure-aware DCE + reachability"
+        );
+        assert!(
+            ir.tasks.iter().any(|t| t.name == "effect_log"),
+            "unused effectful task must be preserved"
+        );
+    }
 }

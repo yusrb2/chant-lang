@@ -3704,7 +3704,7 @@ static void chant_flag_list_add(ChantFlagList l, bool v) {
 
         if self.usage.uses_split_destruct {
             self.out.push_str(
-                r#"static inline int chant_split_n(ChantSlice s, ChantSlice sep, ChantSlice *out, size_t n) {
+                r#"static inline int chant_split_n(ChantSlice s, ChantSlice sep, ChantSlice * restrict out, size_t n) {
     if (n == 0) return 1;
     if (!s.ptr) {
         if (n == 1 && sep.len > 0) { out[0].ptr = ""; out[0].len = 0; return 1; }
@@ -4859,7 +4859,7 @@ CHANT_UNUSED static bool chant_regex_match_dyn_slice(ChantSlice s, ChantSlice pa
 
         if self.usage.uses_text_map || self.usage.uses_num_map {
             self.out.push_str(
-                r#"static inline uint64_t chant_hash_str_n(const char *s, size_t len) {
+                r#"static inline uint64_t chant_hash_str_n(const char * restrict s, size_t len) {
     uint64_t h = UINT64_C(14695981039346656037);
     for (size_t i = 0; i < len; i++) {
         h ^= (unsigned char)s[i];
@@ -4868,7 +4868,7 @@ CHANT_UNUSED static bool chant_regex_match_dyn_slice(ChantSlice s, ChantSlice pa
     return h;
 }
 
-CHANT_UNUSED static inline uint64_t chant_hash_str(const char *s) {
+CHANT_UNUSED static inline uint64_t chant_hash_str(const char * restrict s) {
     return chant_hash_str_n(s, strlen(s));
 }
 
@@ -4953,7 +4953,7 @@ CHANT_UNUSED static inline bool chant_text_map_has(ChantTextMap m, const char *k
     return chant_text_map_has_n(m, k, strlen(k));
 }
 
-CHANT_UNUSED static int chant_text_map_get_n(ChantTextMap m, const char *k, size_t klen, const char **out) {
+CHANT_UNUSED static int chant_text_map_get_n(ChantTextMap m, const char * restrict k, size_t klen, const char ** restrict out) {
     size_t idx = (size_t)(chant_hash_str_n(k, klen) & (m->cap - 1));
     while (m->keys[idx] != NULL) {
         if (m->keys[idx] != CHANT_TOMBSTONE && m->klens[idx] == klen && (klen == 0 || memcmp(m->keys[idx], k, klen) == 0)) {
@@ -4965,7 +4965,7 @@ CHANT_UNUSED static int chant_text_map_get_n(ChantTextMap m, const char *k, size
     return 0;
 }
 
-CHANT_UNUSED static inline int chant_text_map_get(ChantTextMap m, const char *k, const char **out) {
+CHANT_UNUSED static inline int chant_text_map_get(ChantTextMap m, const char * restrict k, const char ** restrict out) {
     return chant_text_map_get_n(m, k, strlen(k), out);
 }
 
@@ -5094,7 +5094,7 @@ CHANT_UNUSED static int chant_num_map_get_n(ChantNumMap m, const char *k, size_t
     return 0;
 }
 
-CHANT_UNUSED static inline int chant_num_map_get(ChantNumMap m, const char *k, double *out) {
+CHANT_UNUSED static inline int chant_num_map_get(ChantNumMap m, const char * restrict k, double * restrict out) {
     return chant_num_map_get_n(m, k, strlen(k), out);
 }
 
