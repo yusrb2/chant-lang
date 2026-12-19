@@ -71,6 +71,7 @@ struct UsageFlags {
     uses_now: bool,
     uses_timestamp: bool,
     uses_sleep: bool,
+    uses_int_math: bool,
     uses_os: bool,
     uses_arch: bool,
     uses_split: bool,
@@ -450,6 +451,10 @@ fn collect_temp_uses_block(
             IrInstr::EachMap { body, .. } | IrInstr::Defer(body) => {
                 collect_temp_uses_block(body, counts, exec_only);
             }
+            IrInstr::EachSlice { slice, body, .. } => {
+                collect_temp_uses_val(slice, counts, exec_only, false);
+                collect_temp_uses_block(body, counts, exec_only);
+            }
             IrInstr::Extract { source, guard, .. } => {
                 collect_temp_uses_val(source, counts, exec_only, false);
                 collect_temp_uses_guard(guard, counts, exec_only);
@@ -619,6 +624,7 @@ fn find_inline_exec_lists_blocks<'a>(
                     ..
                 }
                 | IrInstr::EachMap { body: b, .. }
+                | IrInstr::EachSlice { body: b, .. }
                 | IrInstr::Extract {
                     guard: IrGuard::Block(b),
                     ..
@@ -737,6 +743,7 @@ fn find_inline_show_interps(ir: &IrProgram) -> HashSet<u32> {
                     ..
                 }
                 | IrInstr::EachMap { body: b, .. }
+                | IrInstr::EachSlice { body: b, .. }
                 | IrInstr::Extract {
                     guard: IrGuard::Block(b),
                     ..
@@ -869,6 +876,7 @@ fn find_stack_interp_temps(
                 IrInstr::Each { body, .. }
                 | IrInstr::EachFileLine { body, .. }
                 | IrInstr::EachMap { body, .. }
+                | IrInstr::EachSlice { body, .. }
                 | IrInstr::Repeat { body, .. }
                 | IrInstr::Defer(body) => {
                     scan_stack_block(
@@ -1154,7 +1162,19 @@ fn analyze_block_usage(
                         MapValType::Text => u.uses_text_map = true,
                         MapValType::Number => u.uses_num_map = true,
                     },
-                    IrOp::Call { args, .. } => {
+                    IrOp::Call { name, args } => {
+                        if matches!(
+                            name.as_str(),
+                            "wrapping_add"
+                                | "wrapping_sub"
+                                | "wrapping_mul"
+                                | "checked_add"
+                                | "checked_sub"
+                                | "checked_mul"
+                        ) {
+                            u.uses_int_math = true;
+                            u.uses_stop = true;
+                        }
                         for a in args {
                             check_ir_val_args(a, u);
                         }
@@ -1697,6 +1717,18 @@ fn analyze_block_usage(
                     inline_show_interp,
                     stack_interp_temps,
                     loop_depth,
+                    u,
+                );
+            }
+            IrInstr::EachSlice { slice, body, .. } => {
+                u.uses_slice = true;
+                check_ir_val_args(slice, u);
+                analyze_block_usage(
+                    body,
+                    inline_exec_lists,
+                    inline_show_interp,
+                    stack_interp_temps,
+                    loop_depth + 1,
                     u,
                 );
             }
@@ -2243,6 +2275,10 @@ fn collect_vars_in_block(instrs: &[IrInstr], out: &mut HashSet<String>) {
             }
             IrInstr::EachMap { map, body, .. } => {
                 out.insert(map.clone());
+                collect_vars_in_block(body, out);
+            }
+            IrInstr::EachSlice { slice, body, .. } => {
+                collect_vars_in_val(slice, out);
                 collect_vars_in_block(body, out);
             }
             IrInstr::ListAdd { list, val, .. } | IrInstr::ListRemove { list, val, .. } => {
@@ -3082,6 +3118,7 @@ impl CEmitter {
             || self.usage.uses_num_map
             || self.usage.uses_perm_intern
             || self.usage.uses_perm_dup
+            || self.usage.uses_int_math
         {
             self.out.push_str("#include <stdint.h>\n");
         }
@@ -3727,6 +3764,79 @@ static void chant_flag_list_add(ChantFlagList l, bool v) {
         return (double)ts.tv_sec + ((double)ts.tv_nsec / 1e9);
     }
     return (double)time(NULL);
+#endif
+}
+
+"#,
+            );
+        }
+
+        if self.usage.uses_int_math {
+            self.out.push_str(
+                r#"CHANT_UNUSED static inline double chant_wrapping_add(double a, double b) {
+    return (double)((long long)((uint64_t)(long long)(a) + (uint64_t)(long long)(b)));
+}
+CHANT_UNUSED static inline double chant_wrapping_sub(double a, double b) {
+    return (double)((long long)((uint64_t)(long long)(a) - (uint64_t)(long long)(b)));
+}
+CHANT_UNUSED static inline double chant_wrapping_mul(double a, double b) {
+    return (double)((long long)((uint64_t)(long long)(a) * (uint64_t)(long long)(b)));
+}
+CHANT_UNUSED static inline double chant_checked_add(double a, double b) {
+#if !defined(CHANT_FAST_MATH) || defined(CHANT_CHECKED_MATH)
+#if defined(__GNUC__) || defined(__clang__)
+    long long r = 0;
+    if (CHANT_UNLIKELY(__builtin_add_overflow((long long)(a), (long long)(b), &r))) {
+        chant_stop("Integer overflow in checked_add");
+    }
+    return (double)r;
+#else
+    long long x = (long long)(a), y = (long long)(b);
+    if (CHANT_UNLIKELY((y > 0 && x > INT64_MAX - y) || (y < 0 && x < INT64_MIN - y))) {
+        chant_stop("Integer overflow in checked_add");
+    }
+    return (double)(x + y);
+#endif
+#else
+    return (double)((long long)(a) + (long long)(b));
+#endif
+}
+CHANT_UNUSED static inline double chant_checked_sub(double a, double b) {
+#if !defined(CHANT_FAST_MATH) || defined(CHANT_CHECKED_MATH)
+#if defined(__GNUC__) || defined(__clang__)
+    long long r = 0;
+    if (CHANT_UNLIKELY(__builtin_sub_overflow((long long)(a), (long long)(b), &r))) {
+        chant_stop("Integer overflow in checked_sub");
+    }
+    return (double)r;
+#else
+    long long x = (long long)(a), y = (long long)(b);
+    if (CHANT_UNLIKELY((y < 0 && x > INT64_MAX + y) || (y > 0 && x < INT64_MIN + y))) {
+        chant_stop("Integer overflow in checked_sub");
+    }
+    return (double)(x - y);
+#endif
+#else
+    return (double)((long long)(a) - (long long)(b));
+#endif
+}
+CHANT_UNUSED static inline double chant_checked_mul(double a, double b) {
+#if !defined(CHANT_FAST_MATH) || defined(CHANT_CHECKED_MATH)
+#if defined(__GNUC__) || defined(__clang__)
+    long long r = 0;
+    if (CHANT_UNLIKELY(__builtin_mul_overflow((long long)(a), (long long)(b), &r))) {
+        chant_stop("Integer overflow in checked_mul");
+    }
+    return (double)r;
+#else
+    long long x = (long long)(a), y = (long long)(b);
+    if (CHANT_UNLIKELY(x != 0 && y != 0 && (x > INT64_MAX / y || x < INT64_MIN / y))) {
+        chant_stop("Integer overflow in checked_mul");
+    }
+    return (double)(x * y);
+#endif
+#else
+    return (double)((long long)(a) * (long long)(b));
 #endif
 }
 
@@ -6884,6 +6994,101 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
                 }
             }
 
+            IrInstr::EachSlice {
+                label,
+                item,
+                slice,
+                body,
+            } => {
+                let sl_expr = self.val_as_slice_expr(slice);
+                let sl_var = self.next_tmp("sl");
+                let len_var = self.next_tmp("len");
+                let idx_var = self.next_tmp("i");
+                let brk_lbl = (label.is_some() || block_has_break_in_match(body))
+                    .then(|| self.next_tmp("brk"));
+                let cont_lbl = label.as_ref().map(|_| self.next_tmp("cont"));
+                let reset_arena = block_allocates_in_arena(
+                    body,
+                    &self.inline_exec_lists,
+                    &self.inline_show_interp,
+                    &self.stack_interp_temps,
+                ) && !mutates_enclosing_loop_state(body, self.loop_depth, &self.declared_vars);
+                let mark_var = if reset_arena {
+                    let m = self.next_tmp("mark");
+                    self.indent(level);
+                    let _ = writeln!(self.out, "ChantArenaMark {m} = chant_arena_mark();");
+                    Some(m)
+                } else {
+                    None
+                };
+
+                self.indent(level);
+                let _ = writeln!(self.out, "ChantSlice {sl_var} = {sl_expr};");
+                self.indent(level);
+                let _ = writeln!(self.out, "size_t {len_var} = {sl_var}.len;");
+                self.indent(level);
+                let _ = writeln!(
+                    self.out,
+                    "for (size_t {idx_var} = 0; {idx_var} < {len_var}; {idx_var}++) {{"
+                );
+                if let Some(ref m) = mark_var {
+                    self.indent(level + 1);
+                    let _ = writeln!(self.out, "chant_arena_reset({m});");
+                }
+                self.loop_depth += 1;
+                self.active_loop_breaks
+                    .push((brk_lbl.clone(), self.switch_depth));
+                if let Some(ref m) = mark_var {
+                    self.active_loop_marks.push(m.clone());
+                }
+                self.active_loop_targets.push(LoopTarget {
+                    user_label: label.clone(),
+                    brk_c: brk_lbl.clone(),
+                    cont_c: cont_lbl.clone(),
+                    brk_stream_len: self.active_stream_cleanups.len(),
+                    cont_stream_len: self.active_stream_cleanups.len(),
+                    loop_marks_len: self.active_loop_marks.len(),
+                });
+                self.push_scope();
+                let item_c = self.declare_c_var(item, Type::Slice);
+                if let Some(sv) = self.slice_vars.last_mut() {
+                    sv.insert(item_c.clone());
+                }
+                if let Some(imm) = self.immutable_vars.last_mut() {
+                    imm.insert(item.clone());
+                }
+                self.indent(level + 1);
+                let _ = writeln!(
+                    self.out,
+                    "CHANT_UNUSED ChantSlice {item_c} = {{ {sl_var}.ptr + {idx_var}, 1u }};"
+                );
+                self.emit_block(body, level + 1);
+                if let Some(ref cl) = cont_lbl {
+                    self.indent(level + 1);
+                    let _ = writeln!(self.out, "if (0) goto {cl};");
+                    self.indent(level + 1);
+                    let _ = writeln!(self.out, "{cl}: ;");
+                }
+                self.pop_scope();
+                self.active_loop_targets.pop();
+                if mark_var.is_some() {
+                    self.active_loop_marks.pop();
+                }
+                self.active_loop_breaks.pop();
+                self.loop_depth -= 1;
+                self.indent(level);
+                self.out.push_str("}\n");
+                if let Some(lbl) = brk_lbl {
+                    self.indent(level);
+                    let _ = writeln!(self.out, "if (0) goto {lbl};");
+                    self.indent(level);
+                    let _ = writeln!(self.out, "{lbl}: ;");
+                }
+                if let Some(m) = mark_var {
+                    self.indent(level);
+                    let _ = writeln!(self.out, "chant_arena_reset({m});");
+                }
+            }
             IrInstr::EachMap { label, item, map, body, .. } => {
                 let map_c = self.lookup_c_var(map);
                 let idx_var = self.next_tmp("mi");
@@ -7331,7 +7536,19 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
                         }
                     })
                     .collect();
-                format!("chant_task_{name}({})", args_c.join(", "))
+                if matches!(
+                    name.as_str(),
+                    "wrapping_add"
+                        | "wrapping_sub"
+                        | "wrapping_mul"
+                        | "checked_add"
+                        | "checked_sub"
+                        | "checked_mul"
+                ) {
+                    format!("chant_{name}({})", args_c.join(", "))
+                } else {
+                    format!("chant_task_{name}({})", args_c.join(", "))
+                }
             }
             IrOp::Now => "chant_now()".to_string(),
             IrOp::Timestamp => "chant_timestamp()".to_string(),
@@ -7631,15 +7848,17 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
                             args.push(format!("chant_norm_zero({val_c})"));
                         }
                     }
+                    Type::Slice => {
+                        let s_expr = self.val_as_slice_expr(val);
+                        fmt_str.push_str("%.*s");
+                        args.push(format!(
+                            "(int)(({s_expr}).len), (({s_expr}).ptr ? ({s_expr}).ptr : \"\")"
+                        ));
+                    }
                     _ => {
                         let val_c = self.val_to_c(val);
                         match ty {
-                            Type::Slice => {
-                                fmt_str.push_str("%.*s");
-                                args.push(format!(
-                                    "(int)({val_c}.len), ({val_c}.ptr ? {val_c}.ptr : \"\")"
-                                ));
-                            }
+                            Type::Slice => unreachable!(),
                             _ => {
                                 fmt_str.push_str("%s");
                                 match ty {
@@ -8103,6 +8322,7 @@ fn block_has_break_in_match(instrs: &[IrInstr]) -> bool {
                 IrInstr::Each { .. }
                 | IrInstr::EachFileLine { .. }
                 | IrInstr::EachMap { .. }
+                | IrInstr::EachSlice { .. }
                 | IrInstr::Repeat { .. } => {}
                 IrInstr::Ask { guard, .. }
                 | IrInstr::ToNumber { guard, .. }
@@ -8170,6 +8390,7 @@ fn is_inlineable_task(task: &IrTask) -> bool {
                 IrInstr::Each { .. }
                 | IrInstr::EachFileLine { .. }
                 | IrInstr::EachMap { .. }
+                | IrInstr::EachSlice { .. }
                 | IrInstr::Repeat { .. }
                 | IrInstr::RunShell { .. }
                 | IrInstr::RunExec { .. }
@@ -8396,6 +8617,7 @@ fn instr_uses_temp_immediately(instr: &IrInstr, dst: u32) -> bool {
         | IrInstr::Match { target: cond, .. } => val_is_temp(cond, dst),
         IrInstr::CallTask { args, .. } => args.iter().any(|a| val_is_temp(a, dst)),
         IrInstr::Each { list, .. } => val_is_temp(list, dst),
+        IrInstr::EachSlice { slice, .. } => val_is_temp(slice, dst),
         IrInstr::EachFileLine { path, .. } => val_is_temp(path, dst),
         IrInstr::Repeat {
             kind: IrRepeatKind::Times(c),
@@ -8445,6 +8667,25 @@ do cold_log("done")
         assert!(c_code.contains("CHANT_ALWAYS_INLINE"));
         assert!(c_code.contains("CHANT_COLD CHANT_NOINLINE"), "c_code:\n{c_code}");
         assert!(c_code.contains("const ChantSlice v_s"));
+    }
+
+    #[test]
+    fn emits_bce_slice_loop_without_per_iter_bounds_check_and_keeps_manual_slice_bounds() {
+        let src = r#"
+s: TEXT = "abcd"
+sl: SLICE = [s][0..3]
+mut count: NUMBER = 0
+each ch in [sl]:
+    if [ch] != "":
+        count += 1
+show "[count]"
+"#;
+        let checked = compile_frontend(src).expect("frontend");
+        let c_code = emit_c(&checked);
+        assert!(c_code.contains("size_t _chant_len_"), "c_code:\n{c_code}");
+        assert!(c_code.contains(".len;"));
+        assert!(c_code.contains(".ptr + _chant_i_"));
+        assert!(c_code.contains("CHANT_UNLIKELY(lo > s.len)"));
     }
 }
 

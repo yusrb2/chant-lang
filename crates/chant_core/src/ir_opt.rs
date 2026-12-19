@@ -72,6 +72,7 @@ fn block_is_pure(instrs: &[IrInstr], pure_tasks: &HashSet<String>) -> bool {
             IrInstr::Repeat { body, .. }
             | IrInstr::Each { body, .. }
             | IrInstr::EachMap { body, .. }
+            | IrInstr::EachSlice { body, .. }
             | IrInstr::Defer(body) => {
                 if !block_is_pure(body, pure_tasks) {
                     return false;
@@ -228,6 +229,7 @@ pub fn reachable_task_names(ir: &IrProgram, include_tests: bool) -> HashSet<Stri
                 }
                 IrInstr::Each { body, .. }
                 | IrInstr::EachMap { body, .. }
+                | IrInstr::EachSlice { body, .. }
                 | IrInstr::Repeat { body, .. }
                 | IrInstr::Defer(body) => scan_block(body, out),
                 IrInstr::EachFileLine { guard, body, .. } => {
@@ -948,6 +950,31 @@ fn fold_block(
                     body: child_body,
                 });
             }
+            IrInstr::EachSlice {
+                label,
+                item,
+                slice,
+                body,
+            } => {
+                let slice = resolve_val(&slice, const_temps, const_vars, stats);
+                let mut child_vars = const_vars.clone();
+                child_vars.remove(&item);
+                let mut child_body = Vec::with_capacity(body.len());
+                fold_block(
+                    body,
+                    &mut const_temps.clone(),
+                    &mut child_vars,
+                    &mut not_origins.clone(),
+                    &mut child_body,
+                    stats,
+                );
+                out.push(IrInstr::EachSlice {
+                    label,
+                    item,
+                    slice,
+                    body: child_body,
+                });
+            }
 
             IrInstr::Extract {
                 literals,
@@ -1532,6 +1559,7 @@ fn count_instrs(instrs: &[IrInstr]) -> usize {
             }
             IrInstr::Each { body, .. }
             | IrInstr::EachMap { body, .. }
+            | IrInstr::EachSlice { body, .. }
             | IrInstr::Repeat { body, .. }
             | IrInstr::Defer(body) => {
                 count += count_instrs(body);
@@ -2264,6 +2292,44 @@ fn dce_block(
                     item,
                     map,
                     val_ty,
+                    body: body_dce,
+                });
+            }
+            IrInstr::EachSlice {
+                label,
+                item,
+                slice,
+                body,
+            } => {
+                let mut loop_out_temps = live_temps.clone();
+                let mut loop_out_vars = live_vars.clone();
+                for _ in 0..8 {
+                    let mut iter_temps = loop_out_temps.clone();
+                    let mut iter_vars = loop_out_vars.clone();
+                    let mut dummy_elim = 0usize;
+                    let _ = dce_block(body.clone(), &mut iter_temps, &mut iter_vars, pure_tasks, &mut dummy_elim);
+                    iter_vars.remove(&item);
+                    mark_val_live(&slice, &mut iter_temps, &mut iter_vars);
+
+                    let prev_t_len = loop_out_temps.len();
+                    let prev_v_len = loop_out_vars.len();
+                    loop_out_temps.extend(iter_temps);
+                    loop_out_vars.extend(iter_vars);
+                    if loop_out_temps.len() == prev_t_len && loop_out_vars.len() == prev_v_len {
+                        break;
+                    }
+                }
+
+                let body_dce = dce_block(body, &mut loop_out_temps, &mut loop_out_vars, pure_tasks, eliminated);
+                live_temps.extend(loop_out_temps);
+                live_vars.extend(loop_out_vars);
+                live_vars.remove(&item);
+                mark_val_live(&slice, live_temps, live_vars);
+
+                kept_rev.push(IrInstr::EachSlice {
+                    label,
+                    item,
+                    slice,
                     body: body_dce,
                 });
             }

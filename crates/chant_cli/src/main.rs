@@ -1115,6 +1115,17 @@ fn inspect_tasks(program: &Program<'_>) -> Vec<(String, bool)> {
 }
 
 pub(crate) fn task_is_pure<'a>(program: &Program<'a>, name: &'a str, visiting: &mut HashSet<&'a str>) -> bool {
+    if matches!(
+        name,
+        "wrapping_add"
+            | "wrapping_sub"
+            | "wrapping_mul"
+            | "checked_add"
+            | "checked_sub"
+            | "checked_mul"
+    ) {
+        return true;
+    }
     if !visiting.insert(name) {
         return true;
     }
@@ -1861,6 +1872,7 @@ fn cmd_build(args: &[String]) -> i32 {
     let mut debug_build = false;
     let mut size_opt = false;
     let mut native_arch = false;
+    let mut checked_math = false;
     let mut show_stats = false;
     let mut no_cache = false;
 
@@ -1902,6 +1914,10 @@ fn cmd_build(args: &[String]) -> i32 {
             }
             "--native" => {
                 native_arch = true;
+                i += 1;
+            }
+            "--checked-math" => {
+                checked_math = true;
                 i += 1;
             }
             "--stats" => {
@@ -1957,6 +1973,7 @@ fn cmd_build(args: &[String]) -> i32 {
         native: native_arch,
         debug: debug_build,
         sanitize: false,
+        checked_math,
     };
     let key = fnv1a_64_build_key(loaded, "build", opts, static_build, musl_build);
     let cache_dir = resolve_cache_dir();
@@ -2162,6 +2179,7 @@ struct BuildOptions {
     native: bool,
     debug: bool,
     sanitize: bool,
+    checked_math: bool,
 }
 
 fn run_binary_with_env(
@@ -2228,6 +2246,11 @@ fn compile_c_with_opts(c_code: String, out: &Path, opts: BuildOptions) -> Result
         };
         if opts.native {
             v.push("-march=native");
+        }
+        if opts.checked_math || !opts.release {
+            v.push("-DCHANT_CHECKED_MATH");
+        } else {
+            v.push("-DCHANT_FAST_MATH");
         }
         v.extend_from_slice(&[
             "-std=c99",

@@ -42,6 +42,7 @@ pub fn emit_rust_from_ir(ir: &IrProgram) -> String {
                 | IrInstr::MapRemove { .. }
                 | IrInstr::MapGet { .. }
                 | IrInstr::EachMap { .. }
+                | IrInstr::EachSlice { .. }
                 | IrInstr::Extract { .. }
         )
     });
@@ -245,6 +246,7 @@ fn any_instr_matches(ir: &IrProgram, pred: &dyn Fn(&IrInstr) -> bool) -> bool {
                     ..
                 }
                 | IrInstr::EachMap { body: b, .. }
+                | IrInstr::EachSlice { body: b, .. }
                 | IrInstr::Extract { guard: IrGuard::Block(b), .. } => {
                     if walk(b, pred) {
                         return true;
@@ -393,7 +395,9 @@ fn any_val_matches(ir: &IrProgram, pred: &dyn Fn(&IrValue) -> bool) -> bool {
                 IrInstr::SplitDestruct {
                     text, sep, guard, ..
                 } => pred(text) || pred(sep) || walk_guard(guard, pred),
-                IrInstr::EachMap { body, .. } | IrInstr::Defer(body) => walk(body, pred),
+                IrInstr::EachMap { body, .. }
+                | IrInstr::EachSlice { body, .. }
+                | IrInstr::Defer(body) => walk(body, pred),
                 IrInstr::Extract { source, guard, .. } => pred(source) || walk_guard(guard, pred),
                 IrInstr::Assert { cond, .. } => pred(cond),
                 IrInstr::CallTask { args, .. } => args.iter().any(pred),
@@ -624,7 +628,9 @@ fn count_uses_block(instrs: &[IrInstr], uses: &mut HashMap<u32, usize>) {
                 count_val(sep, uses);
                 count_uses_guard(guard, uses);
             }
-            IrInstr::EachMap { body, .. } | IrInstr::Defer(body) => count_uses_block(body, uses),
+            IrInstr::EachMap { body, .. }
+            | IrInstr::EachSlice { body, .. }
+            | IrInstr::Defer(body) => count_uses_block(body, uses),
             IrInstr::Extract { source, guard, .. } => {
                 count_val(source, uses);
                 count_uses_guard(guard, uses);
@@ -1341,6 +1347,17 @@ impl RustEmitter {
                 }
             }
 
+            IrInstr::EachSlice { item, slice, body, .. } => {
+                let sl_rs = self.val_to_rust(slice);
+                self.indent(level);
+                let _ = writeln!(self.out, "for {item} in {sl_rs}.as_bytes() {{");
+                self.push_scope();
+                self.mark_declared(item);
+                self.emit_block(body, level + 1);
+                self.pop_scope();
+                self.indent(level);
+                self.out.push_str("}\n");
+            }
             IrInstr::EachMap { item, map, body, .. } => {
                 self.indent(level);
                 let _ = writeln!(self.out, "for {item} in {map}.keys() {{");

@@ -377,6 +377,88 @@ pub fn validate_align_power_of_two(n: f64, span: Span) -> Result<u32, Diagnostic
     Ok(val)
 }
 
+/// Field descriptor for compile-time struct layout & padding analysis.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StructFieldLayout<'a> {
+    pub name: &'a str,
+    pub size: usize,
+    pub align: usize,
+}
+
+/// Result of compile-time struct padding analysis.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StructPaddingReport {
+    pub actual_size: usize,
+    pub optimal_size: usize,
+    pub wasted_padding: usize,
+    pub recommended_order: Vec<String>,
+    pub warning: Option<Diagnostic>,
+}
+
+fn compute_layout_size(fields: &[&StructFieldLayout<'_>]) -> (usize, usize) {
+    let mut offset = 0usize;
+    let mut max_align = 1usize;
+    let mut padding = 0usize;
+    for f in fields {
+        let a = f.align.max(1);
+        max_align = max_align.max(a);
+        let pad = (a - (offset % a)) % a;
+        padding += pad;
+        offset += pad + f.size;
+    }
+    let tail_pad = (max_align - (offset % max_align)) % max_align;
+    padding += tail_pad;
+    (offset + tail_pad, padding)
+}
+
+/// Analyzes struct field padding and emits an educational `[W007]` warning if
+/// reordering fields by descending alignment saves >= 8 bytes or > 25% of struct size.
+pub fn analyze_struct_padding(
+    struct_name: &str,
+    fields: &[StructFieldLayout<'_>],
+    attrs: LayoutAttrs,
+    is_repr_c: bool,
+    span: Span,
+) -> StructPaddingReport {
+    let refs: Vec<&StructFieldLayout<'_>> = fields.iter().collect();
+    let (actual_size, actual_pad) = compute_layout_size(&refs);
+    if attrs.packed || is_repr_c || fields.is_empty() {
+        return StructPaddingReport {
+            actual_size,
+            optimal_size: actual_size,
+            wasted_padding: if attrs.packed { 0 } else { actual_pad },
+            recommended_order: fields.iter().map(|f| f.name.to_string()).collect(),
+            warning: None,
+        };
+    }
+    let mut sorted = refs;
+    sorted.sort_by(|a, b| b.align.cmp(&a.align).then_with(|| b.size.cmp(&a.size)));
+    let (optimal_size, optimal_pad) = compute_layout_size(&sorted);
+    let saved = actual_size.saturating_sub(optimal_size);
+    let wasted = actual_pad.saturating_sub(optimal_pad);
+    let recommended_order: Vec<String> = sorted.iter().map(|f| f.name.to_string()).collect();
+    let warning = if saved >= 8 || (actual_size > 0 && saved * 4 > actual_size) {
+        Some(Diagnostic::warning(
+            "W007",
+            "Suboptimal Struct Memory Layout",
+            format!(
+                "Struct `{struct_name}` uses {actual_size} bytes ({wasted} bytes of avoidable padding); reordering fields reduces it to {optimal_size} bytes (saves {saved} bytes)."
+            ),
+            format!("Order fields by descending alignment: {}.", recommended_order.join(", ")),
+            span,
+        ))
+    } else {
+        None
+    };
+    StructPaddingReport {
+        actual_size,
+        optimal_size,
+        wasted_padding: wasted,
+        recommended_order,
+        warning,
+    }
+}
+
 /// Typed parameter inside a `task` definition.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskParam<'src> {

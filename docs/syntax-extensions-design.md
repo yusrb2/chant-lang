@@ -40,7 +40,10 @@
    - **Function Attributes:** `#[inline]`, `#[inline(always)]`, `#[inline(never)]`, and `#[cold]` on `task` declarations emit `inline`, `CHANT_ALWAYS_INLINE`, `CHANT_NOINLINE`, and `CHANT_COLD`, with `CHANT_COLD` applied to `chant_stop`.
    - **Pure Qualifiers:** `[pure]` tasks emit `const ChantSlice` on read-only slice parameters and `const char * CHANT_RESTRICT` on non-aliasing single-pointer `TEXT` parameters.
    - **Runtime Header (`runtime/chant_runtime.h`):** Provides `ChantBumpArena` ($O(1)$ bump allocation and $O(1)$ reset for CGI requests and scratch JSON parsing) and `ChantShortStr` (23-byte inline SSO stack buffer preserving `ChantSlice` ABI).
-   - **Layout Validation:** `#[align(N)]` validates positive power-of-two integer alignments (`[P059]` otherwise); `#[packed]` is parsed and reserved for `struct` declarations.
+   - **Layout Validation & Padding Analyzer:** `#[align(N)]` validates positive power-of-two integer alignments (`[P059]` otherwise); `#[packed]` is parsed and reserved for `struct` declarations; `ast::analyze_struct_padding` computes field alignment/padding and emits `[W007]` when reordering saves >= 8 bytes or > 25%.
+   - **Bounds-Check Elimination (BCE):** `each ch in [slice]:` caches `slice.len` before the loop and indexes `slice.ptr[i]` directly without per-iteration bounds checks, while `s[a..b]` retains `CHANT_UNLIKELY` bounds clamping.
+   - **Checked & Wrapping Integer Math:** Built-in `[pure]` intrinsics `wrapping_add/sub/mul` (64-bit wrap-around) and `checked_add/sub/mul` (overflow trap via `__builtin_*_overflow` in debug/`chant test`/`--checked-math`, fast path in `--release`).
+   - **Active Guardrails:** `[E002]` (immutable-by-default), `[E001]` (no implicit type coercion), `[E008]`/`[W005]` (same-scope redeclaration error & cross-scope shadowing warning), `[E005]` (max nesting depth 3), and `[E004]` (mandatory error guards).
 
 ---
 

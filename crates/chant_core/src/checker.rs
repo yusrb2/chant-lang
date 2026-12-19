@@ -1298,14 +1298,15 @@ impl<'src> Checker<'src> {
                 list_span,
                 body,
             } => {
-                let (elem_ty, list_tainted) = if let Some(list_idx) = self.lookup(list) {
+                let (item_ty, list_tainted) = if let Some(list_idx) = self.lookup(list) {
                     self.sym_reads[list_idx] += 1;
                     self.sym_each_reads[list_idx] += 1;
                     let (list_ty, tainted) =
                         (self.symbols[list_idx].ty, self.symbols[list_idx].tainted);
                     match list_ty {
-                        Type::List(Some(et)) => (et, tainted),
-                        Type::MapText | Type::MapNumber => (ElemType::Text, tainted),
+                        Type::List(Some(et)) => (et.to_type(), tainted),
+                        Type::MapText | Type::MapNumber => (Type::Text, tainted),
+                        Type::Slice | Type::Text => (Type::Slice, tainted),
                         Type::List(None) => {
                             self.diags.push(Diagnostic::error(
                                 "E001",
@@ -1322,15 +1323,15 @@ impl<'src> Checker<'src> {
                             self.diags.push(Diagnostic::error(
                                 "E001",
                                 "Strict Type Lock Violation",
-                                format!("`each` requires a LIST or MAP to iterate over, but `{list}` is {other}."),
-                                "Pass a LIST or MAP variable after `in`.",
+                                format!("`each` requires a LIST, MAP, TEXT, or SLICE to iterate over, but `{list}` is {other}."),
+                                "Pass a LIST, MAP, TEXT, or SLICE variable after `in`.",
                                 list_span,
                             ));
                             return;
                         }
                     }
                 } else if list == "args" {
-                    (ElemType::Text, true)
+                    (Type::Text, true)
                 } else {
                     self.diags.push(Diagnostic::error(
                         "E007",
@@ -1348,7 +1349,7 @@ impl<'src> Checker<'src> {
                 self.push_scope();
                 self.declare(Symbol {
                     name: item,
-                    ty: elem_ty.to_type(),
+                    ty: item_ty,
                     mutable: false,
                     tainted: list_tainted,
                     scope: self.current_scope_label.clone(),
@@ -3528,6 +3529,53 @@ impl<'src> Checker<'src> {
             arg_evals.push((arg_id, ev));
         }
 
+        if matches!(
+            name,
+            "wrapping_add"
+                | "wrapping_sub"
+                | "wrapping_mul"
+                | "checked_add"
+                | "checked_sub"
+                | "checked_mul"
+        ) {
+            if !expect_value {
+                self.diags.push(Diagnostic::error(
+                    "E001",
+                    "Unused Math Intrinsic Result",
+                    format!("`{name}` returns a NUMBER and cannot be called as a statement."),
+                    format!("Assign the result, e.g. `res: NUMBER = call {name}(a, b)`."),
+                    name_span,
+                ));
+            }
+            if arg_evals.len() != 2 {
+                self.diags.push(Diagnostic::error(
+                    "E001",
+                    "Wrong Argument Count",
+                    format!("`{name}` expects 2 NUMBER arguments, got {}.", arg_evals.len()),
+                    format!("Call `{name}(a, b)` with 2 NUMBER values."),
+                    name_span,
+                ));
+            } else {
+                for (arg_id, ev) in &arg_evals {
+                    if let Some(ty) = ev.ty {
+                        if ty != Type::Number {
+                            self.diags.push(Diagnostic::error(
+                                "E001",
+                                "Strict Type Lock Violation",
+                                format!("`{name}` requires NUMBER arguments, found {ty}."),
+                                "Pass NUMBER values.",
+                                self.program.expr(*arg_id).span,
+                            ));
+                        }
+                    }
+                }
+            }
+            return ExprEval {
+                ty: Some(Type::Number),
+                tainted: any_tainted,
+            };
+        }
+
         let Some(sig_idx) = self.tasks.iter().position(|t| t.name == name) else {
             self.diags.push(Diagnostic::error(
                 "E007",
@@ -3701,6 +3749,17 @@ pub fn task_body_is_pure<'src>(
     task_name: &'src str,
     visiting: &mut std::collections::HashSet<&'src str>,
 ) -> bool {
+    if matches!(
+        task_name,
+        "wrapping_add"
+            | "wrapping_sub"
+            | "wrapping_mul"
+            | "checked_add"
+            | "checked_sub"
+            | "checked_mul"
+    ) {
+        return true;
+    }
     if !visiting.insert(task_name) {
         return true;
     }

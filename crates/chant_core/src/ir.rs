@@ -348,6 +348,12 @@ pub enum IrInstr {
         val_ty: MapValType,
         body: Vec<IrInstr>,
     },
+    EachSlice {
+        label: Option<String>,
+        item: String,
+        slice: IrValue,
+        body: Vec<IrInstr>,
+    },
     Extract {
         literals: Vec<String>,
         keys: Vec<String>,
@@ -845,6 +851,21 @@ impl<'a, 'src> Lowerer<'a, 'src> {
             } => {
                 let ir_label = label.map(|s| s.to_string());
                 match self.lookup_var(list).map(|v| v.ty) {
+                    Some(Type::Slice | Type::Text) => {
+                        self.push_scope();
+                        self.register_var(item, Type::Slice);
+                        self.loop_depth += 1;
+                        let mut ir_body = Vec::with_capacity(body.len());
+                        self.lower_block(&body, &mut ir_body);
+                        self.loop_depth -= 1;
+                        self.pop_scope();
+                        out.push(IrInstr::EachSlice {
+                            label: ir_label,
+                            item: item.to_string(),
+                            slice: IrValue::Var(list.to_string()),
+                            body: ir_body,
+                        });
+                    }
                     Some(Type::MapText) => {
                         self.push_scope();
                         self.register_var(item, Type::Text);
@@ -2396,6 +2417,18 @@ fn format_instr(instr: &IrInstr, level: usize, out: &mut String) {
                 let _ = write!(out, "{l}: ");
             }
             let _ = writeln!(out, "each_key {item} in {map}<{}>:", val_ty.to_type());
+            format_block(body, level + 1, out);
+        }
+        IrInstr::EachSlice {
+            label,
+            item,
+            slice,
+            body,
+        } => {
+            if let Some(l) = label {
+                let _ = write!(out, "{l}: ");
+            }
+            let _ = writeln!(out, "each_byte {item}: SLICE in {slice}:");
             format_block(body, level + 1, out);
         }
         IrInstr::Extract {

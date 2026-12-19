@@ -1175,3 +1175,88 @@ int main(void) {{
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn e2e_slice_bce_and_checked_wrapping_math() {
+    let chant_bin = env!("CARGO_BIN_EXE_chant");
+    let tmp_dir = std::env::temp_dir().join(format!("chant_e2e_bce_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).expect("create tmp dir");
+
+    let script = tmp_dir.join("bce.chs");
+    let bin = tmp_dir.join("bce_bin");
+    std::fs::write(
+        &script,
+        r#"s: TEXT = "hello!"
+sl: SLICE = [s][1..5]
+mut n: NUMBER = 0
+each ch in [sl]:
+    show "[ch]"
+    n += 1
+w: NUMBER = call wrapping_add(9223372036854775807, 1)
+c: NUMBER = call checked_add(40, 2)
+show "n=[n] w=[w] c=[c]"
+"#,
+    )
+    .expect("write bce.chs");
+
+    let check = std::process::Command::new(chant_bin)
+        .args(["check", "--strict", script.to_str().unwrap()])
+        .output()
+        .expect("check --strict");
+    assert!(
+        check.status.success(),
+        "check --strict failed: {}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+
+    let build = std::process::Command::new(chant_bin)
+        .args([
+            "build",
+            "--checked-math",
+            script.to_str().unwrap(),
+            "-o",
+            bin.to_str().unwrap(),
+        ])
+        .output()
+        .expect("build bce.chs");
+    assert!(
+        build.status.success(),
+        "build failed: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    let run = std::process::Command::new(&bin)
+        .output()
+        .expect("run bce_bin");
+    assert!(run.status.success());
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert_eq!(stdout, "e\nl\nl\no\nn=4 w=-9.22337203685478e+18 c=42\n");
+
+    // Verify checked_add panics on overflow with --checked-math
+    let ovf_script = tmp_dir.join("ovf.chs");
+    let ovf_bin = tmp_dir.join("ovf_bin");
+    std::fs::write(
+        &ovf_script,
+        "x: NUMBER = call checked_add(9223372036854775807, 1)\nshow \"[x]\"\n",
+    )
+    .expect("write ovf.chs");
+    let ovf_build = std::process::Command::new(chant_bin)
+        .args([
+            "build",
+            "--checked-math",
+            ovf_script.to_str().unwrap(),
+            "-o",
+            ovf_bin.to_str().unwrap(),
+        ])
+        .output()
+        .expect("build ovf.chs");
+    assert!(ovf_build.status.success());
+    let ovf_run = std::process::Command::new(&ovf_bin)
+        .output()
+        .expect("run ovf_bin");
+    assert!(!ovf_run.status.success(), "expected overflow trap");
+    assert!(String::from_utf8_lossy(&ovf_run.stderr).contains("Integer overflow"));
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

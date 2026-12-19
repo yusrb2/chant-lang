@@ -1229,4 +1229,52 @@ do slow_err("warn")
         let errs = compile_frontend(bad_align).unwrap_err();
         assert!(errs.iter().any(|d| d.code == "P059"), "got: {errs:?}");
     }
+
+    #[test]
+    fn struct_padding_analyzer_detects_wasted_bytes_and_skips_packed() {
+        let fields = [
+            ast::StructFieldLayout { name: "a", size: 1, align: 1 },
+            ast::StructFieldLayout { name: "b", size: 8, align: 8 },
+            ast::StructFieldLayout { name: "c", size: 1, align: 1 },
+        ];
+        let rep = ast::analyze_struct_padding(
+            "Packet",
+            &fields,
+            ast::LayoutAttrs::default(),
+            false,
+            span::Span::new(1, 1, 10),
+        );
+        assert_eq!(rep.actual_size, 24);
+        assert_eq!(rep.optimal_size, 16);
+        assert_eq!(rep.wasted_padding, 8);
+        assert_eq!(rep.recommended_order, vec!["b", "a", "c"]);
+        let w = rep.warning.expect("expected W007 padding warning");
+        assert_eq!(w.code, "W007");
+
+        let packed = ast::analyze_struct_padding(
+            "Packet",
+            &fields,
+            ast::LayoutAttrs { align: None, packed: true },
+            false,
+            span::Span::new(1, 1, 10),
+        );
+        assert!(packed.warning.is_none());
+    }
+
+    #[test]
+    fn wrapping_and_checked_math_typecheck_and_purity() {
+        let valid = r#"
+a: NUMBER = call wrapping_add(10, 20)
+b: NUMBER = call wrapping_sub([a], 5)
+c: NUMBER = call wrapping_mul([b], 2)
+d: NUMBER = call checked_add(1, 2)
+show "[c] [d]"
+"#;
+        let checked = compile_frontend(valid).expect("math intrinsics must pass");
+        let _ = compile_to_ir(&checked);
+
+        let bad = "x: NUMBER = call wrapping_add(\"1\", 2)\n";
+        let errs = compile_frontend(bad).unwrap_err();
+        assert!(errs.iter().any(|d| d.code == "E001"), "got: {errs:?}");
+    }
 }
