@@ -42,6 +42,7 @@ struct TaskSig<'src> {
     return_ty: Option<Type>,
     returns_tainted_from_body: bool,
     shell_sink_param_mask: u64,
+    must_close: bool,
 }
 
 struct Checker<'src> {
@@ -52,6 +53,8 @@ struct Checker<'src> {
     sym_reads: Vec<usize>,
     sym_writes: Vec<usize>,
     sym_each_reads: Vec<usize>,
+    last_unread_write: Vec<Option<Span>>,
+    sym_must_close: Vec<Option<Span>>,
     read_lines_entries: Vec<(usize, Span)>,
     scopes: Vec<Vec<usize>>,
     tasks: Vec<TaskSig<'src>>,
@@ -85,6 +88,8 @@ pub fn check<'src>(program: Program<'src>) -> Result<CheckedProgram<'src>, Vec<D
         sym_reads: Vec::with_capacity(sym_cap),
         sym_writes: Vec::with_capacity(sym_cap),
         sym_each_reads: Vec::with_capacity(sym_cap),
+        last_unread_write: Vec::with_capacity(sym_cap),
+        sym_must_close: Vec::with_capacity(sym_cap),
         read_lines_entries: Vec::new(),
         scopes: vec![Vec::with_capacity(sym_cap)],
         tasks: Vec::new(),
@@ -438,6 +443,7 @@ impl<'src> Checker<'src> {
     fn register_tasks(&mut self, root_ids: &[StmtId]) {
         for &id in root_ids {
             if let StmtKind::Task {
+                attrs,
                 name,
                 name_span,
                 params,
@@ -473,6 +479,7 @@ impl<'src> Checker<'src> {
                         return_ty: resolved_ret,
                         returns_tainted_from_body: false,
                         shell_sink_param_mask: 0,
+                        must_close: attrs.must_close,
                     });
                 }
             }
@@ -527,15 +534,32 @@ impl<'src> Checker<'src> {
                 sym.span,
             ));
         }
+        let is_mut = sym.mutable;
+        let sym_span = sym.span;
         let idx = self.symbols.len();
         self.symbols.push(sym);
         self.sym_reads.push(0);
         self.sym_writes.push(0);
         self.sym_each_reads.push(0);
+        self.last_unread_write.push(if is_mut { Some(sym_span) } else { None });
+        self.sym_must_close.push(None);
         if let Some(scope) = self.scopes.last_mut() {
             scope.push(idx);
         }
         idx
+    }
+
+    fn mark_sym_read(&mut self, sym_idx: usize) {
+        self.sym_reads[sym_idx] += 1;
+        if let Some(slot) = self.last_unread_write.get_mut(sym_idx) {
+            *slot = None;
+        }
+    }
+
+    fn clear_unread_writes(&mut self) {
+        for slot in &mut self.last_unread_write {
+            *slot = None;
+        }
     }
 
     fn emit_post_check_warnings(&mut self) {
@@ -558,6 +582,18 @@ impl<'src> Checker<'src> {
         }
 
         for (idx, sym) in self.symbols.iter().enumerate() {
+            if let Some(unclosed_span) = self.sym_must_close.get(idx).copied().flatten() {
+                self.diags.push(Diagnostic::warning(
+                    "W013",
+                    "Unclosed `#[must_close]` Handle",
+                    format!(
+                        "Handle `{}` acquired from a `#[must_close]` task was not closed before leaving scope.",
+                        sym.name
+                    ),
+                    format!("Close it explicitly or add `defer close({})`.", sym.name),
+                    unclosed_span,
+                ));
+            }
             if sym.name.starts_with('_') {
                 continue;
             }
@@ -948,7 +984,7 @@ impl<'src> Checker<'src> {
                     (None, got) => got,
                 };
                 if let Some(ty) = final_ty {
-                    self.declare(Symbol {
+                    let sym_idx = self.declare(Symbol {
                         name,
                         ty,
                         mutable,
@@ -956,6 +992,17 @@ impl<'src> Checker<'src> {
                         scope: self.current_scope_label.clone(),
                         span: name_span,
                     });
+                    if !self.suppress_shadow_warnings {
+                        let must_close_call = match &self.program.expr(value).kind {
+                            ExprKind::Call { name: callee, .. } => {
+                                self.tasks.iter().any(|t| t.name == *callee && t.must_close)
+                            }
+                            _ => false,
+                        };
+                        if must_close_call {
+                            self.sym_must_close[sym_idx] = Some(stmt.span);
+                        }
+                    }
                 }
             }
 
@@ -997,7 +1044,23 @@ impl<'src> Checker<'src> {
                 }
                 self.sym_writes[sym_idx] += 1;
                 if matches!(op, AssignOp::Inc | AssignOp::AddAssign) {
-                    self.sym_reads[sym_idx] += 1;
+                    self.mark_sym_read(sym_idx);
+                } else {
+                    if self.loop_depth == 0 && !self.suppress_shadow_warnings {
+                        if let Some(prev_span) = self.last_unread_write[sym_idx] {
+                            self.diags.push(Diagnostic::warning(
+                                "W009",
+                                "Dead Store",
+                                format!(
+                                    "Value assigned to `{name}` on line {} is overwritten before ever being read.",
+                                    prev_span.line
+                                ),
+                                "Remove the unused assignment or read the value before overwriting it.",
+                                prev_span,
+                            ));
+                        }
+                    }
+                    self.last_unread_write[sym_idx] = Some(stmt.span);
                 }
 
                 match op {
@@ -1152,6 +1215,7 @@ impl<'src> Checker<'src> {
                 inline,
             } => {
                 let cond_eval = self.check_expr(cond);
+                self.clear_unread_writes();
                 if let Some(ty) = cond_eval.ty {
                     if ty != Type::Flag {
                         self.diags.push(Diagnostic::error(
@@ -1298,8 +1362,9 @@ impl<'src> Checker<'src> {
                 list_span,
                 body,
             } => {
+                self.clear_unread_writes();
                 let (item_ty, list_tainted) = if let Some(list_idx) = self.lookup(list) {
-                    self.sym_reads[list_idx] += 1;
+                    self.mark_sym_read(list_idx);
                     self.sym_each_reads[list_idx] += 1;
                     let (list_ty, tainted) =
                         (self.symbols[list_idx].ty, self.symbols[list_idx].tainted);
@@ -1407,6 +1472,7 @@ impl<'src> Checker<'src> {
             }
 
             StmtKind::Repeat { label, kind, body } => {
+                self.clear_unread_writes();
                 match kind {
                     RepeatKind::Forever => {
                         if !block_has_daemon_pacing_or_exit(&self.program, &body) {
@@ -1700,6 +1766,20 @@ impl<'src> Checker<'src> {
 
                 self.check_block(&body, 1);
 
+                if !self.suppress_shadow_warnings {
+                    if let Some(rec_span) = has_unconditional_self_call(&self.program, &body, name) {
+                        self.diags.push(Diagnostic::warning(
+                            "W011",
+                            "Unbounded Self-Recursion",
+                            format!(
+                                "Task `{name}` calls itself unconditionally without a preceding base case (`if`/`match`/`return`)."
+                            ),
+                            "Add a base-case guard (`if ... return ...`) before the recursive call to prevent stack overflow.",
+                            rec_span,
+                        ));
+                    }
+                }
+
                 if resolved_return_ty.is_some()
                     && !block_definitely_returns(&self.program, &body, &self.enums)
                 {
@@ -1733,6 +1813,20 @@ impl<'src> Checker<'src> {
                             });
                         }
                         self.check_block(&body, 1);
+
+                if !self.suppress_shadow_warnings {
+                    if let Some(rec_span) = has_unconditional_self_call(&self.program, &body, name) {
+                        self.diags.push(Diagnostic::warning(
+                            "W011",
+                            "Unbounded Self-Recursion",
+                            format!(
+                                "Task `{name}` calls itself unconditionally without a preceding base case (`if`/`match`/`return`)."
+                            ),
+                            "Add a base-case guard (`if ... return ...`) before the recursive call to prevent stack overflow.",
+                            rec_span,
+                        ));
+                    }
+                }
                         self.suppress_shadow_warnings = false;
                         if self.diags[diag_snap..].iter().any(|d| d.code == "E006") {
                             sink_mask |= 1u64 << idx;
@@ -1742,6 +1836,8 @@ impl<'src> Checker<'src> {
                         self.sym_reads.truncate(sym_snap);
                         self.sym_writes.truncate(sym_snap);
                         self.sym_each_reads.truncate(sym_snap);
+                        self.last_unread_write.truncate(sym_snap);
+                        self.sym_must_close.truncate(sym_snap);
                     }
                 }
 
@@ -1772,6 +1868,7 @@ impl<'src> Checker<'src> {
             }
 
             StmtKind::Match { target, arms } => {
+                self.clear_unread_writes();
                 let next_depth = depth + 1;
                 self.check_depth(next_depth, stmt.span, "`match` block");
                 let target_eval = self.check_expr(target);
@@ -2108,7 +2205,25 @@ impl<'src> Checker<'src> {
                             name_span,
                         ));
                     }
-                    Some(_) => {}
+                    Some(_) => {
+                        if !self.suppress_shadow_warnings
+                            && task_body_is_pure(
+                                &self.program,
+                                name,
+                                &mut std::collections::HashSet::new(),
+                            )
+                        {
+                            self.diags.push(Diagnostic::warning(
+                                "W010",
+                                "Dead Pure Call",
+                                format!(
+                                    "Call to pure task `{name}` as a statement has no side effects and its result is discarded."
+                                ),
+                                "Assign the result or remove the unused call.",
+                                name_span,
+                            ));
+                        }
+                    }
                 }
             }
 
@@ -2118,6 +2233,24 @@ impl<'src> Checker<'src> {
                 args,
             } => {
                 let _ = self.check_task_call(name, name_span, &args, false);
+                if !self.suppress_shadow_warnings
+                    && self.tasks.iter().any(|t| t.name == name)
+                    && task_body_is_pure(
+                        &self.program,
+                        name,
+                        &mut std::collections::HashSet::new(),
+                    )
+                {
+                    self.diags.push(Diagnostic::warning(
+                        "W010",
+                        "Dead Pure Call",
+                        format!(
+                            "Call to pure task `{name}` as a statement has no side effects and its result is discarded."
+                        ),
+                        format!("Assign the result (e.g. `res: ... = {name}(...)`) or remove the unused call."),
+                        name_span,
+                    ));
+                }
             }
 
             StmtKind::Return { value } => {
@@ -2158,6 +2291,11 @@ impl<'src> Checker<'src> {
                     }
                     (Some(exp_ty), Some(v)) => {
                         let eval = self.check_expr(v);
+                        if let ExprKind::Var(ret_var) = self.program.expr(v).kind {
+                            if let Some(sym_idx) = self.lookup(ret_var) {
+                                self.sym_must_close[sym_idx] = None;
+                            }
+                        }
                         self.current_task_tainted_return |= eval.tainted;
                         if exp_ty == Type::Slice && !self.suppress_shadow_warnings {
                             let v_expr = self.program.expr(v);
@@ -2411,7 +2549,7 @@ impl<'src> Checker<'src> {
                     ));
                     return;
                 };
-                self.sym_reads[sym_idx] += 1;
+                self.mark_sym_read(sym_idx);
                 let sym_ty = self.symbols[sym_idx].ty;
                 let sym_tainted = self.symbols[sym_idx].tainted;
                 let key_eval = self.check_expr(key);
@@ -2605,6 +2743,20 @@ impl<'src> Checker<'src> {
                 self.loop_depth = 0;
                 self.in_test_block = true;
                 self.check_block(&body, 1);
+
+                if !self.suppress_shadow_warnings {
+                    if let Some(rec_span) = has_unconditional_self_call(&self.program, &body, name) {
+                        self.diags.push(Diagnostic::warning(
+                            "W011",
+                            "Unbounded Self-Recursion",
+                            format!(
+                                "Task `{name}` calls itself unconditionally without a preceding base case (`if`/`match`/`return`)."
+                            ),
+                            "Add a base-case guard (`if ... return ...`) before the recursive call to prevent stack overflow.",
+                            rec_span,
+                        ));
+                    }
+                }
                 self.in_test_block = saved_in_test;
                 self.current_scope_label = saved_scope_label;
                 self.loop_depth = saved_loop_depth;
@@ -2726,7 +2878,7 @@ impl<'src> Checker<'src> {
                 for part in parts {
                     if let InterpPart::Var(name, _) = part {
                         if let Some(sym_idx) = self.lookup(name) {
-                            self.sym_reads[sym_idx] += 1;
+                            self.mark_sym_read(sym_idx);
                             tainted |= self.symbols[sym_idx].tainted;
                         } else if name == "args" {
                             tainted = true;
@@ -3159,7 +3311,7 @@ impl<'src> Checker<'src> {
             }
             ExprKind::Var(name) => {
                 if let Some(sym_idx) = self.lookup(name) {
-                    self.sym_reads[sym_idx] += 1;
+                    self.mark_sym_read(sym_idx);
                     let sym = &self.symbols[sym_idx];
                     ExprEval {
                         ty: Some(sym.ty),
@@ -3527,6 +3679,29 @@ impl<'src> Checker<'src> {
             let ev = self.check_expr(arg_id);
             any_tainted |= ev.tainted;
             arg_evals.push((arg_id, ev));
+        }
+
+        if self.loop_depth > 0
+            && !self.suppress_shadow_warnings
+            && matches!(name, "arena_create" | "chant_bump_create" | "arena_new")
+        {
+            self.diags.push(Diagnostic::warning(
+                "W008",
+                "Loop-Invariant Allocation",
+                format!("`{name}` allocates a new arena inside a loop body."),
+                "Hoist `arena_create(...)` before the loop and reset it per iteration (`arena_reset`).",
+                name_span,
+            ));
+        }
+
+        if is_handle_closer_name(name) {
+            for &arg_id in args {
+                if let ExprKind::Var(vname) = self.program.expr(arg_id).kind {
+                    if let Some(sym_idx) = self.lookup(vname) {
+                        self.sym_must_close[sym_idx] = None;
+                    }
+                }
+            }
         }
 
         if matches!(
@@ -4232,4 +4407,86 @@ fn validate_posix_ere(pattern: &str) -> Result<(), &'static str> {
         return Err("unclosed group `(`");
     }
     Ok(())
+}
+
+/// Returns `true` if a callee name represents a handle-closing operation for `#[must_close]`.
+fn is_handle_closer_name(name: &str) -> bool {
+    matches!(name, "close" | "destroy" | "free")
+        || name.starts_with("close_")
+        || name.ends_with("_close")
+        || name.starts_with("destroy_")
+        || name.ends_with("_destroy")
+        || name.starts_with("free_")
+        || name.ends_with("_free")
+}
+
+/// Returns the span of an unconditional self-recursive call in `body` before any branch or return.
+fn has_unconditional_self_call<'src>(
+    program: &Program<'src>,
+    body: &[StmtId],
+    task_name: &'src str,
+) -> Option<Span> {
+    for &sid in body {
+        let stmt = program.stmt(sid);
+        match &stmt.kind {
+            StmtKind::If { .. }
+            | StmtKind::Match { .. }
+            | StmtKind::LetElse { .. }
+            | StmtKind::Return { .. }
+            | StmtKind::Exit { .. }
+            | StmtKind::Stop { .. } => return None,
+            _ => {
+                if stmt_contains_call(program, sid, task_name) {
+                    return Some(stmt.span);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn stmt_contains_call<'src>(program: &Program<'src>, sid: StmtId, target: &'src str) -> bool {
+    match &program.stmt(sid).kind {
+        StmtKind::Call { name, args, .. } => {
+            *name == target || args.iter().any(|&a| expr_contains_call(program, a, target))
+        }
+        StmtKind::Do { name, .. } => *name == target,
+        StmtKind::Decl { value, .. } => expr_contains_call(program, *value, target),
+        StmtKind::Assign { value: Some(v), .. } => expr_contains_call(program, *v, target),
+        _ => false,
+    }
+}
+
+fn expr_contains_call<'src>(program: &Program<'src>, eid: ExprId, target: &'src str) -> bool {
+    match &program.expr(eid).kind {
+        ExprKind::Call { name, args, .. } => {
+            *name == target || args.iter().any(|&a| expr_contains_call(program, a, target))
+        }
+        ExprKind::Binary { lhs, rhs, .. } => {
+            expr_contains_call(program, *lhs, target) || expr_contains_call(program, *rhs, target)
+        }
+        ExprKind::Unary { expr, .. } => expr_contains_call(program, *expr, target),
+        _ => false,
+    }
+}
+
+/// Checks whether a static stack frame exceeds the 64 KiB budget (`[W012]`).
+pub fn analyze_stack_frame_budget(
+    frame_name: &str,
+    total_bytes: usize,
+    span: Span,
+) -> Option<Diagnostic> {
+    if total_bytes > 65536 {
+        Some(Diagnostic::warning(
+            "W012",
+            "Large Stack Frame",
+            format!(
+                "Stack frame `{frame_name}` allocates ~{total_bytes} bytes, exceeding the 64 KiB (65536 B) stack budget."
+            ),
+            "Move large buffers to heap/arena allocation (`arena_create`) to avoid stack overflow.",
+            span,
+        ))
+    } else {
+        None
+    }
 }

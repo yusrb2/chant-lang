@@ -2443,6 +2443,10 @@ impl<'a, 'src> Parser<'a, 'src> {
                     self.advance();
                     attrs.cold = true;
                 }
+                TokenKind::Ident("must_close") => {
+                    self.advance();
+                    attrs.must_close = true;
+                }
                 TokenKind::Ident("align") => {
                     self.advance();
                     has_layout_attr = true;

@@ -345,6 +345,7 @@ pub enum InlineAttr {
 pub struct TaskAttrs {
     pub inline: InlineAttr,
     pub cold: bool,
+    pub must_close: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

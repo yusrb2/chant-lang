@@ -1260,3 +1260,107 @@ show "n=[n] w=[w] c=[c]"
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn e2e_must_close_lints_and_pure_folding() {
+    let chant_bin = env!("CARGO_BIN_EXE_chant");
+    let tmp_dir = std::env::temp_dir().join(format!("chant_e2e_res_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp_dir);
+
+    let bad_script = tmp_dir.join("bad_lints.chs");
+    std::fs::write(
+        &bad_script,
+        r#"task arena_create(sz: NUMBER) -> NUMBER:
+    return [sz]
+
+#[must_close]
+task open_handle() -> NUMBER:
+    return 7
+
+task pure_noop(x: NUMBER):
+    _y: NUMBER = [x] + 1
+
+task bad_rec(n: NUMBER) -> NUMBER:
+    v: NUMBER = call bad_rec([n] - 1)
+    return [v]
+
+mut x: NUMBER = 1
+x = 2
+show "[x]"
+repeat 2 times:
+    a: NUMBER = call arena_create(32)
+    show "[a]"
+call pure_noop(1)
+h: NUMBER = call open_handle()
+show "[h]"
+"#,
+    )
+    .expect("write bad_lints.chs");
+
+    let strict = std::process::Command::new(chant_bin)
+        .args(["check", "--strict", bad_script.to_str().unwrap()])
+        .output()
+        .expect("check --strict");
+    assert!(!strict.status.success(), "strict check should fail on warnings");
+    let stderr = String::from_utf8_lossy(&strict.stderr);
+    for code in ["W008", "W009", "W010", "W011", "W013"] {
+        assert!(stderr.contains(code), "missing {code} in stderr:\n{stderr}");
+    }
+
+    let ok_script = tmp_dir.join("ok_must_close.chs");
+    let ok_bin = tmp_dir.join("ok_must_close_bin");
+    std::fs::write(
+        &ok_script,
+        r#"#[must_close]
+task open_handle() -> NUMBER:
+    return 9
+
+task close(h: NUMBER):
+    show "closed=[h]"
+
+task pure_mul(a: NUMBER, b: NUMBER) -> NUMBER:
+    return [a] * [b]
+
+task run_ok():
+    h: NUMBER = call open_handle()
+    defer call close([h])
+    ans: NUMBER = call pure_mul(6, 7)
+    s1: TEXT = "intern-me"
+    s2: TEXT = "intern-me"
+    show "[s1] [s2] [ans]"
+
+do run_ok()
+"#,
+    )
+    .expect("write ok_must_close.chs");
+
+    let check_ok = std::process::Command::new(chant_bin)
+        .args(["check", "--strict", ok_script.to_str().unwrap()])
+        .output()
+        .expect("check --strict ok");
+    assert!(
+        check_ok.status.success(),
+        "ok_must_close.chs failed strict check:\n{}",
+        String::from_utf8_lossy(&check_ok.stderr)
+    );
+
+    let build_ok = std::process::Command::new(chant_bin)
+        .args([
+            "build",
+            ok_script.to_str().unwrap(),
+            "-o",
+            ok_bin.to_str().unwrap(),
+        ])
+        .output()
+        .expect("build ok_must_close.chs");
+    assert!(build_ok.status.success());
+
+    let run_ok = std::process::Command::new(&ok_bin).output().expect("run ok_bin");
+    assert!(run_ok.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&run_ok.stdout),
+        "intern-me intern-me 42\nclosed=9\n"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

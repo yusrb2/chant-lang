@@ -2145,6 +2145,7 @@ struct CEmitter {
     inlined_exprs: HashMap<u32, String>,
     regex_patterns: Vec<String>,
     regex_indices: HashMap<String, usize>,
+    interned_strs: HashMap<String, usize>,
     out: String,
     declared_vars: Vec<HashMap<String, (String, Type, usize)>>,
     dyn_text_vars: HashSet<String>,
@@ -2596,6 +2597,27 @@ fn emit_c_internal(ir: &IrProgram, test_mode: bool) -> String {
             )
         })
         .collect();
+    let mut str_counts: HashMap<String, usize> = HashMap::new();
+    for task in &ir.tasks {
+        count_const_strs_block(&task.body, &mut str_counts);
+    }
+    count_const_strs_block(main_slice, &mut str_counts);
+    if test_mode {
+        for test in &ir.tests {
+            count_const_strs_block(&test.body, &mut str_counts);
+        }
+    }
+    let mut interned_str_list: Vec<String> = str_counts
+        .into_iter()
+        .filter(|(s, c)| *c >= 2 && !s.is_empty() && !s.contains('\0'))
+        .map(|(s, _)| s)
+        .collect();
+    interned_str_list.sort();
+    let interned_strs: HashMap<String, usize> = interned_str_list
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.clone(), i))
+        .collect();
     let mut emitter = CEmitter {
         enums: ir.enums.clone(),
         task_param_types,
@@ -2609,6 +2631,7 @@ fn emit_c_internal(ir: &IrProgram, test_mode: bool) -> String {
         inlined_exprs: HashMap::new(),
         regex_patterns,
         regex_indices,
+        interned_strs,
         out: String::with_capacity(2048),
         declared_vars: vec![HashMap::new()],
         dyn_text_vars: HashSet::new(),
@@ -2630,6 +2653,17 @@ fn emit_c_internal(ir: &IrProgram, test_mode: bool) -> String {
     };
 
     emitter.emit_prelude();
+
+    for (id, s) in interned_str_list.iter().enumerate() {
+        let _ = writeln!(
+            emitter.out,
+            "CHANT_UNUSED static const char __chant_str_{id}[] = \"{}\";",
+            escape_c_str(s)
+        );
+    }
+    if !interned_str_list.is_empty() {
+        emitter.out.push('\n');
+    }
 
     for (id, bytes) in ir.embedded_assets.iter().enumerate() {
         let _ = write!(emitter.out, "static const unsigned char _chant_asset_{id}[] = {{ ");
@@ -3020,7 +3054,13 @@ impl CEmitter {
     fn val_to_c(&self, val: &IrValue) -> String {
         match val {
             IrValue::ConstNum(n) => format_c_num(*n),
-            IrValue::ConstText(s) => format!("\"{}\"", escape_c_str(s)),
+            IrValue::ConstText(s) => {
+                if let Some(idx) = self.interned_strs.get(s) {
+                    format!("__chant_str_{idx}")
+                } else {
+                    format!("\"{}\"", escape_c_str(s))
+                }
+            }
             IrValue::ConstFlag(b) => (if *b { "true" } else { "false" }).to_string(),
             IrValue::ConstEnum {
                 enum_id,
@@ -3057,7 +3097,11 @@ impl CEmitter {
     fn val_as_slice_expr(&self, val: &IrValue) -> String {
         match val {
             IrValue::ConstText(s) => {
-                format!("((ChantSlice){{ \"{}\", {}u }})", escape_c_str(s), s.len())
+                if let Some(idx) = self.interned_strs.get(s) {
+                    format!("((ChantSlice){{ __chant_str_{idx}, {}u }})", s.len())
+                } else {
+                    format!("((ChantSlice){{ \"{}\", {}u }})", escape_c_str(s), s.len())
+                }
             }
             IrValue::EmbeddedAsset { id, len } => {
                 format!("((ChantSlice){{ (const char *)_chant_asset_{id}, {len}u }})")
@@ -3085,7 +3129,13 @@ impl CEmitter {
 
     fn val_to_perm_c(&self, val: &IrValue) -> String {
         match val {
-            IrValue::ConstText(s) => format!("\"{}\"", escape_c_str(s)),
+            IrValue::ConstText(s) => {
+                if let Some(idx) = self.interned_strs.get(s) {
+                    format!("__chant_str_{idx}")
+                } else {
+                    format!("\"{}\"", escape_c_str(s))
+                }
+            }
             IrValue::Temp(id) if self.slice_temps.contains(id) => {
                 format!("chant_arena_persist_dup(_t{id}.ptr, _t{id}.len)")
             }
@@ -8433,6 +8483,151 @@ fn is_inlineable_task(task: &IrTask) -> bool {
     check_block(&task.body, &task.name, &mut count)
 }
 
+fn count_const_strs_val(v: &IrValue, counts: &mut HashMap<String, usize>) {
+    if let IrValue::ConstText(s) = v {
+        *counts.entry(s.clone()).or_insert(0) += 1;
+    }
+}
+
+fn count_const_strs_op(op: &IrOp, counts: &mut HashMap<String, usize>) {
+    match op {
+        IrOp::Value(v)
+        | IrOp::Unary { val: v, .. }
+        | IrOp::IsEmpty { val: v, .. }
+        | IrOp::IsNotEmpty { val: v, .. }
+        | IrOp::CountOf { val: v, .. }
+        | IrOp::Exists(v)
+        | IrOp::NotExists(v)
+        | IrOp::FilesIn(v) => count_const_strs_val(v, counts),
+        IrOp::Binary { lhs, rhs, .. }
+        | IrOp::Split { text: lhs, sep: rhs }
+        | IrOp::Join { list: lhs, sep: rhs } => {
+            count_const_strs_val(lhs, counts);
+            count_const_strs_val(rhs, counts);
+        }
+        IrOp::Replace { old, new, text } => {
+            count_const_strs_val(old, counts);
+            count_const_strs_val(new, counts);
+            count_const_strs_val(text, counts);
+        }
+        IrOp::ListAt {
+            list,
+            index,
+            default,
+            ..
+        } => {
+            count_const_strs_val(list, counts);
+            count_const_strs_val(index, counts);
+            if let Some(d) = default {
+                count_const_strs_val(d, counts);
+            }
+        }
+        IrOp::SliceRange {
+            target, start, end, ..
+        } => {
+            count_const_strs_val(target, counts);
+            if let Some(s) = start {
+                count_const_strs_val(s, counts);
+            }
+            if let Some(e) = end {
+                count_const_strs_val(e, counts);
+            }
+        }
+        IrOp::Interpolate { parts } => {
+            for p in parts {
+                if let IrInterpPart::Val { val, .. } = p {
+                    count_const_strs_val(val, counts);
+                }
+            }
+        }
+        IrOp::MakeList { items, .. } | IrOp::Call { args: items, .. } => {
+            for it in items {
+                count_const_strs_val(it, counts);
+            }
+        }
+        IrOp::MakeMap(_) | IrOp::Now | IrOp::Timestamp | IrOp::Os | IrOp::Arch => {}
+    }
+}
+
+fn count_const_strs_block(block: &[IrInstr], counts: &mut HashMap<String, usize>) {
+    for ins in block {
+        match ins {
+            IrInstr::DeclVar { val, .. }
+            | IrInstr::Show { val, .. }
+            | IrInstr::Assert { cond: val, .. }
+            | IrInstr::Stop { message: val }
+            | IrInstr::Exit { code: val }
+            | IrInstr::Sleep { duration: val, .. }
+            | IrInstr::ListAdd { val, .. }
+            | IrInstr::ListRemove { val, .. } => count_const_strs_val(val, counts),
+            IrInstr::AssignTemp { op, .. } => count_const_strs_op(op, counts),
+            IrInstr::AssignVar { val: Some(v), .. } | IrInstr::Return { val: Some(v), .. } => {
+                count_const_strs_val(v, counts)
+            }
+            IrInstr::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                count_const_strs_val(cond, counts);
+                count_const_strs_block(then_body, counts);
+                count_const_strs_block(else_body, counts);
+            }
+            IrInstr::Match { target, arms, .. } => {
+                count_const_strs_val(target, counts);
+                for arm in arms {
+                    count_const_strs_block(&arm.body, counts);
+                }
+            }
+            IrInstr::Each { list, body, .. } => {
+                count_const_strs_val(list, counts);
+                count_const_strs_block(body, counts);
+            }
+            IrInstr::EachSlice { slice, body, .. } => {
+                count_const_strs_val(slice, counts);
+                count_const_strs_block(body, counts);
+            }
+            IrInstr::EachFileLine { path, body, .. } => {
+                count_const_strs_val(path, counts);
+                count_const_strs_block(body, counts);
+            }
+            IrInstr::Repeat { kind, body, .. } => {
+                if let IrRepeatKind::Times(c) = kind {
+                    count_const_strs_val(c, counts);
+                }
+                count_const_strs_block(body, counts);
+            }
+            IrInstr::EachMap { body, .. } | IrInstr::Defer(body) => {
+                count_const_strs_block(body, counts);
+            }
+            IrInstr::CallTask { args, .. } => {
+                for a in args {
+                    count_const_strs_val(a, counts);
+                }
+            }
+            IrInstr::MapSet { key, val, .. } => {
+                count_const_strs_val(key, counts);
+                count_const_strs_val(val, counts);
+            }
+            IrInstr::MapRemove { key, .. } => count_const_strs_val(key, counts),
+            IrInstr::MapGet {
+                key, default_val, ..
+            }
+            | IrInstr::ListGet {
+                index: key,
+                default_val,
+                ..
+            } => {
+                count_const_strs_val(key, counts);
+                if let Some(d) = default_val {
+                    count_const_strs_val(d, counts);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 fn c_task_attr_prefix(task: &IrTask) -> String {
     let mut prefix = String::new();
     if task.attrs.cold {
@@ -8686,6 +8881,31 @@ show "[count]"
         assert!(c_code.contains(".len;"));
         assert!(c_code.contains(".ptr + _chant_i_"));
         assert!(c_code.contains("CHANT_UNLIKELY(lo > s.len)"));
+    }
+
+    #[test]
+    fn interns_duplicate_strings_and_emits_folded_pure_call() {
+        let src = r#"
+task pure_mul(a: NUMBER, b: NUMBER) -> NUMBER:
+    return [a] * [b]
+
+mut s1: TEXT = "shared-rodata-literal"
+mut s2: TEXT = "shared-rodata-literal"
+res: NUMBER = call pure_mul(6, 7)
+show [s1]
+show [s2]
+show "[res]"
+"#;
+        let checked = compile_frontend(src).expect("frontend");
+        let c_code = emit_c(&checked);
+        assert!(
+            c_code.contains("__chant_str_0"),
+            "expected interned __chant_str_0 in C output:\n{c_code}"
+        );
+        assert!(
+            c_code.contains("42"),
+            "expected folded pure_mul(6, 7) == 42 in C output:\n{c_code}"
+        );
     }
 }
 

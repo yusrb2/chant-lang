@@ -817,7 +817,11 @@ call safe_proc(u)
         assert_eq!(loaded.files.len(), 3, "base.chs must be deduplicated");
         let checked = compile_loaded(&loaded).expect("merged program should type-check");
         let ir = compile_to_ir(&checked);
-        assert_eq!(ir.tasks.len(), 2);
+        assert!(
+            format!("{:?}", ir.main).contains("210"),
+            "pure diamond call double_offset(5) should fold to 210 in IR: {:?}",
+            ir.main
+        );
 
         // Circular import A -> B -> A -> E011
         let cyc_a = dir.join("cyc_a.chs");
@@ -951,8 +955,11 @@ show "[res]"
 "#;
         let checked = compile_frontend(src).expect("UFCS chaining must typecheck");
         let ir = compile_to_ir(&checked);
-        assert!(ir.tasks.iter().any(|t| t.name == "add_one"));
-        assert!(ir.tasks.iter().any(|t| t.name == "add_n"));
+        assert!(
+            format!("{:?}", ir.main).contains("16"),
+            "pure UFCS chain 10.add_one().add_n(5) should fold to 16 in IR: {:?}",
+            ir.main
+        );
 
         // Receiver type mismatch -> E001
         let bad_recv = r#"
@@ -1276,5 +1283,91 @@ show "[c] [d]"
         let bad = "x: NUMBER = call wrapping_add(\"1\", 2)\n";
         let errs = compile_frontend(bad).unwrap_err();
         assert!(errs.iter().any(|d| d.code == "E001"), "got: {errs:?}");
+    }
+
+    #[test]
+    fn resource_lints_w008_through_w013_and_pure_folding() {
+        // W008: loop-invariant arena_create, W009: dead store, W010: dead pure call,
+        // W011: unbounded self-recursion, W013: unclosed #[must_close] handle
+        let src = r#"
+task arena_create(sz: NUMBER) -> NUMBER:
+    return [sz]
+
+#[must_close]
+task open_handle() -> NUMBER:
+    return 1
+
+task close(h: NUMBER):
+    show "closed [h]"
+
+task pure_double(x: NUMBER) -> NUMBER:
+    return [x] * 2
+
+task pure_noop(x: NUMBER):
+    _y: NUMBER = [x] + 1
+
+task bad_rec(n: NUMBER) -> NUMBER:
+    r: NUMBER = call bad_rec([n] - 1)
+    return [r]
+
+mut x: NUMBER = 10
+x = 20
+show "[x]"
+
+repeat 2 times:
+    a: NUMBER = call arena_create(64)
+    show "[a]"
+
+call pure_noop(5)
+
+h: NUMBER = call open_handle()
+show "[h]"
+
+folded: NUMBER = call pure_double(21)
+show "[folded]"
+"#;
+        let checked = compile_frontend(src).expect("warnings should not fail non-strict check");
+        let codes: Vec<&str> = checked.warnings.iter().map(|w| w.code).collect();
+        assert!(codes.contains(&"W008"), "missing W008 in {codes:?}");
+        assert!(codes.contains(&"W009"), "missing W009 in {codes:?}");
+        assert!(codes.contains(&"W010"), "missing W010 in {codes:?}");
+        assert!(codes.contains(&"W011"), "missing W011 in {codes:?}");
+        assert!(codes.contains(&"W013"), "missing W013 in {codes:?}");
+
+        let ir = compile_to_ir(&checked);
+        assert!(
+            format!("{:?}", ir.main).contains("42"),
+            "pure_double(21) should fold to 42 in IR: {:?}",
+            ir.main
+        );
+
+        // W012: stack frame budget guard
+        assert!(checker::analyze_stack_frame_budget("small", 1024, span::Span::new(1, 1, 1)).is_none());
+        let w012 = checker::analyze_stack_frame_budget("huge", 70000, span::Span::new(1, 1, 1))
+            .expect("expected W012");
+        assert_eq!(w012.code, "W012");
+
+        // Closing #[must_close] handle via defer close(...) clears W013
+        let clean = r#"
+#[must_close]
+task open_handle() -> NUMBER:
+    return 1
+
+task close(h: NUMBER):
+    show "closed [h]"
+
+task use_handle():
+    h: NUMBER = call open_handle()
+    defer call close([h])
+    show "[h]"
+
+do use_handle()
+"#;
+        let clean_checked = compile_frontend(clean).expect("clean handle usage");
+        assert!(
+            !clean_checked.warnings.iter().any(|w| w.code == "W013"),
+            "unexpected W013: {:?}",
+            clean_checked.warnings
+        );
     }
 }

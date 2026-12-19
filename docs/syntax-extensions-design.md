@@ -45,12 +45,26 @@
    - **Checked & Wrapping Integer Math:** Built-in `[pure]` intrinsics `wrapping_add/sub/mul` (64-bit wrap-around) and `checked_add/sub/mul` (overflow trap via `__builtin_*_overflow` in debug/`chant test`/`--checked-math`, fast path in `--release`).
    - **Active Guardrails:** `[E002]` (immutable-by-default), `[E001]` (no implicit type coercion), `[E008]`/`[W005]` (same-scope redeclaration error & cross-scope shadowing warning), `[E005]` (max nesting depth 3), and `[E004]` (mandatory error guards).
 
+9. **Memory Representation, Dead-Work Elimination & Resource Discipline**
+   - **String Literal Interning (`.rodata` Deduplication):** `c_backend.rs` collects `IrValue::ConstText` literals appearing 2 or more times and emits shared `static const char __chant_str_N[]` constants, eliminating duplicate `.rodata` entries.
+   - **Compile-Time `[pure]` Call Folding:** `ir_opt.rs` runs a bounded (256-step) evaluator for `IrOp::Call` targeting pure tasks with scalar constant arguments, folding results directly into `IrValue` constants before dead-task elimination.
+   - **`#[must_close]` Handle Tracking (`[W013]`):** `#[must_close]` on `task` declarations tracks returned handle variables across local scope; emits `[W013]` if dropped without passing to `close`/`destroy`/`free` (including via `defer`) or moving out via `return`.
+   - **Static Guardrails (`[W008]`–`[W012]`):**
+     - `[W008]` Loop-Invariant Allocation: warns when `arena_create` / `chant_bump_create` / `arena_new` is called inside a loop body.
+     - `[W009]` Dead Store: warns when a `mut` variable is overwritten in straight-line code before being read.
+     - `[W010]` Dead Pure Call: warns when a pure `task` is invoked as a statement (`call`/`do`) with its result discarded.
+     - `[W011]` Unbounded Self-Recursion: warns when a `task` calls itself unconditionally before any `if`/`match`/`let ... else`/`return` base case.
+     - `[W012]` Stack Frame Budget Guard: `checker::analyze_stack_frame_budget` warns when static local frame allocation exceeds 65,536 bytes (64 KiB).
+
 ---
 
 ## Remaining Design Specifications (Requires Type-System Expansion)
 
-### A. `Option<T>` / `Result<T, E>`, `?`, and Optional Chaining (`?.`)
+### A. `Option<T>` / `Result<T, E>`, Niche Optimization, `?`, and Optional Chaining (`?.`)
 - **Prerequisite:** Introduce parameterized `Option<T>` (`Some(v)` / `None`) and `Result<T, E>` (`Ok(v)` / `Err(e)`) in `ast::Type` plus C tagged-union codegen (`typedef struct { bool is_some; T val; }`).
+- **Niche Optimization (Zero-Tag Overhead):**
+  - `Option<FLAG>` (`Option<bool>`): represented as a single `uint8_t` (`0` = `false`, `1` = `true`, `2` = `None`) with zero extra tag byte or struct padding.
+  - `Option<SLICE>` / `Option<Ptr>`: represented directly as `ChantSlice { ptr, len }` where `ptr == NULL` encodes `None` (zero extra tag field; `sizeof(Option<Slice>) == sizeof(ChantSlice)`).
 - **Optional Chaining (`?.`):** Restricted to `Option<T>`; short-circuits to `None` without evaluating the RHS (`Option<U>`), never swallowing `Result` errors.
 - **Error Propagation (`?`):** Postfix `expr?` on `Result<T, E>` inside a compatible `Result` task, running active `defer` cleanups before `return Err(e)`.
 

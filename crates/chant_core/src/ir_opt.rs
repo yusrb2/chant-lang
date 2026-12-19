@@ -147,9 +147,17 @@ pub fn optimize_ir(program: &mut IrProgram) {
             &mut stats,
         );
 
+        let task_map: HashMap<String, IrTask> = program
+            .tasks
+            .iter()
+            .map(|t| (t.name.clone(), t.clone()))
+            .collect();
+        fold_pure_calls_block(&mut folded_main, &task_map, &pure_tasks, &mut stats.folded);
+
         let mut task_free_vars = HashSet::new();
         for task in &mut program.tasks {
             let free = optimize_task(task, &main_const_vars, &pure_tasks, &mut stats);
+            fold_pure_calls_block(&mut task.body, &task_map, &pure_tasks, &mut stats.folded);
             task_free_vars.extend(free);
         }
         for test in &mut program.tests {
@@ -1538,6 +1546,184 @@ pub fn format_chant_num(n: f64) -> String {
         }
     }
     out
+}
+
+fn is_scalar_const(v: &IrValue) -> bool {
+    matches!(
+        v,
+        IrValue::ConstNum(_)
+            | IrValue::ConstFlag(_)
+            | IrValue::ConstText(_)
+            | IrValue::ConstEnum { .. }
+    )
+}
+
+fn fold_pure_calls_block(
+    block: &mut [IrInstr],
+    tasks: &HashMap<String, IrTask>,
+    pure_tasks: &HashSet<String>,
+    folded: &mut usize,
+) {
+    for instr in block.iter_mut() {
+        match instr {
+            IrInstr::AssignTemp { op, .. } => {
+                if let IrOp::Call { name, args } = op {
+                    if pure_tasks.contains(name) && args.iter().all(is_scalar_const) {
+                        let mut steps = 0usize;
+                        if let Some(res) = eval_pure_task(tasks, pure_tasks, name, args, &mut steps) {
+                            *op = IrOp::Value(res);
+                            *folded += 1;
+                        }
+                    }
+                }
+            }
+            IrInstr::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                fold_pure_calls_block(then_body, tasks, pure_tasks, folded);
+                fold_pure_calls_block(else_body, tasks, pure_tasks, folded);
+            }
+            IrInstr::Match { arms, .. } => {
+                for arm in arms {
+                    fold_pure_calls_block(&mut arm.body, tasks, pure_tasks, folded);
+                }
+            }
+            IrInstr::Each { body, .. }
+            | IrInstr::EachMap { body, .. }
+            | IrInstr::EachSlice { body, .. }
+            | IrInstr::EachFileLine { body, .. }
+            | IrInstr::Repeat { body, .. }
+            | IrInstr::Defer(body) => {
+                fold_pure_calls_block(body, tasks, pure_tasks, folded);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn eval_pure_task(
+    tasks: &HashMap<String, IrTask>,
+    pure_tasks: &HashSet<String>,
+    name: &str,
+    args: &[IrValue],
+    steps: &mut usize,
+) -> Option<IrValue> {
+    let task = tasks.get(name)?;
+    if !pure_tasks.contains(name) || task.params.len() != args.len() {
+        return None;
+    }
+    let mut env: HashMap<String, IrValue> = HashMap::new();
+    for ((pname, _), arg) in task.params.iter().zip(args.iter()) {
+        env.insert(pname.clone(), arg.clone());
+    }
+    let mut temps: HashMap<u32, IrValue> = HashMap::new();
+    eval_pure_block(&task.body, tasks, pure_tasks, &mut env, &mut temps, steps)
+}
+
+fn eval_pure_val(
+    v: &IrValue,
+    env: &HashMap<String, IrValue>,
+    temps: &HashMap<u32, IrValue>,
+) -> Option<IrValue> {
+    match v {
+        IrValue::ConstNum(_)
+        | IrValue::ConstFlag(_)
+        | IrValue::ConstText(_)
+        | IrValue::ConstEnum { .. } => Some(v.clone()),
+        IrValue::Var(n) => env.get(n).cloned(),
+        IrValue::Temp(id) => temps.get(id).cloned(),
+        _ => None,
+    }
+}
+
+fn eval_pure_block(
+    block: &[IrInstr],
+    tasks: &HashMap<String, IrTask>,
+    pure_tasks: &HashSet<String>,
+    env: &mut HashMap<String, IrValue>,
+    temps: &mut HashMap<u32, IrValue>,
+    steps: &mut usize,
+) -> Option<IrValue> {
+    for instr in block {
+        *steps += 1;
+        if *steps > 256 {
+            return None;
+        }
+        match instr {
+            IrInstr::AssignTemp { dst, op, .. } => {
+                let val = match op {
+                    IrOp::Value(v) => eval_pure_val(v, env, temps)?,
+                    IrOp::Unary { op: uo, val } => {
+                        let ev = eval_pure_val(val, env, temps)?;
+                        match (uo, ev) {
+                            (UnaryOp::Neg, IrValue::ConstNum(n)) => IrValue::ConstNum(-n),
+                            (UnaryOp::Not, IrValue::ConstFlag(b)) => IrValue::ConstFlag(!b),
+                            (UnaryOp::Trim, IrValue::ConstText(s)) => {
+                                IrValue::ConstText(s.trim().to_string())
+                            }
+                            _ => return None,
+                        }
+                    }
+                    IrOp::Binary { op: bo, lhs, rhs } => {
+                        let lv = eval_pure_val(lhs, env, temps)?;
+                        let rv = eval_pure_val(rhs, env, temps)?;
+                        eval_const_binary(*bo, &lv, &rv)?
+                    }
+                    IrOp::Call { name, args } => {
+                        let mut e_args = Vec::with_capacity(args.len());
+                        for a in args {
+                            e_args.push(eval_pure_val(a, env, temps)?);
+                        }
+                        eval_pure_task(tasks, pure_tasks, name, &e_args, steps)?
+                    }
+                    _ => return None,
+                };
+                temps.insert(*dst, val);
+            }
+            IrInstr::DeclVar { name, val, .. } => {
+                let ev = eval_pure_val(val, env, temps)?;
+                env.insert(name.clone(), ev);
+            }
+            IrInstr::AssignVar { name, op, val, .. } => {
+                let cur = env.get(name).cloned();
+                let next = match (op, cur, val) {
+                    (AssignOp::Set, _, Some(v)) => eval_pure_val(v, env, temps)?,
+                    (AssignOp::AddAssign, Some(IrValue::ConstNum(a)), Some(v)) => {
+                        let IrValue::ConstNum(b) = eval_pure_val(v, env, temps)? else {
+                            return None;
+                        };
+                        IrValue::ConstNum(a + b)
+                    }
+                    (AssignOp::Inc, Some(IrValue::ConstNum(a)), None) => {
+                        IrValue::ConstNum(a + 1.0)
+                    }
+                    _ => return None,
+                };
+                env.insert(name.clone(), next);
+            }
+            IrInstr::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                let IrValue::ConstFlag(b) = eval_pure_val(cond, env, temps)? else {
+                    return None;
+                };
+                let branch = if b { then_body } else { else_body };
+                if let Some(ret) = eval_pure_block(branch, tasks, pure_tasks, env, temps, steps) {
+                    return Some(ret);
+                }
+            }
+            IrInstr::Return { val: Some(v), .. } => {
+                return eval_pure_val(v, env, temps);
+            }
+            IrInstr::Return { val: None, .. } => return None,
+            _ => return None,
+        }
+    }
+    None
 }
 
 fn count_instrs(instrs: &[IrInstr]) -> usize {
