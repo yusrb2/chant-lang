@@ -41,6 +41,7 @@ fn main() {
         "build" => cmd_build(&args[1..]),
         "run" => cmd_run(&args[1..]),
         "test" => cmd_test(&args[1..]),
+        "bench" => cmd_bench(&args[1..]),
         "inspect" => cmd_inspect(&args[1..]),
         "fix" => cmd_fix(&args[1..]),
         "learn" => cmd_learn(&args[1..]),
@@ -82,8 +83,9 @@ fn print_usage() {
          \tcheck [--strict] [--audit] <file.chs> Validate syntax, types, and Mentor Guardrails (or print taint/effect audit)\n\
          \tdoc <file_or_dir> [--format html|markdown] [-o <out>]\n\
          \t                                       Generate static HTML or Markdown API docs\n\
-         \tinspect [--map] <file.chs> [<Type>]   Inspect types, memory layout & concept map\n\
+         \tinspect [--map] [--c] <file.chs> [<Type|fn>] Inspect types, memory layout, or C per function\n\
          \tfix [--dry-run] <file.chs>             Auto-fix mechanical mutability/lint issues via diff\n\
+         \tbench <file.chs> [--filter <substr>]   Run embedded bench \"...\" blocks\n\
          \tlearn [status|verify <id>|hint <id>]   Interactive Chant guardrail exercises\n\
          \tbuild <file.chs> [--release|--size|--debug] [--native] [--musl] [--static] [--no-cache] [--stats] [-o <out>]\n\
          \t                                       Compile to native ELF binary (optimized by default, cached)\n\
@@ -912,14 +914,16 @@ Equivalent: Rust `assert!(...)` / `assert_eq!(...)`, Python `assert cond`, C `<a
 
 fn cmd_inspect(args: &[String]) -> i32 {
     let mut show_map = false;
+    let mut inspect_c = false;
     let mut file_path: Option<&str> = None;
     let mut type_name: Option<&str> = None;
 
     for arg in args {
         match arg.as_str() {
             "--map" => show_map = true,
+            "--c" => inspect_c = true,
             a if a.starts_with('-') => {
-                eprintln!("Unknown flag `{a}`.\nUsage: chant inspect [--map] <file.chs> [<TypeName>]");
+                eprintln!("Unknown flag `{a}`.\nUsage: chant inspect [--map] [--c] <file.chs> [<TypeName|fn>]");
                 return 1;
             }
             a => {
@@ -928,7 +932,7 @@ fn cmd_inspect(args: &[String]) -> i32 {
                 } else if type_name.is_none() {
                     type_name = Some(a);
                 } else {
-                    eprintln!("Usage: chant inspect [--map] <file.chs> [<TypeName>]");
+                    eprintln!("Usage: chant inspect [--map] [--c] <file.chs> [<TypeName|fn>]");
                     return 1;
                 }
             }
@@ -936,13 +940,21 @@ fn cmd_inspect(args: &[String]) -> i32 {
     }
 
     let Some(path) = file_path else {
-        eprintln!("Usage: chant inspect [--map] <file.chs> [<TypeName>]");
+        eprintln!("Usage: chant inspect [--map] [--c] <file.chs> [<TypeName|fn>]");
         return 1;
     };
 
     let Ok((_, checked)) = read_and_check(path) else {
         return 1;
     };
+
+    if inspect_c {
+        let Some(fn_name) = type_name else {
+            eprintln!("Usage: chant inspect --c <file.chs> <fn_name>");
+            return 1;
+        };
+        return print_c_for_function(path, fn_name, &checked);
+    }
 
     if let Some(target_ty) = type_name {
         return print_type_memory_layout(path, target_ty, &checked.enums);
@@ -1089,6 +1101,57 @@ pub(crate) fn extract_leading_doc_comments(lines: &[&str], one_based_line: u32) 
     }
     collected.reverse();
     collected
+}
+
+fn print_c_for_function(path: &str, fn_name: &str, checked: &CheckedProgram<'_>) -> i32 {
+    let opts = c_backend::EmitCOptions {
+        emit_line_directives: false,
+        source_filename: Some(path.to_string()),
+        readable_comments: true,
+        task_lines: std::collections::HashMap::new(),
+    };
+    let c_code = c_backend::emit_c_with_options(checked, &opts);
+    let needle = if fn_name == "main" {
+        "int main(".to_string()
+    } else {
+        format!("chant_task_{fn_name}(")
+    };
+    let lines: Vec<&str> = c_code.lines().collect();
+    let Some(sig_idx) = lines.iter().position(|l| l.contains(&needle) && l.contains('{')) else {
+        eprintln!("Function `{fn_name}` not found in C output of `{path}` (may be dead-code eliminated or folded).");
+        let avail: Vec<String> = checked
+            .program
+            .root
+            .iter()
+            .filter_map(|&sid| match &checked.program.stmt(sid).kind {
+                StmtKind::Task { name, .. } => Some((*name).to_string()),
+                _ => None,
+            })
+            .collect();
+        if !avail.is_empty() {
+            eprintln!("Available tasks: {}", avail.join(", "));
+        }
+        return 1;
+    };
+    let mut start = sig_idx;
+    while start > 0 && lines[start - 1].trim_start().starts_with("/*") {
+        start -= 1;
+    }
+    let mut depth = 0i32;
+    for line in &lines[start..] {
+        println!("{line}");
+        for ch in line.chars() {
+            if ch == '{' {
+                depth += 1;
+            } else if ch == '}' {
+                depth -= 1;
+            }
+        }
+        if depth == 0 && line.contains('}') {
+            break;
+        }
+    }
+    0
 }
 
 fn enum_tag_info(variant_count: usize) -> (&'static str, usize) {
@@ -1918,7 +1981,9 @@ fn block_is_pure<'a>(
             | StmtKind::Enum { .. }
             | StmtKind::Import { .. }
             | StmtKind::Test { .. }
-            | StmtKind::Assert { .. } => {}
+            | StmtKind::Bench { .. }
+            | StmtKind::Assert { .. }
+            | StmtKind::AssertEq { .. } => {}
         }
     }
     true
@@ -2307,27 +2372,50 @@ fn cmd_test(args: &[String]) -> i32 {
     let mut file_path: Option<&str> = None;
     let mut sanitize = false;
     let mut no_cache = false;
-    for arg in args {
-        match arg.as_str() {
-            "--sanitize" => sanitize = true,
-            "--no-cache" | "--clean" => no_cache = true,
+    let mut filter: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--sanitize" => {
+                sanitize = true;
+                i += 1;
+            }
+            "--no-cache" | "--clean" => {
+                no_cache = true;
+                i += 1;
+            }
+            "--filter" => {
+                if i + 1 >= args.len() {
+                    eprintln!("Expected substring after `--filter`.");
+                    return 1;
+                }
+                filter = Some(args[i + 1].clone());
+                no_cache = true;
+                i += 2;
+            }
+            a if a.starts_with("--filter=") => {
+                filter = Some(a["--filter=".len()..].to_string());
+                no_cache = true;
+                i += 1;
+            }
             a if a.starts_with('-') => {
                 eprintln!(
-                    "Unknown flag `{a}` for `test`.\nUsage: chant test [--sanitize] [--no-cache] <file.chs>"
+                    "Unknown flag `{a}` for `test`.\nUsage: chant test [--sanitize] [--no-cache] [--filter <substr>] <file.chs>"
                 );
                 return 1;
             }
             a => {
                 if file_path.is_some() {
-                    eprintln!("Usage: chant test [--sanitize] [--no-cache] <file.chs>");
+                    eprintln!("Usage: chant test [--sanitize] [--no-cache] [--filter <substr>] <file.chs>");
                     return 1;
                 }
                 file_path = Some(a);
+                i += 1;
             }
         }
     }
     let Some(path) = file_path else {
-        eprintln!("Usage: chant test [--sanitize] [--no-cache] <file.chs>");
+        eprintln!("Usage: chant test [--sanitize] [--no-cache] [--filter <substr>] <file.chs>");
         return 1;
     };
 
@@ -2369,7 +2457,7 @@ fn cmd_test(args: &[String]) -> i32 {
         };
     }
 
-    let c_code = c_backend::emit_c_tests(&checked);
+    let c_code = c_backend::emit_c_tests_filtered(&checked, filter.as_deref());
     let pid = process::id();
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -2581,6 +2669,7 @@ fn cmd_build(args: &[String]) -> i32 {
         debug: debug_build,
         sanitize: false,
         checked_math,
+        trace_mem: false,
     };
     let key = fnv1a_64_build_key(loaded, "build", opts, static_build, musl_build);
     let cache_dir = resolve_cache_dir();
@@ -2832,6 +2921,7 @@ struct BuildOptions {
     debug: bool,
     sanitize: bool,
     checked_math: bool,
+    trace_mem: bool,
 }
 
 fn run_binary_with_env(
@@ -2882,7 +2972,11 @@ fn compile_c_with_opts(c_code: String, out: &Path, opts: BuildOptions) -> Result
             "-Werror",
         ]
     } else if opts.debug {
-        vec!["-O0", "-std=c99", "-Wall", "-Wextra", "-Werror"]
+        let mut v = vec!["-O0", "-std=c99", "-Wall", "-Wextra", "-Werror"];
+        if opts.trace_mem {
+            v.push("-DCHANT_TRACE_MEM=1");
+        }
+        v
     } else {
         let mut v = if opts.size {
             vec![
@@ -2898,6 +2992,9 @@ fn compile_c_with_opts(c_code: String, out: &Path, opts: BuildOptions) -> Result
         };
         if opts.native {
             v.push("-march=native");
+        }
+        if opts.trace_mem {
+            v.push("-DCHANT_TRACE_MEM=1");
         }
         if opts.checked_math || !opts.release {
             v.push("-DCHANT_CHECKED_MATH");
@@ -3175,6 +3272,7 @@ fn cmd_run_direct(path: &str, raw_args: &[String]) -> i32 {
         false,
         false,
         false,
+        false,
         &script_args,
         true,
     )
@@ -3184,11 +3282,93 @@ fn cmd_run(args: &[String]) -> i32 {
     cmd_run_with_exec_mode(args, true)
 }
 
+fn cmd_bench(args: &[String]) -> i32 {
+    let mut file_path: Option<&str> = None;
+    let mut filter: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--filter" => {
+                if i + 1 >= args.len() {
+                    eprintln!("Expected substring after `--filter`.");
+                    return 1;
+                }
+                filter = Some(args[i + 1].clone());
+                i += 2;
+            }
+            a if a.starts_with("--filter=") => {
+                filter = Some(a["--filter=".len()..].to_string());
+                i += 1;
+            }
+            a if a.starts_with('-') => {
+                eprintln!("Unknown flag `{a}` for `bench`.\nUsage: chant bench [--filter <substr>] <file.chs>");
+                return 1;
+            }
+            a => {
+                if file_path.is_some() {
+                    eprintln!("Usage: chant bench [--filter <substr>] <file.chs>");
+                    return 1;
+                }
+                file_path = Some(a);
+                i += 1;
+            }
+        }
+    }
+    let Some(path) = file_path else {
+        eprintln!("Usage: chant bench [--filter <substr>] <file.chs>");
+        return 1;
+    };
+    let Ok(source) = fs::read_to_string(path) else {
+        eprintln!("Failed to read `{path}`.");
+        return 1;
+    };
+    let Ok((_, checked)) = load_and_check(source, path, Some(Path::new(path))) else {
+        return 1;
+    };
+    let bench_count = checked
+        .program
+        .root
+        .iter()
+        .filter(|&&sid| matches!(checked.program.stmts[sid.0 as usize].kind, StmtKind::Bench { .. }))
+        .count();
+    if bench_count == 0 {
+        println!("No benchmarks found in `{path}`.");
+        return 0;
+    }
+    let c_code = c_backend::emit_c_benches(&checked, filter.as_deref());
+    let pid = process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_bin = PathBuf::from(format!("/tmp/chant_bench_{pid}_{nanos}"));
+    let opts = BuildOptions {
+        release: true,
+        trace_mem: true,
+        ..BuildOptions::default()
+    };
+    if let Err(msg) = compile_c_with_opts(c_code, &tmp_bin, opts) {
+        let _ = fs::remove_file(&tmp_bin);
+        eprintln!("{msg}");
+        return 1;
+    }
+    let status = run_binary_with_env(&tmp_bin, &[], false);
+    let _ = fs::remove_file(&tmp_bin);
+    match status {
+        Ok(st) => st.code().unwrap_or(1),
+        Err(e) => {
+            eprintln!("Failed to run benchmarks for `{path}`: {e}");
+            1
+        }
+    }
+}
+
 fn cmd_run_with_exec_mode(args: &[String], replace_process: bool) -> i32 {
     let mut file_path: Option<&str> = None;
     let mut dry_run = false;
     let mut no_cache = false;
     let mut sanitize = false;
+    let mut trace_mem = false;
     let mut verbose = false;
     let mut script_args: Vec<&str> = Vec::new();
     let mut passthrough = false;
@@ -3204,6 +3384,10 @@ fn cmd_run_with_exec_mode(args: &[String], replace_process: bool) -> i32 {
             "--no-cache" => no_cache = true,
             "--sanitize" => {
                 sanitize = true;
+                no_cache = true;
+            }
+            "--trace-mem" => {
+                trace_mem = true;
                 no_cache = true;
             }
             "--verbose" | "-v" => verbose = true,
@@ -3243,6 +3427,7 @@ fn cmd_run_with_exec_mode(args: &[String], replace_process: bool) -> i32 {
         dry_run,
         no_cache,
         sanitize,
+        trace_mem,
         verbose,
         &script_args,
         replace_process,
@@ -3294,6 +3479,7 @@ fn cmd_eval(args: &[String]) -> i32 {
         dry_run,
         no_cache,
         false,
+        false,
         verbose,
         &script_args,
         true,
@@ -3343,6 +3529,7 @@ fn execute_chant_source(
     dry_run: bool,
     no_cache: bool,
     sanitize: bool,
+    trace_mem: bool,
     verbose: bool,
     script_args: &[&str],
     replace_process: bool,
@@ -3354,7 +3541,7 @@ fn execute_chant_source(
         return simulate_dry_run(&checked, script_args);
     }
 
-    if no_cache || sanitize {
+    if no_cache || sanitize || trace_mem {
         let Ok((_, checked)) = load_and_check(source.to_string(), display_name, entry_path) else {
             return 1;
         };
@@ -3367,6 +3554,8 @@ fn execute_chant_source(
         let tmp_bin = PathBuf::from(format!("/tmp/chant_run_{pid}_{nanos}"));
         let opts = BuildOptions {
             sanitize,
+            trace_mem,
+            debug: trace_mem,
             ..BuildOptions::default()
         };
         if let Err(msg) = compile_c_with_opts(c_backend::emit_c(&checked), &tmp_bin, opts) {
@@ -4633,7 +4822,7 @@ impl<'a, 'src> DryRunner<'a, 'src> {
                     self.loop_depth -= 1;
                 }
             },
-            StmtKind::Test { .. } | StmtKind::Enum { .. } => {}
+            StmtKind::Test { .. } | StmtKind::Bench { .. } | StmtKind::Enum { .. } => {}
             StmtKind::Match { target, arms } => {
                 let val = self.eval_expr(target);
                 for arm in arms {
@@ -4670,6 +4859,7 @@ impl<'a, 'src> DryRunner<'a, 'src> {
                     return SimFlow::Stop(format!("line {line}: assertion failed"));
                 }
             }
+            StmtKind::AssertEq { .. } => {}
         }
         if let Some(msg) = self.stopped.take() {
             return SimFlow::Stop(msg);

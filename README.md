@@ -72,6 +72,9 @@ cargo build --release --bin chant
 | `chant watch <file.chs> [--check-only]` | Poll file changes and re-run check/execution on save. |
 | `chant lsp` | Start the JSON-RPC Language Server Protocol process on stdio. |
 | `chant fix [--dry-run] <file.chs>` | Preview or apply mechanical diff-based fixes (`mut`, dead `mut`). |
+| `chant bench <file.chs> [--filter <substr>]` | Run embedded `bench "..."` blocks with `ns/op`, `allocs/op`, `bytes/op`. |
+| `chant run --trace-mem <file.chs>` | Print `[chant:trace-mem]` allocation & arena reset summary to `stderr`. |
+| `chant inspect --c <file.chs> <fn>` | Print generated C code for a single function. |
 | `chant learn [status\|verify\|hint]` | Run the 10 built-in interactive guardrail exercises. |
 
 ---

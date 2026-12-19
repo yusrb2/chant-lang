@@ -3021,6 +3021,47 @@ impl<'src> Checker<'src> {
                 self.scopes = saved_scopes;
             }
 
+            StmtKind::Bench {
+                name,
+                name_span,
+                body,
+            } => {
+                if depth > 0 {
+                    self.diags.push(Diagnostic::error(
+                        "E010",
+                        "`bench` Must Be Top-Level",
+                        "`bench` blocks cannot be nested inside functions, `if`, or loops.",
+                        "Move this `bench` block to the top level of the file.",
+                        name_span,
+                    ));
+                    return;
+                }
+                let global_consts: Vec<usize> = self
+                    .scopes
+                    .first()
+                    .map(|s| {
+                        s.iter()
+                            .copied()
+                            .filter(|&idx| !self.symbols[idx].mutable)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let saved_scopes =
+                    std::mem::replace(&mut self.scopes, vec![global_consts, Vec::new()]);
+                let saved_loop_depth = self.loop_depth;
+                let saved_loop_labels = std::mem::take(&mut self.loop_labels);
+                let saved_scope_label = std::mem::replace(
+                    &mut self.current_scope_label,
+                    format!("bench \"{name}\""),
+                );
+                self.loop_depth = 0;
+                self.check_block(&body, 1);
+                self.current_scope_label = saved_scope_label;
+                self.loop_depth = saved_loop_depth;
+                self.loop_labels = saved_loop_labels;
+                self.scopes = saved_scopes;
+            }
+
             StmtKind::Assert { cond, .. } => {
                 if !self.in_test_block {
                     self.diags.push(Diagnostic::error(
@@ -3040,6 +3081,42 @@ impl<'src> Checker<'src> {
                             format!("`assert` condition must evaluate to FLAG, found {ty}."),
                             "Write a boolean comparison such as `assert call foo(1) is 2` or `assert [x] > 0`.",
                             self.program.expr(cond).span,
+                        ));
+                    }
+                }
+            }
+
+            StmtKind::AssertEq {
+                actual,
+                expected,
+                ..
+            } => {
+                if !self.in_test_block {
+                    self.diags.push(Diagnostic::error(
+                        "E001",
+                        "`assert_eq` Outside `test` Block",
+                        "`assert_eq` statements may only be used inside `test \"...\":` blocks.",
+                        "Wrap this assertion in a `test \"description\":` block.",
+                        stmt.span,
+                    ));
+                }
+                let a_eval = self.check_expr(actual);
+                let e_eval = self.check_expr(expected);
+                if let (Some(at), Some(et)) = (a_eval.ty, e_eval.ty) {
+                    let compat = at == et
+                        || matches!(
+                            (at, et),
+                            (Type::Slice, Type::Text) | (Type::Text, Type::Slice)
+                        );
+                    if !compat {
+                        let a_str = self.fmt_ty(at);
+                        let e_str = self.fmt_ty(et);
+                        self.diags.push(Diagnostic::error(
+                            "E001",
+                            "`assert_eq` Type Mismatch",
+                            format!("`assert_eq` expected {e_str}, but got {a_str}."),
+                            "Compare values of the same type.",
+                            stmt.span,
                         ));
                     }
                 }
@@ -3975,6 +4052,23 @@ impl<'src> Checker<'src> {
                 "Hoist `arena_create(...)` before the loop and reset it per iteration (`arena_reset`).",
                 name_span,
             ));
+        }
+
+        if name == "black_box" {
+            if arg_evals.len() != 1 {
+                self.diags.push(Diagnostic::error(
+                    "E001",
+                    "Wrong Argument Count",
+                    format!("`black_box` expects 1 argument, got {}.", arg_evals.len()),
+                    "Call `black_box(x)` with 1 expression.",
+                    name_span,
+                ));
+                return ExprEval {
+                    ty: None,
+                    tainted: any_tainted,
+                };
+            }
+            return arg_evals.into_iter().next().unwrap().1;
         }
 
         if name == "clone" {

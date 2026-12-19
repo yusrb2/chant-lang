@@ -802,8 +802,18 @@ pub enum StmtKind<'src> {
         name_span: Span,
         body: Vec<StmtId>,
     },
+    Bench {
+        name: &'src str,
+        name_span: Span,
+        body: Vec<StmtId>,
+    },
     Assert {
         cond: ExprId,
+        line: u32,
+    },
+    AssertEq {
+        actual: ExprId,
+        expected: ExprId,
         line: u32,
     },
 }

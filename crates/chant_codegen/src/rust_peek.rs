@@ -275,6 +275,7 @@ fn any_val_matches(ir: &IrProgram, pred: &dyn Fn(&IrValue) -> bool) -> bool {
                 .iter()
                 .any(|p| matches!(p, IrInterpPart::Val { val, .. } if pred(val))),
             IrOp::MakeList { items, .. } | IrOp::Call { args: items, .. } => items.iter().any(pred),
+            IrOp::BlackBox { val, .. } => pred(val),
             IrOp::MakeMap(_) | IrOp::Now | IrOp::Timestamp | IrOp::Os | IrOp::Arch => false,
             IrOp::FilesIn(v) => pred(v),
             IrOp::Split { text: a, sep: b } | IrOp::Join { list: a, sep: b } => pred(a) || pred(b),
@@ -400,6 +401,7 @@ fn any_val_matches(ir: &IrProgram, pred: &dyn Fn(&IrValue) -> bool) -> bool {
                 | IrInstr::Defer(body) => walk(body, pred),
                 IrInstr::Extract { source, guard, .. } => pred(source) || walk_guard(guard, pred),
                 IrInstr::Assert { cond, .. } => pred(cond),
+                IrInstr::AssertEq { actual, expected, .. } => pred(actual) || pred(expected),
                 IrInstr::CallTask { args, .. } => args.iter().any(pred),
                 IrInstr::Return { val: Some(v), .. } => pred(v),
                 IrInstr::Break(_) | IrInstr::Continue(_) | IrInstr::Return { val: None, .. } => false,
@@ -446,6 +448,7 @@ fn count_uses_block(instrs: &[IrInstr], uses: &mut HashMap<u32, usize>) {
                         count_val(it, uses);
                     }
                 }
+                IrOp::BlackBox { val, .. } => count_val(val, uses),
                 IrOp::MakeMap(_) | IrOp::Now | IrOp::Timestamp | IrOp::Os | IrOp::Arch => {}
                 IrOp::FilesIn(v) => count_val(v, uses),
                 IrOp::Split { text: a, sep: b } | IrOp::Join { list: a, sep: b } => {
@@ -642,6 +645,10 @@ fn count_uses_block(instrs: &[IrInstr], uses: &mut HashMap<u32, usize>) {
             }
             IrInstr::Return { val: Some(v), .. } => count_val(v, uses),
             IrInstr::Assert { cond, .. } => count_val(cond, uses),
+            IrInstr::AssertEq { actual, expected, .. } => {
+                count_val(actual, uses);
+                count_val(expected, uses);
+            }
             IrInstr::Break(_) | IrInstr::Continue(_) | IrInstr::Return { val: None, .. } => {}
         }
     }
@@ -1398,6 +1405,14 @@ impl RustEmitter {
                 self.indent(level);
                 let _ = writeln!(self.out, "assert!({c_rs});");
             }
+            IrInstr::AssertEq {
+                actual, expected, ..
+            } => {
+                let a_rs = self.val_to_rust(actual);
+                let e_rs = self.val_to_rust(expected);
+                self.indent(level);
+                let _ = writeln!(self.out, "assert_eq!({a_rs}, {e_rs});");
+            }
         }
     }
 
@@ -1532,6 +1547,7 @@ impl RustEmitter {
                 let path_rs = self.val_to_str_arg(val);
                 format!("!std::path::Path::new({path_rs}).exists()")
             }
+            IrOp::BlackBox { val, .. } => format!("std::hint::black_box({})", self.val_to_rust(val)),
             IrOp::Call { name, args } => {
                 let args_rs: Vec<String> = args.iter().map(|a| self.val_to_rust(a)).collect();
                 format!("{name}({})", args_rs.join(", "))

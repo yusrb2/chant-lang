@@ -835,8 +835,26 @@ fn rebase_stmt<'src>(stmt: &Stmt<'src>, expr_offset: u32, stmt_offset: u32) -> S
             name_span: *name_span,
             body: body.iter().map(|s| rs(*s)).collect(),
         },
+        StmtKind::Bench {
+            name,
+            name_span,
+            body,
+        } => StmtKind::Bench {
+            name,
+            name_span: *name_span,
+            body: body.iter().map(|s| rs(*s)).collect(),
+        },
         StmtKind::Assert { cond, line } => StmtKind::Assert {
             cond: re(*cond),
+            line: *line,
+        },
+        StmtKind::AssertEq {
+            actual,
+            expected,
+            line,
+        } => StmtKind::AssertEq {
+            actual: re(*actual),
+            expected: re(*expected),
             line: *line,
         },
         StmtKind::Enum {

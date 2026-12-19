@@ -106,7 +106,8 @@ fn block_is_pure(instrs: &[IrInstr], pure_tasks: &HashSet<String>) -> bool {
             | IrInstr::ListGet { .. }
             | IrInstr::SplitDestruct { .. }
             | IrInstr::Extract { .. }
-            | IrInstr::Assert { .. } => return false,
+            | IrInstr::Assert { .. }
+            | IrInstr::AssertEq { .. } => return false,
         }
     }
     true
@@ -1035,6 +1036,22 @@ fn fold_block(
                 out.push(IrInstr::Assert { cond, line });
             }
 
+            IrInstr::AssertEq {
+                actual,
+                expected,
+                ty,
+                line,
+            } => {
+                let actual = resolve_val(&actual, const_temps, const_vars, stats);
+                let expected = resolve_val(&expected, const_temps, const_vars, stats);
+                out.push(IrInstr::AssertEq {
+                    actual,
+                    expected,
+                    ty,
+                    line,
+                });
+            }
+
             other @ (IrInstr::Break(_) | IrInstr::Continue(_)) => {
                 out.push(other);
             }
@@ -1319,6 +1336,13 @@ fn fold_op(
                 .collect();
             (IrOp::Call { name, args }, false)
         }
+        IrOp::BlackBox { val, ty } => (
+            IrOp::BlackBox {
+                val: resolve_val(&val, const_temps, const_vars, stats),
+                ty,
+            },
+            false,
+        ),
     }
 }
 
@@ -1853,6 +1877,9 @@ fn mark_op_live(op: &IrOp, live_temps: &mut HashSet<u32>, live_vars: &mut HashSe
             for arg in args {
                 mark_val_live(arg, live_temps, live_vars);
             }
+        }
+        IrOp::BlackBox { val, .. } => {
+            mark_val_live(val, live_temps, live_vars);
         }
     }
 }
@@ -2582,6 +2609,22 @@ fn dce_block(
                 kept_rev.push(IrInstr::Assert { cond, line });
             }
 
+            IrInstr::AssertEq {
+                actual,
+                expected,
+                ty,
+                line,
+            } => {
+                mark_val_live(&actual, live_temps, live_vars);
+                mark_val_live(&expected, live_temps, live_vars);
+                kept_rev.push(IrInstr::AssertEq {
+                    actual,
+                    expected,
+                    ty,
+                    line,
+                });
+            }
+
             other @ (IrInstr::Break(_) | IrInstr::Continue(_)) => {
                 kept_rev.push(other);
             }
@@ -2732,6 +2775,7 @@ fn cse_pure_block(
             other @ (IrInstr::DeclVar { .. }
             | IrInstr::Return { .. }
             | IrInstr::Assert { .. }
+            | IrInstr::AssertEq { .. }
             | IrInstr::Break(_)
             | IrInstr::Continue(_)) => out.push(other),
             other => {

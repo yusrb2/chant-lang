@@ -14,6 +14,7 @@ pub struct IrProgram {
     pub enums: Vec<EnumDef>,
     pub tasks: Vec<IrTask>,
     pub tests: Vec<IrTest>,
+    pub benches: Vec<IrBench>,
     pub main: Vec<IrInstr>,
     pub folded_constants: usize,
     pub eliminated_instrs: usize,
@@ -23,6 +24,13 @@ pub struct IrProgram {
 /// Embedded `test "..."` block lowered to typed IR (only compiled during `chant test`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct IrTest {
+    pub name: String,
+    pub body: Vec<IrInstr>,
+}
+
+/// Embedded `bench "..."` block lowered to typed IR (only compiled during `chant bench`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct IrBench {
     pub name: String,
     pub body: Vec<IrInstr>,
 }
@@ -112,6 +120,10 @@ pub enum IrOp {
     Call {
         name: String,
         args: Vec<IrValue>,
+    },
+    BlackBox {
+        val: IrValue,
+        ty: Type,
     },
     Now,
     Timestamp,
@@ -366,6 +378,12 @@ pub enum IrInstr {
         cond: IrValue,
         line: u32,
     },
+    AssertEq {
+        actual: IrValue,
+        expected: IrValue,
+        ty: Type,
+        line: u32,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -432,19 +450,36 @@ pub fn lower_to_ir(checked: &CheckedProgram<'_>) -> IrProgram {
     }
 
     let mut tests = Vec::new();
+    let mut benches = Vec::new();
     for &id in &root {
-        if let StmtKind::Test { name, body, .. } = &checked.program.stmt(id).kind {
-            let saved_scopes = std::mem::replace(&mut lowerer.scopes, vec![Vec::new()]);
-            let saved_loop = lowerer.loop_depth;
-            lowerer.loop_depth = 0;
-            let mut test_body = Vec::with_capacity(body.len() * 2);
-            lowerer.lower_block(body, &mut test_body);
-            lowerer.loop_depth = saved_loop;
-            lowerer.scopes = saved_scopes;
-            tests.push(IrTest {
-                name: (*name).to_string(),
-                body: test_body,
-            });
+        match &checked.program.stmt(id).kind {
+            StmtKind::Test { name, body, .. } => {
+                let saved_scopes = std::mem::replace(&mut lowerer.scopes, vec![Vec::new()]);
+                let saved_loop = lowerer.loop_depth;
+                lowerer.loop_depth = 0;
+                let mut test_body = Vec::with_capacity(body.len() * 2);
+                lowerer.lower_block(body, &mut test_body);
+                lowerer.loop_depth = saved_loop;
+                lowerer.scopes = saved_scopes;
+                tests.push(IrTest {
+                    name: (*name).to_string(),
+                    body: test_body,
+                });
+            }
+            StmtKind::Bench { name, body, .. } => {
+                let saved_scopes = std::mem::replace(&mut lowerer.scopes, vec![Vec::new()]);
+                let saved_loop = lowerer.loop_depth;
+                lowerer.loop_depth = 0;
+                let mut bench_body = Vec::with_capacity(body.len() * 2);
+                lowerer.lower_block(body, &mut bench_body);
+                lowerer.loop_depth = saved_loop;
+                lowerer.scopes = saved_scopes;
+                benches.push(IrBench {
+                    name: (*name).to_string(),
+                    body: bench_body,
+                });
+            }
+            _ => {}
         }
     }
 
@@ -455,6 +490,7 @@ pub fn lower_to_ir(checked: &CheckedProgram<'_>) -> IrProgram {
         enums: checked.enums.clone(),
         tasks,
         tests,
+        benches,
         main,
         folded_constants: 0,
         eliminated_instrs: 0,
@@ -546,7 +582,10 @@ impl<'a, 'src> Lowerer<'a, 'src> {
     fn lower_stmt(&mut self, stmt_id: StmtId, out: &mut Vec<IrInstr>) {
         let stmt = self.checked.program.stmt(stmt_id).clone();
         match stmt.kind {
-            StmtKind::Task { .. } | StmtKind::Test { .. } | StmtKind::Enum { .. } => {
+            StmtKind::Task { .. }
+            | StmtKind::Test { .. }
+            | StmtKind::Bench { .. }
+            | StmtKind::Enum { .. } => {
                 // Emitted into `IrProgram::enums` / `tasks` / `tests` before lowering `main`.
             }
 
@@ -1302,6 +1341,22 @@ impl<'a, 'src> Lowerer<'a, 'src> {
                     line,
                 });
             }
+
+            StmtKind::AssertEq {
+                actual,
+                expected,
+                line,
+            } => {
+                let ty = self.expr_type(actual);
+                let a_val = self.lower_expr_with_hint(actual, Some(ty), out);
+                let e_val = self.lower_expr_with_hint(expected, Some(ty), out);
+                out.push(IrInstr::AssertEq {
+                    actual: a_val,
+                    expected: e_val,
+                    ty,
+                    line,
+                });
+            }
         }
     }
 
@@ -1637,6 +1692,17 @@ impl<'a, 'src> Lowerer<'a, 'src> {
             ExprKind::Call { name, args, .. } => {
                 if name == "clone" && args.len() == 1 {
                     return self.lower_expr(args[0], out);
+                }
+                if name == "black_box" && args.len() == 1 {
+                    let ty = self.expr_type(expr_id);
+                    let val = self.lower_expr(args[0], out);
+                    let dst = self.alloc_temp();
+                    out.push(IrInstr::AssignTemp {
+                        dst,
+                        ty,
+                        op: IrOp::BlackBox { val, ty },
+                    });
+                    return IrValue::Temp(dst);
                 }
                 let ty = self.expr_type(expr_id);
                 let mut ir_args = Vec::with_capacity(args.len());
@@ -2077,6 +2143,7 @@ fn format_op(op: &IrOp) -> String {
             let e = end.as_ref().map_or(String::new(), |v| format!("{v}"));
             format!("{target}[{s}..{e}]")
         }
+        IrOp::BlackBox { val, .. } => format!("black_box({val})"),
     }
 }
 
@@ -2470,6 +2537,14 @@ fn format_instr(instr: &IrInstr, level: usize, out: &mut String) {
         }
         IrInstr::Assert { cond, line } => {
             let _ = writeln!(out, "assert {cond} (line {line})");
+        }
+        IrInstr::AssertEq {
+            actual,
+            expected,
+            line,
+            ..
+        } => {
+            let _ = writeln!(out, "assert_eq({actual}, {expected}) (line {line})");
         }
     }
 }

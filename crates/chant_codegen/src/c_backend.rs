@@ -338,6 +338,9 @@ fn collect_temp_uses_op(
             }
         }
         IrOp::MakeMap(_) | IrOp::Now | IrOp::Timestamp | IrOp::Os | IrOp::Arch => {}
+        IrOp::BlackBox { val, .. } => {
+            collect_temp_uses_val(val, counts, exec_only, false);
+        }
     }
 }
 
@@ -530,6 +533,10 @@ fn collect_temp_uses_block(
             }
             IrInstr::Assert { cond, .. } => {
                 collect_temp_uses_val(cond, counts, exec_only, false);
+            }
+            IrInstr::AssertEq { actual, expected, .. } => {
+                collect_temp_uses_val(actual, counts, exec_only, false);
+                collect_temp_uses_val(expected, counts, exec_only, false);
             }
             IrInstr::Break(_) | IrInstr::Continue(_) | IrInstr::Return { val: None, .. } => {}
         }
@@ -1166,6 +1173,7 @@ fn analyze_block_usage(
                         MapValType::Text => u.uses_text_map = true,
                         MapValType::Number => u.uses_num_map = true,
                     },
+                    IrOp::BlackBox { val, .. } => check_ir_val_args(val, u),
                     IrOp::Call { name, args } => {
                         if matches!(
                             name.as_str(),
@@ -1780,6 +1788,10 @@ fn analyze_block_usage(
             IrInstr::Assert { cond, .. } => {
                 check_ir_val_args(cond, u);
             }
+            IrInstr::AssertEq { actual, expected, .. } => {
+                check_ir_val_args(actual, u);
+                check_ir_val_args(expected, u);
+            }
             IrInstr::Defer(body) => {
                 analyze_block_usage(
                     body,
@@ -2245,6 +2257,7 @@ fn collect_vars_in_block(instrs: &[IrInstr], out: &mut HashSet<String>) {
                     }
                 }
                 IrOp::MakeMap(_) | IrOp::Now | IrOp::Timestamp | IrOp::Os | IrOp::Arch => {}
+                IrOp::BlackBox { val, .. } => collect_vars_in_val(val, out),
             },
             IrInstr::DeclVar { val, .. } => collect_vars_in_val(val, out),
             IrInstr::AssignVar { val: Some(v), .. } | IrInstr::Return { val: Some(v), .. } => {
@@ -2383,6 +2396,10 @@ fn collect_vars_in_block(instrs: &[IrInstr], out: &mut HashSet<String>) {
             IrInstr::Assert { cond, .. } => {
                 collect_vars_in_val(cond, out);
             }
+            IrInstr::AssertEq { actual, expected, .. } => {
+                collect_vars_in_val(actual, out);
+                collect_vars_in_val(expected, out);
+            }
             _ => {}
         }
     }
@@ -2504,7 +2521,7 @@ pub fn emit_c_with_options(checked: &CheckedProgram<'_>, opts: &EmitCOptions) ->
         }
     }
     let ir = chant_core::compile_to_ir(checked);
-    emit_c_internal(&ir, false, &full_opts)
+    emit_c_internal(&ir, false, false, &full_opts)
 }
 
 /// Compiles all embedded `test "..."` blocks into a standalone C99 test-runner executable.
@@ -2513,25 +2530,43 @@ pub fn emit_c_tests(checked: &CheckedProgram<'_>) -> String {
     emit_c_tests_from_ir(&ir)
 }
 
+/// Compiles embedded `test "..."` blocks matching `filter` into a standalone C99 test-runner executable.
+pub fn emit_c_tests_filtered(checked: &CheckedProgram<'_>, filter: Option<&str>) -> String {
+    let mut ir = chant_core::compile_to_ir(checked);
+    if let Some(sub) = filter {
+        ir.tests.retain(|t| t.name.contains(sub));
+    }
+    emit_c_internal(&ir, true, false, &EmitCOptions::default())
+}
+
+/// Compiles embedded `bench "..."` blocks matching `filter` into a standalone C99 benchmark runner.
+pub fn emit_c_benches(checked: &CheckedProgram<'_>, filter: Option<&str>) -> String {
+    let mut ir = chant_core::compile_to_ir(checked);
+    if let Some(sub) = filter {
+        ir.benches.retain(|b| b.name.contains(sub));
+    }
+    emit_c_internal(&ir, false, true, &EmitCOptions::default())
+}
+
 /// Emits minimal dependency-free C99 source directly from a Chant IR program.
 pub fn emit_c_from_ir(ir: &IrProgram) -> String {
-    emit_c_internal(ir, false, &EmitCOptions::default())
+    emit_c_internal(ir, false, false, &EmitCOptions::default())
 }
 
 /// Emits C99 source directly from a Chant IR program with explicit debuggability/readability options.
 pub fn emit_c_from_ir_with_options(ir: &IrProgram, opts: &EmitCOptions) -> String {
-    emit_c_internal(ir, false, opts)
+    emit_c_internal(ir, false, false, opts)
 }
 
 /// Emits a standalone C99 test-runner source directly from a Chant IR program.
 pub fn emit_c_tests_from_ir(ir: &IrProgram) -> String {
-    emit_c_internal(ir, true, &EmitCOptions::default())
+    emit_c_internal(ir, true, false, &EmitCOptions::default())
 }
 
-fn emit_c_internal(ir: &IrProgram, test_mode: bool, opts: &EmitCOptions) -> String {
-    let reachable = chant_core::ir_opt::reachable_task_names(ir, test_mode);
+fn emit_c_internal(ir: &IrProgram, test_mode: bool, bench_mode: bool, opts: &EmitCOptions) -> String {
+    let reachable = chant_core::ir_opt::reachable_task_names(ir, test_mode || bench_mode);
     let filtered_ir;
-    let ir: &IrProgram = if reachable.len() < ir.tasks.len() {
+    let ir: &IrProgram = if !bench_mode && reachable.len() < ir.tasks.len() {
         filtered_ir = IrProgram {
             enums: ir.enums.clone(),
             embedded_assets: ir.embedded_assets.clone(),
@@ -2546,6 +2581,7 @@ fn emit_c_internal(ir: &IrProgram, test_mode: bool, opts: &EmitCOptions) -> Stri
             } else {
                 Vec::new()
             },
+            benches: Vec::new(),
             main: ir.main.clone(),
             folded_constants: ir.folded_constants,
             eliminated_instrs: ir.eliminated_instrs,
@@ -2583,16 +2619,18 @@ fn emit_c_internal(ir: &IrProgram, test_mode: bool, opts: &EmitCOptions) -> Stri
         find_inline_exec_lists_blocks(iter)
     };
     let test_ir_overlay;
-    let ir_view: &IrProgram = if test_mode {
+    let ir_view: &IrProgram = if test_mode || bench_mode {
         test_ir_overlay = IrProgram {
             enums: ir.enums.clone(),
             embedded_assets: ir.embedded_assets.clone(),
             tasks: ir.tasks.clone(),
             tests: Vec::new(),
+            benches: Vec::new(),
             main: main_for_emit
                 .iter()
                 .cloned()
                 .chain(ir.tests.iter().flat_map(|t| t.body.iter().cloned()))
+                .chain(ir.benches.iter().flat_map(|b| b.body.iter().cloned()))
                 .collect(),
             folded_constants: 0,
             eliminated_instrs: 0,
@@ -2614,12 +2652,15 @@ fn emit_c_internal(ir: &IrProgram, test_mode: bool, opts: &EmitCOptions) -> Stri
             collect_temp_uses_block(&test.body, &mut temp_total_uses, &mut dummy_exec);
         }
     }
-    let usage = analyze_usage(
+    let mut usage = analyze_usage(
         ir_view,
         &inline_exec_lists,
         &inline_show_interp,
         &stack_interp_temps,
     );
+    if bench_mode {
+        usage.uses_timestamp = true;
+    }
     let mut regex_patterns = Vec::new();
     let mut regex_indices = HashMap::new();
     for task in &ir.tasks {
@@ -2878,6 +2919,64 @@ fn emit_c_internal(ir: &IrProgram, test_mode: bool, opts: &EmitCOptions) -> Stri
         return emitter.out;
     }
 
+    if bench_mode {
+        for (idx, bench) in ir.benches.iter().enumerate() {
+            emitter.dyn_text_vars.clear();
+            let _ = writeln!(emitter.out, "static void chant_bench_{idx}(void) {{");
+            emitter.push_scope();
+            emitter.emit_block(&bench.body, 1);
+            emitter.pop_scope();
+            emitter.out.push_str("}\n\n");
+        }
+        emitter.out.push_str("int main(void) {\n");
+        if !main_for_emit.is_empty() {
+            emitter.emit_block(&main_for_emit, 1);
+        }
+        let has_arena = emitter.usage.needs_arena();
+        if has_arena {
+            let _ = writeln!(emitter.out, "    ChantArenaMark _chant_bmark = chant_arena_mark();");
+        }
+        let _ = writeln!(
+            emitter.out,
+            "    printf(\"%-28s %10s %12s %12s %12s\\n\", \"Benchmark\", \"Iters\", \"ns/op\", \"allocs/op\", \"bytes/op\");"
+        );
+        for (idx, bench) in ir.benches.iter().enumerate() {
+            let esc_name = escape_c_str(&bench.name);
+            let _ = writeln!(emitter.out, "    {{");
+            let _ = writeln!(emitter.out, "        size_t _iters = 1000u;");
+            let _ = writeln!(emitter.out, "        struct timespec _t0, _t1;");
+            let _ = writeln!(emitter.out, "#ifdef CHANT_TRACE_MEM");
+            let _ = writeln!(emitter.out, "        size_t _a0 = chant_trace_allocs, _b0 = chant_trace_bytes;");
+            let _ = writeln!(emitter.out, "#endif");
+            let _ = writeln!(emitter.out, "        clock_gettime(CLOCK_MONOTONIC, &_t0);");
+            let _ = writeln!(emitter.out, "        for (size_t _i = 0; _i < _iters; _i++) {{");
+            if has_arena {
+                let _ = writeln!(emitter.out, "            chant_arena_reset(_chant_bmark);");
+            }
+            let _ = writeln!(emitter.out, "            chant_bench_{idx}();");
+            let _ = writeln!(emitter.out, "        }}");
+            let _ = writeln!(emitter.out, "        clock_gettime(CLOCK_MONOTONIC, &_t1);");
+            let _ = writeln!(
+                emitter.out,
+                "        double _ns = ((double)(_t1.tv_sec - _t0.tv_sec) * 1e9) + (double)(_t1.tv_nsec - _t0.tv_nsec);"
+            );
+            let _ = writeln!(emitter.out, "        double _ns_op = _ns / (double)_iters;");
+            let _ = writeln!(emitter.out, "#ifdef CHANT_TRACE_MEM");
+            let _ = writeln!(emitter.out, "        double _allocs_op = (double)(chant_trace_allocs - _a0) / (double)_iters;");
+            let _ = writeln!(emitter.out, "        double _bytes_op = (double)(chant_trace_bytes - _b0) / (double)_iters;");
+            let _ = writeln!(emitter.out, "#else");
+            let _ = writeln!(emitter.out, "        double _allocs_op = 0.0, _bytes_op = 0.0;");
+            let _ = writeln!(emitter.out, "#endif");
+            let _ = writeln!(
+                emitter.out,
+                "        printf(\"%-28s %10zu %12.2f %12.2f %12.2f\\n\", \"{esc_name}\", _iters, _ns_op, _allocs_op, _bytes_op);"
+            );
+            let _ = writeln!(emitter.out, "    }}");
+        }
+        emitter.out.push_str("    return 0;\n}\n");
+        return emitter.out;
+    }
+
     if emitter.emit_line_directives {
         let esc_file = escape_c_str(&emitter.source_filename);
         let _ = writeln!(emitter.out, "#line 1 \"{esc_file}\"");
@@ -2904,6 +3003,7 @@ fn emit_c_internal(ir: &IrProgram, test_mode: bool, opts: &EmitCOptions) -> Stri
 
     emitter.emit_block(&ir.main, 1);
     emitter.emit_defers(1);
+    emitter.out.push_str("#ifdef CHANT_TRACE_MEM\n    chant_trace_mem_report();\n#endif\n");
     emitter.out.push_str("    return 0;\n}\n");
     emitter.out
 }
@@ -3306,6 +3406,21 @@ impl CEmitter {
         self.out
             .push_str(include_str!("../../../runtime/chant_compat.h"));
         self.out.push('\n');
+        self.out.push_str(
+            r#"#ifdef CHANT_TRACE_MEM
+CHANT_UNUSED static size_t chant_trace_allocs = 0;
+CHANT_UNUSED static size_t chant_trace_bytes = 0;
+CHANT_UNUSED static size_t chant_trace_live_bytes = 0;
+CHANT_UNUSED static size_t chant_trace_peak_bytes = 0;
+CHANT_UNUSED static size_t chant_trace_resets = 0;
+CHANT_UNUSED static void chant_trace_mem_report(void) {
+    fprintf(stderr, "[chant:trace-mem] allocs=%zu total_bytes=%zu peak_bytes=%zu arena_resets=%zu\n",
+            chant_trace_allocs, chant_trace_bytes, chant_trace_peak_bytes, chant_trace_resets);
+}
+#endif
+
+"#,
+        );
 
         if self.usage.uses_os {
             self.out.push_str(
@@ -3462,6 +3577,14 @@ static void *chant_arena_alloc_in(ChantArena *a, size_t sz) {
     }
     void *ptr = c->data + c->used;
     c->used += aligned;
+#ifdef CHANT_TRACE_MEM
+    chant_trace_allocs++;
+    chant_trace_bytes += aligned;
+    chant_trace_live_bytes += aligned;
+    if (chant_trace_live_bytes > chant_trace_peak_bytes) {
+        chant_trace_peak_bytes = chant_trace_live_bytes;
+    }
+#endif
     return ptr;
 }
 
@@ -3483,6 +3606,9 @@ CHANT_UNUSED static inline ChantArenaMark chant_arena_mark(void) {
 }
 
 CHANT_UNUSED static void chant_arena_reset(ChantArenaMark m) {
+#ifdef CHANT_TRACE_MEM
+    chant_trace_resets++;
+#endif
     while (chant_arena.head && chant_arena.head != m.chunk) {
         ChantArenaChunk *old = chant_arena.head;
         chant_arena.head = old->next;
@@ -3902,7 +4028,7 @@ static void chant_flag_list_add(ChantFlagList l, bool v) {
 
         if self.usage.uses_timestamp {
             self.out.push_str(
-                r#"static double chant_timestamp(void) {
+                r#"CHANT_UNUSED static double chant_timestamp(void) {
 #ifdef _WIN32
     return (double)time(NULL);
 #else
@@ -7473,6 +7599,89 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
                 self.indent(level);
                 self.out.push_str("}\n");
             }
+
+            IrInstr::AssertEq {
+                actual,
+                expected,
+                ty,
+                line,
+            } => {
+                let tname = self
+                    .current_test_name
+                    .as_deref()
+                    .unwrap_or("test")
+                    .to_string();
+                let (eq_expr, fmt_spec, a_fmt, e_fmt) = match ty {
+                    Type::Text => {
+                        let a_c = self.val_to_c(actual);
+                        let e_c = self.val_to_c(expected);
+                        (
+                            format!("(strcmp({a_c}, {e_c}) == 0)"),
+                            "\"%s\"",
+                            a_c,
+                            e_c,
+                        )
+                    }
+                    Type::Slice => {
+                        let a_s = self.val_as_slice_expr(actual);
+                        let e_s = self.val_as_slice_expr(expected);
+                        (
+                            format!("chant_slice_eq({a_s}, {e_s})"),
+                            "\"%.*s\"",
+                            format!("(int)({a_s}).len, ({a_s}).ptr"),
+                            format!("(int)({e_s}).len, ({e_s}).ptr"),
+                        )
+                    }
+                    Type::Flag => {
+                        let a_c = self.val_to_c(actual);
+                        let e_c = self.val_to_c(expected);
+                        (
+                            format!("({a_c} == {e_c})"),
+                            "%s",
+                            format!("({a_c} ? \"true\" : \"false\")"),
+                            format!("({e_c} ? \"true\" : \"false\")"),
+                        )
+                    }
+                    Type::Number => {
+                        let a_c = self.val_to_c(actual);
+                        let e_c = self.val_to_c(expected);
+                        (format!("({a_c} == {e_c})"), "%.15g", a_c, e_c)
+                    }
+                    Type::Enum(_) => {
+                        let a_c = self.val_to_c(actual);
+                        let e_c = self.val_to_c(expected);
+                        (
+                            format!("({a_c} == {e_c})"),
+                            "%d",
+                            format!("(int)({a_c})"),
+                            format!("(int)({e_c})"),
+                        )
+                    }
+                    _ => {
+                        let a_c = self.val_to_c(actual);
+                        let e_c = self.val_to_c(expected);
+                        (format!("({a_c} == {e_c})"), "%d", "0".to_string(), "0".to_string())
+                    }
+                };
+                self.indent(level);
+                let _ = writeln!(self.out, "if (CHANT_UNLIKELY(!({eq_expr}))) {{");
+                self.emit_stream_cleanups(level + 1);
+                let marks = self.active_loop_marks.clone();
+                for m in marks.iter().rev() {
+                    self.indent(level + 1);
+                    let _ = writeln!(self.out, "chant_arena_reset({m});");
+                }
+                self.indent(level + 1);
+                let _ = writeln!(
+                    self.out,
+                    "printf(\"FAIL  {} (line {line}: assert_eq failed: expected {fmt_spec}, got {fmt_spec})\\n\", {e_fmt}, {a_fmt});",
+                    escape_c_fmt(&tname)
+                );
+                self.indent(level + 1);
+                self.out.push_str("return false;\n");
+                self.indent(level);
+                self.out.push_str("}\n");
+            }
         }
     }
 
@@ -7648,7 +7857,20 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
 
         if ty == Type::Unit {
             if matches!(op, IrOp::Call { .. }) {
-                let expr_c = self.render_simple_op_c(op);
+                if let IrOp::BlackBox { val, .. } = op {
+            let val_c = if ty == Type::Slice {
+                self.val_as_slice_expr(val)
+            } else {
+                self.val_to_c(val)
+            };
+            let c_ty = c_value_type(ty, &self.enums);
+            self.indent(level);
+            let _ = writeln!(self.out, "CHANT_UNUSED {c_ty} _t{dst} = {val_c};");
+            self.indent(level);
+            let _ = writeln!(self.out, "CHANT_BLACK_BOX(_t{dst});");
+            return;
+        }
+        let expr_c = self.render_simple_op_c(op);
                 self.indent(level);
                 let _ = writeln!(self.out, "{expr_c};");
             }
@@ -7656,10 +7878,49 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
         }
         if ty == Type::Unit {
             if matches!(op, IrOp::Call { .. }) {
-                let expr_c = self.render_simple_op_c(op);
+                if let IrOp::BlackBox { val, .. } = op {
+            let val_c = if ty == Type::Slice {
+                self.val_as_slice_expr(val)
+            } else {
+                self.val_to_c(val)
+            };
+            let c_ty = c_value_type(ty, &self.enums);
+            self.indent(level);
+            let _ = writeln!(self.out, "CHANT_UNUSED {c_ty} _t{dst} = {val_c};");
+            self.indent(level);
+            let _ = writeln!(self.out, "CHANT_BLACK_BOX(_t{dst});");
+            return;
+        }
+        let expr_c = self.render_simple_op_c(op);
                 self.indent(level);
                 let _ = writeln!(self.out, "{expr_c};");
             }
+            return;
+        }
+        if let IrOp::BlackBox { val, .. } = op {
+            let val_c = if ty == Type::Slice {
+                self.val_as_slice_expr(val)
+            } else {
+                self.val_to_c(val)
+            };
+            let c_ty = c_value_type(ty, &self.enums);
+            self.indent(level);
+            let _ = writeln!(self.out, "CHANT_UNUSED {c_ty} _t{dst} = {val_c};");
+            self.indent(level);
+            let _ = writeln!(self.out, "CHANT_BLACK_BOX(_t{dst});");
+            return;
+        }
+        if let IrOp::BlackBox { val, .. } = op {
+            let val_c = if ty == Type::Slice {
+                self.val_as_slice_expr(val)
+            } else {
+                self.val_to_c(val)
+            };
+            let c_ty = c_value_type(ty, &self.enums);
+            self.indent(level);
+            let _ = writeln!(self.out, "CHANT_UNUSED {c_ty} _t{dst} = {val_c};");
+            self.indent(level);
+            let _ = writeln!(self.out, "CHANT_BLACK_BOX(_t{dst});");
             return;
         }
         let expr_c = self.render_simple_op_c(op);
@@ -7880,7 +8141,7 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
                     }
                 }
             }
-            IrOp::Interpolate { .. } | IrOp::MakeList { .. } => unreachable!(),
+            IrOp::Interpolate { .. } | IrOp::MakeList { .. } | IrOp::BlackBox { .. } => unreachable!(),
         }
     }
 
@@ -8754,6 +9015,7 @@ fn count_const_strs_op(op: &IrOp, counts: &mut HashMap<String, usize>) {
             }
         }
         IrOp::MakeMap(_) | IrOp::Now | IrOp::Timestamp | IrOp::Os | IrOp::Arch => {}
+        IrOp::BlackBox { val, .. } => count_const_strs_val(val, counts),
     }
 }
 
@@ -9000,6 +9262,7 @@ fn op_uses_temp(op: &IrOp, dst: u32) -> bool {
             items.iter().any(|v| val_is_temp(v, dst))
         }
         IrOp::MakeMap(_) | IrOp::Now | IrOp::Timestamp | IrOp::Os | IrOp::Arch => false,
+        IrOp::BlackBox { val, .. } => val_is_temp(val, dst),
     }
 }
 
@@ -9019,6 +9282,9 @@ fn instr_uses_temp_immediately(instr: &IrInstr, dst: u32) -> bool {
         IrInstr::If { cond, .. }
         | IrInstr::Assert { cond, .. }
         | IrInstr::Match { target: cond, .. } => val_is_temp(cond, dst),
+        IrInstr::AssertEq { actual, expected, .. } => {
+            val_is_temp(actual, dst) || val_is_temp(expected, dst)
+        }
         IrInstr::CallTask { args, .. } => args.iter().any(|a| val_is_temp(a, dst)),
         IrInstr::Each { list, .. } => val_is_temp(list, dst),
         IrInstr::EachSlice { slice, .. } => val_is_temp(slice, dst),

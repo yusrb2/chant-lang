@@ -61,4 +61,10 @@ static inline int chant_c11_mul_overflow(long long a, long long b, long long *ou
 #define CHANT_MUL_OVERFLOW(a, b, out) chant_c11_mul_overflow((a), (b), (out))
 #endif
 
+#if defined(__GNUC__) || defined(__clang__)
+#define CHANT_BLACK_BOX(x) __asm__ volatile("" : "+m"(x) : : "memory")
+#else
+#define CHANT_BLACK_BOX(x) do { volatile unsigned char _chant_bb = *(volatile unsigned char *)&(x); (void)_chant_bb; } while (0)
+#endif
+
 #endif /* CHANT_COMPAT_H */

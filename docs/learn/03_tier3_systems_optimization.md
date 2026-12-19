@@ -24,5 +24,9 @@ chant inspect script.chs "Option<bool>"
 ## 3. Debugging & Profiling Generated C
 
 - `chant build --emit-c=out.c --timings script.chs`: outputs readable C99 with `#line` directives and per-stage millisecond timings.
+- `chant inspect --c script.chs <fn_name>`: extracts and prints the generated C definition for a single `task` or `main`.
 - `chant fix --dry-run script.chs`: previews deterministic mechanical diffs (`mut` / dead `mut`).
 - `chant run --sanitize script.chs`: compiles and executes with `-Wall -Wextra -Werror -fsanitize=address,undefined`.
+- `chant run --trace-mem script.chs`: prints `[chant:trace-mem]` arena allocation, peak bytes, and `arena_reset` counts to `stderr` (0 byte overhead without `--trace-mem`).
+- `chant bench script.chs [--filter <substr>]`: runs embedded `bench "name":` blocks using `black_box(x)` and reports `ns/op`, `allocs/op`, and `bytes/op`.
+- `chant test script.chs [--filter <substr>]`: runs inline `test "desc":` blocks with `assert` and `assert_eq(actual, expected)` (excluded from `chant build --release`).

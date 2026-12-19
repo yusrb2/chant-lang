@@ -31,7 +31,7 @@ pub fn serve<R: BufRead, W: Write>(mut reader: R, mut writer: W) -> i32 {
             "initialize" => {
                 if let Some(req_id) = id {
                     let resp = format!(
-                        "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"capabilities\":{{\"textDocumentSync\":1,\"definitionProvider\":true,\"hoverProvider\":true,\"documentFormattingProvider\":true,\"completionProvider\":{{\"triggerCharacters\":[\".\"]}}}},\"serverInfo\":{{\"name\":\"chant-lsp\",\"version\":\"{}\"}}}}}}",
+                        "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"capabilities\":{{\"textDocumentSync\":1,\"definitionProvider\":true,\"hoverProvider\":true,\"documentFormattingProvider\":true,\"inlayHintProvider\":true,\"completionProvider\":{{\"triggerCharacters\":[\".\"]}}}},\"serverInfo\":{{\"name\":\"chant-lsp\",\"version\":\"{}\"}}}}}}",
                         req_id.to_json_raw(),
                         json_escape(env!("CARGO_PKG_VERSION"))
                     );
@@ -173,6 +173,19 @@ pub fn serve<R: BufRead, W: Write>(mut reader: R, mut writer: W) -> i32 {
             "textDocument/completion" => {
                 if let Some(req_id) = id {
                     let result = handle_completion(&msg, &docs);
+                    let resp = format!(
+                        "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{}}}",
+                        req_id.to_json_raw(),
+                        result
+                    );
+                    if write_message(&mut writer, &resp).is_err() {
+                        return 1;
+                    }
+                }
+            }
+            "textDocument/inlayHint" => {
+                if let Some(req_id) = id {
+                    let result = handle_inlay_hints(&msg, &docs);
                     let resp = format!(
                         "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{}}}",
                         req_id.to_json_raw(),
@@ -444,6 +457,114 @@ fn uri_to_path(uri: &str) -> Option<PathBuf> {
         i += 1;
     }
     Some(PathBuf::from(out))
+}
+
+fn handle_inlay_hints(msg: &JsonVal, docs: &HashMap<String, String>) -> String {
+    let Some(uri) = msg
+        .get("params")
+        .and_then(|p| p.get("textDocument"))
+        .and_then(|d| d.get("uri"))
+        .and_then(JsonVal::as_str)
+    else {
+        return "[]".to_string();
+    };
+    let Some(source) = docs.get(uri) else {
+        return "[]".to_string();
+    };
+    let Ok(checked) = chant_core::compile_frontend(source) else {
+        return "[]".to_string();
+    };
+
+    use chant_core::ast::{ExprKind, Type};
+    let mut hints: Vec<String> = Vec::new();
+    let mut move_only_tasks: HashSet<&str> = HashSet::new();
+    for &sid in &checked.program.root {
+        if let StmtKind::Task { attrs, name, .. } = &checked.program.stmt(sid).kind {
+            if attrs.move_only || attrs.must_close {
+                move_only_tasks.insert(*name);
+            }
+        }
+    }
+
+    let push_hint = |hints: &mut Vec<String>, line1: u32, col1: u16, label: &str| {
+        let line0 = line1.saturating_sub(1);
+        let col0 = col1.saturating_sub(1);
+        hints.push(format!(
+            "{{\"position\":{{\"line\":{line0},\"character\":{col0}}},\"label\":\"{label}\",\"paddingLeft\":true}}"
+        ));
+    };
+
+    let mut move_vars: HashSet<&str> = HashSet::new();
+    let mut collect_moves = |stmts: &[chant_core::ast::StmtId], hints: &mut Vec<String>| {
+        for &id in stmts {
+            match &checked.program.stmt(id).kind {
+                StmtKind::Decl {
+                    name,
+                    value: Some(vid),
+                    ..
+                } => match &checked.program.expr(*vid).kind {
+                    ExprKind::Call { name: callee, .. }
+                        if *callee == "clone" || move_only_tasks.contains(*callee) =>
+                    {
+                        move_vars.insert(*name);
+                    }
+                    ExprKind::Var(src) if move_vars.contains(*src) => {
+                        let sp = checked.program.expr(*vid).span;
+                        push_hint(hints, sp.line, sp.col_end, "[moved]");
+                        move_vars.insert(*name);
+                    }
+                    _ => {}
+                },
+                StmtKind::Call {
+                    name: callee, args, ..
+                } if *callee != "clone" => {
+                    for &aid in args {
+                        if let ExprKind::Var(v) = checked.program.expr(aid).kind {
+                            if move_vars.contains(v) {
+                                let sp = checked.program.expr(aid).span;
+                                push_hint(hints, sp.line, sp.col_end, "[moved]");
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    };
+
+    for &sid in &checked.program.root {
+        if let StmtKind::Task {
+            name,
+            params,
+            return_ty,
+            return_span,
+            body,
+            ..
+        } = &checked.program.stmt(sid).kind
+        {
+            let mut visiting = HashSet::new();
+            let is_pure = crate::task_is_pure(&checked.program, name, &mut visiting);
+            if is_pure {
+                for p in params {
+                    if matches!(
+                        p.ty,
+                        chant_core::ast::TypeSpec::Known(Type::Slice | Type::Text)
+                    ) {
+                        push_hint(&mut hints, p.ty_span.line, p.ty_span.col_end, "[const*]");
+                    }
+                }
+            }
+            if let (Some(rt), Some(rsp)) = (return_ty, return_span) {
+                if matches!(rt, chant_core::ast::TypeSpec::Known(Type::Slice | Type::Text)) {
+                    push_hint(&mut hints, rsp.line, rsp.col_end, "[NRVO]");
+                }
+            }
+            collect_moves(body, &mut hints);
+        }
+    }
+    collect_moves(&checked.program.root, &mut hints);
+
+    format!("[{}]", hints.join(","))
 }
 
 fn build_publish_diagnostics(uri: &str, source: &str) -> String {
@@ -986,5 +1107,47 @@ mod tests {
         assert!(out_str.contains("\"completionProvider\""));
         assert!(out_str.contains("\"label\":\"trim_it\""));
         assert!(!out_str.contains("\"label\":\"double_it\""));
+    }
+
+    #[test]
+    fn lsp_provides_cost_and_ownership_inlay_hints() {
+        let src = r#"#[must_close]
+task open_h() -> NUMBER:
+    return 1
+
+task close(h: NUMBER):
+    show "[h]"
+
+task greet(s: SLICE) -> TEXT:
+    return "hi [s]"
+
+h: NUMBER = call open_h()
+h2: NUMBER = [h]
+call close([h2])
+"#;
+        let mut input = String::new();
+        input.push_str(&frame(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+        ));
+        let open_msg = format!(
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{{\"textDocument\":{{\"uri\":\"file:///tmp/inlay.chs\",\"text\":\"{}\"}}}}}}",
+            json_escape(src)
+        );
+        input.push_str(&frame(&open_msg));
+        input.push_str(&frame(
+            r#"{"jsonrpc":"2.0","id":2,"method":"textDocument/inlayHint","params":{"textDocument":{"uri":"file:///tmp/inlay.chs"}}}"#,
+        ));
+        input.push_str(&frame(r#"{"jsonrpc":"2.0","id":3,"method":"shutdown"}"#));
+        input.push_str(&frame(r#"{"jsonrpc":"2.0","id":4,"method":"exit"}"#));
+
+        let mut output = Vec::new();
+        let exit_code = serve(io::Cursor::new(input.into_bytes()), &mut output);
+        assert_eq!(exit_code, 0);
+
+        let out_str = String::from_utf8(output).expect("valid utf-8");
+        assert!(out_str.contains("\"inlayHintProvider\":true"), "{out_str}");
+        assert!(out_str.contains("[const*]"), "{out_str}");
+        assert!(out_str.contains("[NRVO]"), "{out_str}");
+        assert!(out_str.contains("[moved]"), "{out_str}");
     }
 }

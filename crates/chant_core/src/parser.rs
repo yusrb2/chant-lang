@@ -421,6 +421,14 @@ impl<'a, 'src> Parser<'a, 'src> {
             {
                 self.parse_test()
             }
+            TokenKind::Ident("bench")
+                if !matches!(
+                    self.peek(1).kind,
+                    TokenKind::Colon | TokenKind::Eq | TokenKind::PlusEq | TokenKind::PlusPlus
+                ) =>
+            {
+                self.parse_bench()
+            }
             TokenKind::Ident("assert")
                 if !matches!(
                     self.peek(1).kind,
@@ -428,6 +436,14 @@ impl<'a, 'src> Parser<'a, 'src> {
                 ) =>
             {
                 self.parse_assert()
+            }
+            TokenKind::Ident("assert_eq")
+                if !matches!(
+                    self.peek(1).kind,
+                    TokenKind::Colon | TokenKind::Eq | TokenKind::PlusEq | TokenKind::PlusPlus
+                ) =>
+            {
+                self.parse_assert_eq()
             }
             TokenKind::Ident("do")
                 if !matches!(
@@ -2961,6 +2977,35 @@ impl<'a, 'src> Parser<'a, 'src> {
         }))
     }
 
+    fn parse_bench(&mut self) -> Option<StmtId> {
+        let bench_tok = self.advance();
+        let name_tok = self.current();
+        let TokenKind::Str(name) = name_tok.kind else {
+            self.diags.push(Diagnostic::error(
+                "P054",
+                "Expected Benchmark Name String After `bench`",
+                "`bench` blocks require a quoted description: `bench \"my_bench\":`.",
+                "Write `bench \"description\":` followed by an indented block.",
+                name_tok.span,
+            ));
+            return None;
+        };
+        self.advance();
+        let body = self.parse_block("`bench` block")?;
+        let end_span = body
+            .last()
+            .map(|id| self.program.stmt(*id).span)
+            .unwrap_or(name_tok.span);
+        Some(self.program.alloc_stmt(Stmt {
+            kind: StmtKind::Bench {
+                name,
+                name_span: name_tok.span,
+                body,
+            },
+            span: bench_tok.span.merge(end_span),
+        }))
+    }
+
     fn parse_enum(&mut self) -> Option<StmtId> {
         let enum_tok = self.advance();
         let name_tok = self.current();
@@ -3292,6 +3337,55 @@ impl<'a, 'src> Parser<'a, 'src> {
                 line: assert_tok.span.line,
             },
             span: assert_tok.span.merge(cond_span),
+        }))
+    }
+
+    fn parse_assert_eq(&mut self) -> Option<StmtId> {
+        let tok = self.advance();
+        let has_parens = self.at(TokenKind::LParen);
+        if has_parens {
+            self.advance();
+        }
+        let actual = self.parse_expr(true)?;
+        if !self.at(TokenKind::Comma) {
+            let t = self.current();
+            self.diags.push(Diagnostic::error(
+                "P055",
+                "Expected `,` in `assert_eq`",
+                "`assert_eq` requires two expressions separated by `,`: `assert_eq(actual, expected)`.",
+                "Write `assert_eq(actual, expected)`.",
+                t.span,
+            ));
+            return None;
+        }
+        self.advance();
+        let expected = self.parse_expr(true)?;
+        let end_span = if has_parens {
+            if !self.at(TokenKind::RParen) {
+                let t = self.current();
+                self.diags.push(Diagnostic::error(
+                    "P055",
+                    "Expected `)` After `assert_eq`",
+                    "Expected closing `)` in `assert_eq(actual, expected)`.",
+                    "Close with `)`.",
+                    t.span,
+                ));
+                return None;
+            }
+            self.advance().span
+        } else {
+            self.program.expr(expected).span
+        };
+        if !self.expect_line_end("`assert_eq` statement") {
+            return None;
+        }
+        Some(self.program.alloc_stmt(Stmt {
+            kind: StmtKind::AssertEq {
+                actual,
+                expected,
+                line: tok.span.line,
+            },
+            span: tok.span.merge(end_span),
         }))
     }
 
