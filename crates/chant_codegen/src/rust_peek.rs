@@ -710,6 +710,7 @@ impl RustEmitter {
                 enum_id,
                 variant_id,
             } => format!("Enum{enum_id}::V{variant_id}"),
+            IrValue::EmbeddedAsset { id, len } => format!("CHANT_ASSET_{id} /* {len} bytes */"),
             IrValue::Var(name) => name.clone(),
             IrValue::Args => "args".to_string(),
             IrValue::Temp(id) => {

@@ -26,6 +26,8 @@ pub struct CheckedProgram<'src> {
     pub symbols: Vec<Symbol<'src>>,
     pub expr_types: Vec<Type>,
     pub warnings: Vec<Diagnostic>,
+    pub embedded_assets: Vec<Vec<u8>>,
+    pub embedded_asset_ids: std::collections::HashMap<u32, u32>,
 }
 
 struct ExprEval {
@@ -53,6 +55,9 @@ struct Checker<'src> {
     read_lines_entries: Vec<(usize, Span)>,
     scopes: Vec<Vec<usize>>,
     tasks: Vec<TaskSig<'src>>,
+    const_vars: std::collections::HashSet<&'src str>,
+    embedded_assets: Vec<Vec<u8>>,
+    embedded_asset_ids: std::collections::HashMap<u32, u32>,
     expr_types: Vec<Type>,
     diags: Vec<Diagnostic>,
     loop_depth: usize,
@@ -83,6 +88,9 @@ pub fn check<'src>(program: Program<'src>) -> Result<CheckedProgram<'src>, Vec<D
         read_lines_entries: Vec::new(),
         scopes: vec![Vec::with_capacity(sym_cap)],
         tasks: Vec::new(),
+        const_vars: std::collections::HashSet::new(),
+        embedded_assets: Vec::new(),
+        embedded_asset_ids: std::collections::HashMap::new(),
         expr_types: vec![Type::Text; expr_len],
         diags: Vec::new(),
         loop_depth: 0,
@@ -225,6 +233,8 @@ pub fn check<'src>(program: Program<'src>) -> Result<CheckedProgram<'src>, Vec<D
             symbols: checker.symbols,
             expr_types: checker.expr_types,
             warnings,
+            embedded_assets: checker.embedded_assets,
+            embedded_asset_ids: checker.embedded_asset_ids,
         })
     } else {
         Err(errors)
@@ -232,6 +242,111 @@ pub fn check<'src>(program: Program<'src>) -> Result<CheckedProgram<'src>, Vec<D
 }
 
 impl<'src> Checker<'src> {
+    fn check_const_expr(&mut self, expr_id: ExprId) {
+        let expr = self.program.expr(expr_id).clone();
+        match expr.kind {
+            ExprKind::Num { .. }
+            | ExprKind::Bool(_)
+            | ExprKind::EnumVariant { .. }
+            | ExprKind::EmbedAsset { .. }
+            | ExprKind::Os
+            | ExprKind::Arch => {}
+            ExprKind::Str { parts, .. } => {
+                for p in parts {
+                    if let InterpPart::Var(v, sp) = p {
+                        if !self.const_vars.contains(v) {
+                            self.diags.push(Diagnostic::error(
+                                "E016",
+                                "Non-Constant `const` Initializer",
+                                format!("`const` cannot interpolate runtime variable `{v}`."),
+                                "Use a literal or another `const` value.",
+                                sp,
+                            ));
+                        }
+                    }
+                }
+            }
+            ExprKind::FStr { parts, .. } => {
+                for p in parts {
+                    if let crate::ast::FStrPart::Expr(eid) = p {
+                        self.check_const_expr(eid);
+                    }
+                }
+            }
+            ExprKind::Var(v) => {
+                if !self.const_vars.contains(v) {
+                    self.diags.push(Diagnostic::error(
+                        "E016",
+                        "Non-Constant `const` Initializer",
+                        format!("`const` cannot reference non-const variable `{v}`."),
+                        "Declare the referenced value as `const` or use a literal.",
+                        expr.span,
+                    ));
+                }
+            }
+            ExprKind::Unary { expr: inner, .. }
+            | ExprKind::IsEmpty(inner)
+            | ExprKind::IsNotEmpty(inner)
+            | ExprKind::CountOf(inner) => self.check_const_expr(inner),
+            ExprKind::Binary { lhs, rhs, .. }
+            | ExprKind::Split { text: lhs, sep: rhs }
+            | ExprKind::Join { list: lhs, sep: rhs } => {
+                self.check_const_expr(lhs);
+                self.check_const_expr(rhs);
+            }
+            ExprKind::Replace { old, new, text } => {
+                self.check_const_expr(old);
+                self.check_const_expr(new);
+                self.check_const_expr(text);
+            }
+            ExprKind::SliceRange { target, start, end } => {
+                self.check_const_expr(target);
+                if let Some(s) = start {
+                    self.check_const_expr(s);
+                }
+                if let Some(e) = end {
+                    self.check_const_expr(e);
+                }
+            }
+            ExprKind::List(items) => {
+                for it in items {
+                    self.check_const_expr(it);
+                }
+            }
+            ExprKind::Call { name, args, .. } => {
+                for &a in &args {
+                    self.check_const_expr(a);
+                }
+                let mut visiting = std::collections::HashSet::new();
+                if !task_body_is_pure(&self.program, name, &mut visiting) {
+                    self.diags.push(Diagnostic::error(
+                        "E016",
+                        "Non-Pure Task in `const` Context",
+                        format!("`const` initializer calls non-pure task `{name}`."),
+                        "Compile-time `const` evaluation only allows `[pure]` tasks without I/O or side effects.",
+                        expr.span,
+                    ));
+                }
+            }
+            ExprKind::Args
+            | ExprKind::Now
+            | ExprKind::Timestamp
+            | ExprKind::FilesIn(_)
+            | ExprKind::Exists(_)
+            | ExprKind::NotExists(_)
+            | ExprKind::MapInit(_)
+            | ExprKind::ListAt { .. } => {
+                self.diags.push(Diagnostic::error(
+                    "E016",
+                    "Non-Constant `const` Initializer",
+                    "This expression cannot be evaluated in a compile-time `const` context.",
+                    "Use literals, `const` values, and `[pure]` task calls.",
+                    expr.span,
+                ));
+            }
+        }
+    }
+
     fn fmt_ty(&self, ty: Type) -> String {
         ty.display_name(&self.enums)
     }
@@ -775,11 +890,16 @@ impl<'src> Checker<'src> {
         match stmt.kind {
             StmtKind::Decl {
                 mutable,
+                is_const,
                 name,
                 name_span,
                 declared_ty,
                 value,
             } => {
+                if is_const {
+                    self.check_const_expr(value);
+                    self.const_vars.insert(name);
+                }
                 let eval = self.check_expr(value);
                 if let Some(existing_idx) = self.lookup_in_current_scope(name) {
                     let prev_line = self.symbols[existing_idx].span.line;
@@ -2519,6 +2639,86 @@ impl<'src> Checker<'src> {
     fn check_expr(&mut self, expr_id: ExprId) -> ExprEval {
         let expr = self.program.expr(expr_id).clone();
         let eval = match expr.kind {
+            ExprKind::EmbedAsset {
+                path,
+                is_str,
+                dir_idx,
+            } => {
+                if path.is_empty() || path.contains('\0') || std::path::Path::new(path).is_absolute() {
+                    self.diags.push(Diagnostic::error(
+                        "E017",
+                        "Invalid Embedded Asset Path",
+                        format!("Embedded asset path `{path}` must be a non-empty relative path inside the project."),
+                        "Use a relative path like `@embed_str(\"assets/index.html\")`.",
+                        expr.span,
+                    ));
+                    ExprEval {
+                        ty: Some(Type::Slice),
+                        tainted: false,
+                    }
+                } else {
+                    let root = self
+                        .program
+                        .project_root
+                        .clone()
+                        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")));
+                    let base_dir = dir_idx
+                        .and_then(|i| self.program.embed_dirs.get(i as usize).cloned())
+                        .unwrap_or_else(|| root.clone());
+                    let canon_root = std::fs::canonicalize(&root).unwrap_or(root);
+                    let candidate = base_dir.join(path);
+                    match std::fs::canonicalize(&candidate) {
+                        Err(e) => {
+                            self.diags.push(Diagnostic::error(
+                                "E017",
+                                "Embedded Asset Not Found",
+                                format!("Could not read embedded asset `{path}`: {e}"),
+                                "Verify the file exists relative to the `.chs` source file.",
+                                expr.span,
+                            ));
+                        }
+                        Ok(canon_cand) if !canon_cand.starts_with(&canon_root) => {
+                            self.diags.push(Diagnostic::error(
+                                "E017",
+                                "Path Traversal Blocked in `@embed`",
+                                format!("Embedded asset `{path}` escapes the project root."),
+                                "Keep embedded assets inside the project directory.",
+                                expr.span,
+                            ));
+                        }
+                        Ok(canon_cand) => match std::fs::read(&canon_cand) {
+                            Err(e) => {
+                                self.diags.push(Diagnostic::error(
+                                    "E017",
+                                    "Failed to Read Embedded Asset",
+                                    format!("Could not read `{path}`: {e}"),
+                                    "Check file permissions.",
+                                    expr.span,
+                                ));
+                            }
+                            Ok(bytes) => {
+                                if is_str && std::str::from_utf8(&bytes).is_err() {
+                                    self.diags.push(Diagnostic::error(
+                                        "E017",
+                                        "Invalid UTF-8 in `@embed_str`",
+                                        format!("Embedded asset `{path}` contains invalid UTF-8 bytes."),
+                                        "Use `@embed_bytes(...)` for binary files.",
+                                        expr.span,
+                                    ));
+                                } else {
+                                    let asset_id = self.embedded_assets.len() as u32;
+                                    self.embedded_assets.push(bytes);
+                                    self.embedded_asset_ids.insert(expr_id.0, asset_id);
+                                }
+                            }
+                        },
+                    }
+                    ExprEval {
+                        ty: Some(Type::Slice),
+                        tainted: false,
+                    }
+                }
+            }
             ExprKind::Str { parts, .. } => {
                 let mut tainted = false;
                 for part in parts {
@@ -2528,6 +2728,33 @@ impl<'src> Checker<'src> {
                             tainted |= self.symbols[sym_idx].tainted;
                         } else if name == "args" {
                             tainted = true;
+                        }
+                    }
+                }
+                ExprEval {
+                    ty: Some(Type::Text),
+                    tainted,
+                }
+            }
+            ExprKind::FStr { parts, .. } => {
+                let mut tainted = false;
+                for part in parts {
+                    if let crate::ast::FStrPart::Expr(eid) = part {
+                        let sub = self.check_expr(eid);
+                        tainted |= sub.tainted;
+                        if let Some(ty) = sub.ty {
+                            if !matches!(
+                                ty,
+                                Type::Text | Type::Number | Type::Flag | Type::Slice | Type::Enum(_)
+                            ) {
+                                self.diags.push(Diagnostic::error(
+                                    "E001",
+                                    "Strict Type Lock Violation",
+                                    format!("Cannot format {ty} inside `f\"...\"` interpolation."),
+                                    "Interpolate TEXT, NUMBER, FLAG, SLICE, or ENUM values.",
+                                    self.program.expr(eid).span,
+                                ));
+                            }
                         }
                     }
                 }
@@ -3468,6 +3695,147 @@ fn guard_has_pacing_or_exit<'src>(program: &Program<'src>, guard: Option<&Guard>
     }
 }
 
+fn task_body_is_pure<'src>(
+    program: &Program<'src>,
+    task_name: &'src str,
+    visiting: &mut std::collections::HashSet<&'src str>,
+) -> bool {
+    if !visiting.insert(task_name) {
+        return true;
+    }
+    let res = program.root.iter().any(|&sid| {
+        if let StmtKind::Task { name, body, .. } = &program.stmt(sid).kind {
+            if *name == task_name {
+                return ast_block_is_pure(program, body, visiting);
+            }
+        }
+        false
+    });
+    visiting.remove(task_name);
+    res
+}
+
+fn ast_block_is_pure<'src>(
+    program: &Program<'src>,
+    stmts: &[StmtId],
+    visiting: &mut std::collections::HashSet<&'src str>,
+) -> bool {
+    stmts.iter().all(|&id| match &program.stmt(id).kind {
+        StmtKind::Decl { value, .. } => ast_expr_is_pure(program, *value, visiting),
+        StmtKind::Assign { value, .. } => value
+            .is_none_or(|v| ast_expr_is_pure(program, v, visiting)),
+        StmtKind::Return { value } => value
+            .is_none_or(|v| ast_expr_is_pure(program, v, visiting)),
+        StmtKind::If {
+            cond,
+            then_body,
+            else_body,
+            ..
+        } => {
+            ast_expr_is_pure(program, *cond, visiting)
+                && ast_block_is_pure(program, then_body, visiting)
+                && else_body
+                    .as_ref()
+                    .is_none_or(|eb| ast_block_is_pure(program, eb, visiting))
+        }
+        StmtKind::Match { target, arms } => {
+            ast_expr_is_pure(program, *target, visiting)
+                && arms
+                    .iter()
+                    .all(|a| ast_block_is_pure(program, &a.body, visiting))
+        }
+        StmtKind::LetElse {
+            expr, else_body, ..
+        } => {
+            ast_expr_is_pure(program, *expr, visiting)
+                && ast_block_is_pure(program, else_body, visiting)
+        }
+        StmtKind::Each { body, .. }
+        | StmtKind::Repeat { body, .. }
+        | StmtKind::Defer { body } => ast_block_is_pure(program, body, visiting),
+        StmtKind::Break { .. } | StmtKind::Skip { .. } => true,
+        StmtKind::Call { name, args, .. } => {
+            task_body_is_pure(program, name, visiting)
+                && args.iter().all(|&a| ast_expr_is_pure(program, a, visiting))
+        }
+        StmtKind::Do { name, .. } => task_body_is_pure(program, name, visiting),
+        StmtKind::Add { value, .. } | StmtKind::Remove { value, .. } => {
+            ast_expr_is_pure(program, *value, visiting)
+        }
+        StmtKind::MapSet { key, value, .. } => {
+            ast_expr_is_pure(program, *key, visiting) && ast_expr_is_pure(program, *value, visiting)
+        }
+        StmtKind::MapRemove { key, .. } => ast_expr_is_pure(program, *key, visiting),
+        StmtKind::MapGet { key, default_val, .. } => {
+            ast_expr_is_pure(program, *key, visiting)
+                && default_val.is_none_or(|d| ast_expr_is_pure(program, d, visiting))
+        }
+        StmtKind::SplitDestruct { text, sep, .. } => {
+            ast_expr_is_pure(program, *text, visiting) && ast_expr_is_pure(program, *sep, visiting)
+        }
+        StmtKind::Calc { expr, .. } => ast_expr_is_pure(program, *expr, visiting),
+        StmtKind::ToNumber { .. } => true,
+        _ => false,
+    })
+}
+
+fn ast_expr_is_pure<'src>(
+    program: &Program<'src>,
+    expr_id: ExprId,
+    visiting: &mut std::collections::HashSet<&'src str>,
+) -> bool {
+    match &program.expr(expr_id).kind {
+        ExprKind::Num { .. }
+        | ExprKind::Bool(_)
+        | ExprKind::Str { .. }
+        | ExprKind::EmbedAsset { .. }
+        | ExprKind::EnumVariant { .. }
+        | ExprKind::MapInit(_)
+        | ExprKind::Var(_)
+        | ExprKind::Os
+        | ExprKind::Arch => true,
+        ExprKind::FStr { parts, .. } => parts.iter().all(|p| match p {
+            crate::ast::FStrPart::Lit(_) => true,
+            crate::ast::FStrPart::Expr(eid) => ast_expr_is_pure(program, *eid, visiting),
+        }),
+        ExprKind::List(items) => items.iter().all(|&i| ast_expr_is_pure(program, i, visiting)),
+        ExprKind::Unary { expr, .. }
+        | ExprKind::IsEmpty(expr)
+        | ExprKind::IsNotEmpty(expr)
+        | ExprKind::CountOf(expr) => ast_expr_is_pure(program, *expr, visiting),
+        ExprKind::Binary { lhs, rhs, .. }
+        | ExprKind::Split { text: lhs, sep: rhs }
+        | ExprKind::Join { list: lhs, sep: rhs } => {
+            ast_expr_is_pure(program, *lhs, visiting) && ast_expr_is_pure(program, *rhs, visiting)
+        }
+        ExprKind::Replace { old, new, text } => {
+            ast_expr_is_pure(program, *old, visiting)
+                && ast_expr_is_pure(program, *new, visiting)
+                && ast_expr_is_pure(program, *text, visiting)
+        }
+        ExprKind::SliceRange { target, start, end } => {
+            ast_expr_is_pure(program, *target, visiting)
+                && start.is_none_or(|s| ast_expr_is_pure(program, s, visiting))
+                && end.is_none_or(|e| ast_expr_is_pure(program, e, visiting))
+        }
+        ExprKind::ListAt { list, index, default } => {
+            ast_expr_is_pure(program, *list, visiting)
+                && ast_expr_is_pure(program, *index, visiting)
+                && default.is_none_or(|d| ast_expr_is_pure(program, d, visiting))
+        }
+        ExprKind::Call { name, args, .. } => {
+            task_body_is_pure(program, name, visiting)
+                && args.iter().all(|&a| ast_expr_is_pure(program, a, visiting))
+        }
+        ExprKind::Args
+        | ExprKind::Now
+        | ExprKind::Timestamp
+        | ExprKind::FilesIn(_)
+        | ExprKind::Exists(_)
+        | ExprKind::NotExists(_) => false,
+    }
+}
+
 fn block_diverges<'src>(program: &Program<'src>, stmts: &[StmtId], enums: &[EnumDef]) -> bool {
     for &id in stmts {
         match &program.stmt(id).kind {
@@ -3587,6 +3955,9 @@ fn is_local_dangling_slice_expr(checker: &Checker<'_>, expr_id: ExprId) -> bool 
         ExprKind::Str { parts, .. } => parts
             .iter()
             .any(|p| matches!(p, crate::lexer::InterpPart::Var(_, _))),
+        ExprKind::FStr { parts, .. } => parts
+            .iter()
+            .any(|p| matches!(p, crate::ast::FStrPart::Expr(_))),
         ExprKind::SliceRange { target, .. } => is_local_dangling_slice_expr(checker, *target),
         _ => false,
     }
@@ -3623,7 +3994,11 @@ fn expr_is_precheckable<'src>(checker: &Checker<'src>, id: ExprId) -> bool {
                 && expr_is_precheckable(checker, *text)
         }
         ExprKind::Var(name) => *name != "args" && checker.lookup(name).is_some(),
-        ExprKind::Str { .. } => true,
+        ExprKind::EmbedAsset { .. } | ExprKind::Str { .. } => true,
+        ExprKind::FStr { parts, .. } => parts.iter().all(|p| match p {
+            crate::ast::FStrPart::Lit(_) => true,
+            crate::ast::FStrPart::Expr(eid) => expr_is_precheckable(checker, *eid),
+        }),
         ExprKind::List(items) => items.iter().all(|&e| expr_is_precheckable(checker, e)),
         ExprKind::Unary { expr, .. }
         | ExprKind::IsEmpty(expr)

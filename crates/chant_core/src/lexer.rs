@@ -13,6 +13,7 @@ pub struct Token<'src> {
 pub enum TokenKind<'src> {
     Ident(&'src str),
     Str(&'src str),
+    FStr(&'src str),
     Number(&'src str),
 
     Mut,
@@ -44,6 +45,7 @@ pub enum TokenKind<'src> {
     Comma,
     Dot,
     DotDot,
+    At,
     LBracket,
     RBracket,
     LParen,
@@ -76,6 +78,134 @@ pub enum TokenKind<'src> {
 pub enum InterpPart<'src> {
     Lit(&'src str),
     Var(&'src str, Span),
+}
+
+/// A zero-copy segment inside an `f"..."` string literal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FInterpPart<'src> {
+    Lit(&'src str),
+    Expr(&'src str, Span),
+}
+
+/// Parses `{expr}` segments and `{{` / `}}` escapes from an `f"..."` string slice.
+pub fn parse_f_interpolation<'src>(
+    raw: &'src str,
+    str_span: Span,
+) -> Result<Vec<FInterpPart<'src>>, Diagnostic> {
+    let mut parts = Vec::new();
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    let mut lit_start = 0usize;
+    let base_col = str_span.col_start.saturating_add(2);
+
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'{' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                if i > lit_start {
+                    parts.push(FInterpPart::Lit(&raw[lit_start..i]));
+                }
+                parts.push(FInterpPart::Lit("{"));
+                i += 2;
+                lit_start = i;
+                continue;
+            }
+            if i > lit_start {
+                parts.push(FInterpPart::Lit(&raw[lit_start..i]));
+            }
+            let open = i;
+            let mut j = i + 1;
+            let mut depth = 1usize;
+            let mut in_str = false;
+            let mut close_pos = None;
+            while j < bytes.len() {
+                let c = bytes[j];
+                if in_str {
+                    if c == b'\\' && j + 1 < bytes.len() {
+                        j += 2;
+                        continue;
+                    }
+                    if c == b'"' {
+                        in_str = false;
+                    }
+                    j += 1;
+                    continue;
+                }
+                if c == b'"' {
+                    in_str = true;
+                } else if c == b'{' {
+                    depth += 1;
+                } else if c == b'}' {
+                    depth -= 1;
+                    if depth == 0 {
+                        close_pos = Some(j);
+                        break;
+                    }
+                }
+                j += 1;
+            }
+            let Some(end) = close_pos else {
+                let c_s = base_col.saturating_add(open as u16);
+                return Err(Diagnostic::error(
+                    "L007",
+                    "Unclosed `{` in f-string",
+                    "Expected matching `}` for `{` in `f\"...\"`.",
+                    "Close the expression with `}` or escape literal braces with `{{`.",
+                    Span::new(str_span.line, c_s, c_s.saturating_add(1)),
+                ));
+            };
+            let inner = raw[open + 1..end].trim();
+            if inner.is_empty() {
+                let c_s = base_col.saturating_add(open as u16);
+                let c_e = base_col.saturating_add((end + 1) as u16);
+                return Err(Diagnostic::error(
+                    "L007",
+                    "Empty `{}` in f-string",
+                    "Interpolation `{}` inside `f\"...\"` must contain an expression.",
+                    "Provide an expression inside `{...}` or use `{{}}` for literal braces.",
+                    Span::new(str_span.line, c_s, c_e),
+                ));
+            }
+            let c_s = base_col.saturating_add((open + 1) as u16);
+            let c_e = base_col.saturating_add(end as u16);
+            parts.push(FInterpPart::Expr(
+                inner,
+                Span::new(str_span.line, c_s, c_e.max(c_s + 1)),
+            ));
+            i = end + 1;
+            lit_start = i;
+            continue;
+        }
+        if bytes[i] == b'}' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'}' {
+                if i > lit_start {
+                    parts.push(FInterpPart::Lit(&raw[lit_start..i]));
+                }
+                parts.push(FInterpPart::Lit("}"));
+                i += 2;
+                lit_start = i;
+                continue;
+            }
+            let c_s = base_col.saturating_add(i as u16);
+            return Err(Diagnostic::error(
+                "L007",
+                "Unmatched `}` in f-string",
+                "Found single `}` outside an interpolation expression in `f\"...\"`.",
+                "Escape a literal closing brace as `}}`.",
+                Span::new(str_span.line, c_s, c_s.saturating_add(1)),
+            ));
+        }
+        let ch_len = raw[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+        i += ch_len;
+    }
+
+    if lit_start < bytes.len() {
+        parts.push(FInterpPart::Lit(&raw[lit_start..]));
+    }
+    Ok(parts)
 }
 
 /// Parses `[var]` interpolation segments from a raw string slice without allocating strings.
@@ -310,9 +440,14 @@ pub fn tokenize<'src>(source: &'src str) -> Result<Vec<Token<'src>>, Vec<Diagnos
                 continue;
             }
 
-            // String literal
-            if b == b'"' {
+            // f-string or String literal
+            if (b == b'f' && pos + 1 < len && bytes[pos + 1] == b'"') || b == b'"' {
+                let is_fstr = b == b'f';
                 let start_col = col;
+                if is_fstr {
+                    pos += 1;
+                    col += 1;
+                }
                 pos += 1;
                 col += 1;
                 let str_start = pos;
@@ -332,7 +467,11 @@ pub fn tokenize<'src>(source: &'src str) -> Result<Vec<Token<'src>>, Vec<Diagnos
                         pos += 1;
                         col += 1;
                         tokens.push(Token {
-                            kind: TokenKind::Str(raw),
+                            kind: if is_fstr {
+                                TokenKind::FStr(raw)
+                            } else {
+                                TokenKind::Str(raw)
+                            },
                             span: Span::new(line_num, start_col, col),
                         });
                         closed = true;
@@ -426,6 +565,7 @@ pub fn tokenize<'src>(source: &'src str) -> Result<Vec<Token<'src>>, Vec<Diagnos
                 b':' => Some(TokenKind::Colon),
                 b',' => Some(TokenKind::Comma),
                 b'.' => Some(TokenKind::Dot),
+                b'@' => Some(TokenKind::At),
                 b'[' => Some(TokenKind::LBracket),
                 b']' => Some(TokenKind::RBracket),
                 b'(' => Some(TokenKind::LParen),

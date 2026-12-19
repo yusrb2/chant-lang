@@ -267,18 +267,32 @@ pub fn compile_loaded<'src>(
     let total_exprs: usize = parsed_programs.iter().map(|p| p.exprs.len()).sum();
     let total_stmts: usize = parsed_programs.iter().map(|p| p.stmts.len()).sum();
     let mut merged = Program::with_capacity(total_exprs, total_stmts);
+    let entry_path = &loaded.entry().path;
+    merged.project_root = Some(
+        crate::pkg::find_project_root(entry_path)
+            .or_else(|| entry_path.parent().map(Path::to_path_buf))
+            .unwrap_or_else(|| PathBuf::from(".")),
+    );
     let mut span_origins: Vec<(Span, usize)> = Vec::with_capacity(total_stmts + total_exprs);
     let mut module_errors = Vec::new();
 
     let last_idx = parsed_programs.len().saturating_sub(1);
     for (file_idx, prog) in parsed_programs.into_iter().enumerate() {
         let is_entry = file_idx == last_idx;
+        let file_dir = loaded.files[file_idx]
+            .path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let dir_idx = merged.embed_dirs.len() as u32;
+        merged.embed_dirs.push(file_dir);
         let expr_offset = merged.exprs.len() as u32;
         let stmt_offset = merged.stmts.len() as u32;
 
         for e in &prog.exprs {
             span_origins.push((e.span, file_idx));
-            merged.exprs.push(rebase_expr(e, expr_offset));
+            merged.exprs.push(rebase_expr(e, expr_offset, dir_idx));
         }
         for s in &prog.stmts {
             span_origins.push((s.span, file_idx));
@@ -346,12 +360,22 @@ pub fn compile_loaded<'src>(
     })
 }
 
-fn rebase_expr<'src>(expr: &Expr<'src>, expr_offset: u32) -> Expr<'src> {
+fn rebase_expr<'src>(expr: &Expr<'src>, expr_offset: u32, dir_idx: u32) -> Expr<'src> {
     let reb = |id: ExprId| ExprId(id.0 + expr_offset);
     let kind = match &expr.kind {
         ExprKind::Str { raw, parts } => ExprKind::Str {
             raw,
             parts: parts.clone(),
+        },
+        ExprKind::FStr { raw, parts } => ExprKind::FStr {
+            raw,
+            parts: parts
+                .iter()
+                .map(|p| match p {
+                    crate::ast::FStrPart::Lit(s) => crate::ast::FStrPart::Lit(s),
+                    crate::ast::FStrPart::Expr(id) => crate::ast::FStrPart::Expr(reb(*id)),
+                })
+                .collect(),
         },
         ExprKind::Num { value, raw } => ExprKind::Num { value: *value, raw },
         ExprKind::Bool(b) => ExprKind::Bool(*b),
@@ -414,6 +438,15 @@ fn rebase_expr<'src>(expr: &Expr<'src>, expr_offset: u32) -> Expr<'src> {
             start: start.map(|s| reb(s)),
             end: end.map(|e| reb(e)),
         },
+        ExprKind::EmbedAsset {
+            path,
+            is_str,
+            dir_idx: existing_dir,
+        } => ExprKind::EmbedAsset {
+            path,
+            is_str: *is_str,
+            dir_idx: existing_dir.or(Some(dir_idx)),
+        },
         ExprKind::EnumVariant {
             enum_name,
             enum_span,
@@ -459,12 +492,14 @@ fn rebase_stmt<'src>(stmt: &Stmt<'src>, expr_offset: u32, stmt_offset: u32) -> S
     let kind = match &stmt.kind {
         StmtKind::Decl {
             mutable,
+            is_const,
             name,
             name_span,
             declared_ty,
             value,
         } => StmtKind::Decl {
             mutable: *mutable,
+            is_const: *is_const,
             name,
             name_span: *name_span,
             declared_ty: *declared_ty,

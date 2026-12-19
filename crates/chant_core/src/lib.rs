@@ -1119,4 +1119,84 @@ task bad(st: Status) -> NUMBER:
         let errs = compile_frontend(non_div).unwrap_err();
         assert!(errs.iter().any(|d| d.code == "E015"), "got: {errs:?}");
     }
+
+    #[test]
+    fn fstring_supports_exprs_escapes_and_rejects_bad_types() {
+        let valid = r#"
+x: NUMBER = 4
+msg: TEXT = f"val={{[x]}} next={[x] + 1}"
+show [msg]
+"#;
+        let checked = compile_frontend(valid).expect("f-string must pass");
+        let _ = compile_to_ir(&checked);
+
+        let bad_brace = "s: TEXT = f\"oops }\"\n";
+        let errs = compile_frontend(bad_brace).unwrap_err();
+        assert!(errs.iter().any(|d| d.code == "L007"), "got: {errs:?}");
+
+        let bad_ty = "xs: LIST<NUMBER> = [1, 2]\ns: TEXT = f\"{[xs]}\"\n";
+        let errs_ty = compile_frontend(bad_ty).unwrap_err();
+        assert!(errs_ty.iter().any(|d| d.code == "E001"), "got: {errs_ty:?}");
+    }
+
+    #[test]
+    fn const_requires_pure_tasks_and_constant_values() {
+        let valid = r#"
+task dbl(n: NUMBER) -> NUMBER:
+    return [n] * 2
+
+const BASE: NUMBER = 5
+const TWICE: NUMBER = call dbl([BASE]) + 1
+show "[TWICE]"
+"#;
+        let checked = compile_frontend(valid).expect("pure const must pass");
+        let _ = compile_to_ir(&checked);
+
+        let impure = r#"
+task noisy(n: NUMBER) -> NUMBER:
+    show "[n]"
+    return [n]
+
+const BAD: NUMBER = call noisy(3)
+"#;
+        let errs = compile_frontend(impure).unwrap_err();
+        assert!(errs.iter().any(|d| d.code == "E016"), "got: {errs:?}");
+    }
+
+    #[test]
+    fn embed_asset_rejects_missing_traversal_and_invalid_utf8() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("chant_embed_unit_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(tmp_dir.join("sub")).expect("create tmp dir");
+        std::fs::write(tmp_dir.join("sub/hello.txt"), "hello-embed").expect("write asset");
+        std::fs::write(tmp_dir.join("sub/raw.bin"), &[0xff, 0xfe, 0x00]).expect("write bin");
+        let entry = tmp_dir.join("main.chs");
+        let check_src = |src: &str| -> Result<(), Vec<String>> {
+            let loaded = crate::loader::load_sources(src.to_string(), Some(&entry))
+                .expect("load_sources");
+            crate::loader::compile_loaded(&loaded)
+                .map(|_| ())
+                .map_err(|errs| errs.into_iter().map(|d| d.diag.code.to_string()).collect())
+        };
+
+        let ok_res = check_src(
+            r#"s: SLICE = @embed_str("sub/hello.txt")
+b: SLICE = @embed_bytes("sub/raw.bin")
+show "[s] [b]"
+"#,
+        );
+        assert!(ok_res.is_ok(), "valid embed failed: {:?}", ok_res.err());
+
+        let missing_res = check_src("s: SLICE = @embed_str(\"sub/nope.txt\")\n").unwrap_err();
+        assert!(missing_res.iter().any(|c| c == "E017"), "got: {missing_res:?}");
+
+        let trav_res = check_src("s: SLICE = @embed_str(\"../outside.txt\")\n").unwrap_err();
+        assert!(trav_res.iter().any(|c| c == "E017"), "got: {trav_res:?}");
+
+        let utf8_res = check_src("s: SLICE = @embed_str(\"sub/raw.bin\")\n").unwrap_err();
+        assert!(utf8_res.iter().any(|c| c == "E017"), "got: {utf8_res:?}");
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
 }

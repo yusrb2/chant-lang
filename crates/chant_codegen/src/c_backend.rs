@@ -1036,6 +1036,9 @@ fn check_ir_val_args(v: &IrValue, u: &mut UsageFlags) {
         IrValue::ConstEnum { enum_id, .. } => {
             u.used_enums.insert(*enum_id);
         }
+        IrValue::EmbeddedAsset { .. } => {
+            u.uses_slice = true;
+        }
         _ => {}
     }
 }
@@ -2450,6 +2453,7 @@ fn emit_c_internal(ir: &IrProgram, test_mode: bool) -> String {
     let ir: &IrProgram = if reachable.len() < ir.tasks.len() {
         filtered_ir = IrProgram {
             enums: ir.enums.clone(),
+            embedded_assets: ir.embedded_assets.clone(),
             tasks: ir
                 .tasks
                 .iter()
@@ -2501,6 +2505,7 @@ fn emit_c_internal(ir: &IrProgram, test_mode: bool) -> String {
     let ir_view: &IrProgram = if test_mode {
         test_ir_overlay = IrProgram {
             enums: ir.enums.clone(),
+            embedded_assets: ir.embedded_assets.clone(),
             tasks: ir.tasks.clone(),
             tests: Vec::new(),
             main: main_for_emit
@@ -2589,6 +2594,17 @@ fn emit_c_internal(ir: &IrProgram, test_mode: bool) -> String {
     };
 
     emitter.emit_prelude();
+
+    for (id, bytes) in ir.embedded_assets.iter().enumerate() {
+        let _ = write!(emitter.out, "static const unsigned char _chant_asset_{id}[] = {{ ");
+        for b in bytes {
+            let _ = write!(emitter.out, "{b}, ");
+        }
+        emitter.out.push_str("0 };\n");
+    }
+    if !ir.embedded_assets.is_empty() {
+        emitter.out.push('\n');
+    }
 
     if !emitter.usage.used_enums.is_empty() {
         for (eid, def) in ir.enums.iter().enumerate() {
@@ -2966,6 +2982,7 @@ impl CEmitter {
             IrValue::ConstText(_) => Type::Text,
             IrValue::ConstFlag(_) => Type::Flag,
             IrValue::ConstEnum { enum_id, .. } => Type::Enum(*enum_id),
+            IrValue::EmbeddedAsset { .. } => Type::Slice,
             IrValue::Args => Type::List(Some(ElemType::Text)),
             IrValue::Temp(id) => self.temp_types.get(id).copied().unwrap_or(Type::Text),
             IrValue::Var(name) => self.lookup_var_type(name),
@@ -2984,6 +3001,9 @@ impl CEmitter {
                 let def = &self.enums[*enum_id as usize];
                 let vname = &def.variants[*variant_id as usize];
                 format!("CHANT_ENUM_{}_{vname}", def.name)
+            }
+            IrValue::EmbeddedAsset { id, len } => {
+                format!("((ChantSlice){{ (const char *)_chant_asset_{id}, {len}u }})")
             }
             IrValue::Temp(id) => {
                 if let Some(expr) = self.inlined_exprs.get(id) {
@@ -3010,6 +3030,9 @@ impl CEmitter {
         match val {
             IrValue::ConstText(s) => {
                 format!("((ChantSlice){{ \"{}\", {}u }})", escape_c_str(s), s.len())
+            }
+            IrValue::EmbeddedAsset { id, len } => {
+                format!("((ChantSlice){{ (const char *)_chant_asset_{id}, {len}u }})")
             }
             IrValue::Temp(id) => {
                 if self.slice_temps.contains(id) {

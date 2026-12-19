@@ -978,3 +978,89 @@ task pure_bad() -> NUMBER:
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn e2e_fstring_embed_and_pure_const() {
+    let chant_bin = env!("CARGO_BIN_EXE_chant");
+    let tmp_dir = std::env::temp_dir().join(format!("chant_e2e_ext_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(tmp_dir.join("assets")).expect("create assets dir");
+    std::fs::write(tmp_dir.join("assets/banner.txt"), "ChantWeb").expect("write banner");
+    std::fs::write(tmp_dir.join("assets/blob.bin"), b"AB\x01").expect("write blob");
+
+    let script = tmp_dir.join("app.chs");
+    let bin = tmp_dir.join("app_bin");
+    std::fs::write(
+        &script,
+        r#"# @pure
+task triple(n: NUMBER) -> NUMBER:
+    return [n] * 3
+
+const PORT: NUMBER = call triple(10)
+banner: SLICE = @embed_str("assets/banner.txt")
+blob: SLICE = @embed_bytes("assets/blob.bin")
+blob_len: NUMBER = count of [blob]
+out: TEXT = f"{{banner}}={banner} port={[PORT] + 5} len={blob_len}"
+show [out]
+"#,
+    )
+    .expect("write app.chs");
+
+    let check = std::process::Command::new(chant_bin)
+        .args(["check", "--strict", script.to_str().unwrap()])
+        .output()
+        .expect("run chant check --strict");
+    assert!(
+        check.status.success(),
+        "chant check --strict failed: {}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+
+    let build = std::process::Command::new(chant_bin)
+        .args(["build", script.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .output()
+        .expect("run chant build");
+    assert!(
+        build.status.success(),
+        "chant build failed: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    // Delete assets on disk to prove runtime is 100% self-contained without disk I/O
+    let _ = std::fs::remove_dir_all(tmp_dir.join("assets"));
+
+    let run = std::process::Command::new(&bin)
+        .output()
+        .expect("run app_bin");
+    assert!(run.status.success());
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert_eq!(stdout, "{banner}=ChantWeb port=35 len=3\n");
+
+    // Verify `[pure]` rejects impure call inside f-string `{...}` with E014
+    let impure_fstr = tmp_dir.join("impure_fstr.chs");
+    std::fs::write(
+        &impure_fstr,
+        r#"task side() -> NUMBER:
+    show "io"
+    return 1
+
+# @pure
+task pure_fn() -> TEXT:
+    return f"v={call side()}"
+"#,
+    )
+    .expect("write impure_fstr.chs");
+    let pure_check = std::process::Command::new(chant_bin)
+        .args(["check", "--strict", impure_fstr.to_str().unwrap()])
+        .output()
+        .expect("run chant check --strict on impure fstr");
+    assert!(!pure_check.status.success(), "expected E014 on impure fstr");
+    let pure_err = format!(
+        "{}{}",
+        String::from_utf8_lossy(&pure_check.stdout),
+        String::from_utf8_lossy(&pure_check.stderr)
+    );
+    assert!(pure_err.contains("E014"), "expected E014, got: {pure_err}");
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

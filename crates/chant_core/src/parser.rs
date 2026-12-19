@@ -307,7 +307,19 @@ impl<'a, 'src> Parser<'a, 'src> {
     fn parse_stmt(&mut self) -> Option<StmtId> {
         let tok = self.current();
         match tok.kind {
-            TokenKind::Mut => self.parse_mut_decl(),
+            TokenKind::Mut => self.parse_prefixed_decl(true, false),
+            TokenKind::Ident("const")
+                if !matches!(
+                    self.peek(1).kind,
+                    TokenKind::Colon
+                        | TokenKind::Eq
+                        | TokenKind::PlusEq
+                        | TokenKind::PlusPlus
+                        | TokenKind::LParen
+                ) =>
+            {
+                self.parse_prefixed_decl(false, true)
+            }
             TokenKind::Read => self.parse_read(),
             TokenKind::Write => self.parse_write(false),
             TokenKind::Ident("append")
@@ -708,7 +720,8 @@ impl<'a, 'src> Parser<'a, 'src> {
         }
     }
 
-    fn parse_mut_decl(&mut self) -> Option<StmtId> {
+    fn parse_prefixed_decl(&mut self, mutable: bool, is_const: bool) -> Option<StmtId> {
+        let kw = if is_const { "const" } else { "mut" };
         let mut_tok = self.advance();
         let name_tok = self.current();
         let name = match name_tok.kind {
@@ -719,9 +732,9 @@ impl<'a, 'src> Parser<'a, 'src> {
             _ => {
                 self.diags.push(Diagnostic::error(
                     "P011",
-                    "Expected Variable Name After `mut`",
-                    "Expected an identifier after `mut`.",
-                    "Write `mut counter: 0`.",
+                    format!("Expected Variable Name After `{kw}`"),
+                    format!("Expected an identifier after `{kw}`."),
+                    format!("Write `{kw} counter: 0`."),
                     name_tok.span,
                 ));
                 return None;
@@ -734,7 +747,7 @@ impl<'a, 'src> Parser<'a, 'src> {
                 "P012",
                 "Expected `:` in Variable Declaration",
                 "Variable declarations use `:` between the name and initial value.",
-                format!("Write `mut {name}: <value>`."),
+                format!("Write `{kw} {name}: <value>`."),
                 t.span,
             ));
             return None;
@@ -749,12 +762,13 @@ impl<'a, 'src> Parser<'a, 'src> {
         };
         let value = self.parse_expr(true)?;
         let end_span = self.program.expr(value).span;
-        if !self.expect_line_end("mutable declaration") {
+        if !self.expect_line_end(if is_const { "`const` declaration" } else { "mutable declaration" }) {
             return None;
         }
         Some(self.program.alloc_stmt(Stmt {
             kind: StmtKind::Decl {
-                mutable: true,
+                mutable,
+                is_const,
                 name,
                 name_span: name_tok.span,
                 declared_ty,
@@ -783,6 +797,7 @@ impl<'a, 'src> Parser<'a, 'src> {
                 Some(self.program.alloc_stmt(Stmt {
                     kind: StmtKind::Decl {
                         mutable: false,
+                        is_const: false,
                         name,
                         name_span: name_tok.span,
                         declared_ty,
@@ -3659,6 +3674,74 @@ impl<'a, 'src> Parser<'a, 'src> {
     fn parse_primary(&mut self) -> Option<ExprId> {
         let tok = self.current();
         let base_id = match tok.kind {
+            TokenKind::At => {
+                let at_tok = self.advance();
+                let dir_tok = self.current();
+                let is_str = match dir_tok.kind {
+                    TokenKind::Ident("embed_str") => {
+                        self.advance();
+                        true
+                    }
+                    TokenKind::Ident("embed_bytes") => {
+                        self.advance();
+                        false
+                    }
+                    _ => {
+                        self.diags.push(Diagnostic::error(
+                            "P058",
+                            "Unknown Compile-Time Directive",
+                            "Expected `@embed_str(\"...\")` or `@embed_bytes(\"...\")` after `@`.",
+                            "Use `@embed_str(\"relative/path\")` or `@embed_bytes(\"relative/path\")`.",
+                            at_tok.span.merge(dir_tok.span),
+                        ));
+                        return None;
+                    }
+                };
+                if !self.at(TokenKind::LParen) {
+                    let t = self.current();
+                    self.diags.push(Diagnostic::error(
+                        "P058",
+                        "Expected `(` After `@embed` Directive",
+                        "Expected `(\"relative/path\")` after `@embed_str` / `@embed_bytes`.",
+                        "Write `@embed_str(\"assets/file.txt\")`.",
+                        t.span,
+                    ));
+                    return None;
+                }
+                self.advance(); // `(`
+                let path_tok = self.current();
+                let TokenKind::Str(path) = path_tok.kind else {
+                    self.diags.push(Diagnostic::error(
+                        "P058",
+                        "Expected String Literal Path in `@embed`",
+                        "`@embed_str` and `@embed_bytes` require a constant string literal path.",
+                        "Write `@embed_str(\"relative/path.txt\")`.",
+                        path_tok.span,
+                    ));
+                    return None;
+                };
+                self.advance();
+                if !self.at(TokenKind::RParen) {
+                    let t = self.current();
+                    self.diags.push(Diagnostic::error(
+                        "P058",
+                        "Expected `)` After `@embed` Path",
+                        "Expected closing `)` after embedded asset path.",
+                        "Close with `)`.",
+                        t.span,
+                    ));
+                    return None;
+                }
+                let close_tok = self.advance();
+                Some(self.program.alloc_expr(Expr {
+                    kind: ExprKind::EmbedAsset {
+                        path,
+                        is_str,
+                        dir_idx: None,
+                    },
+                    span: at_tok.span.merge(close_tok.span),
+                }))
+            }
             TokenKind::Str(raw) => {
                 self.advance();
                 match parse_interpolation(raw, tok.span) {
@@ -3666,6 +3749,33 @@ impl<'a, 'src> Parser<'a, 'src> {
                         kind: ExprKind::Str { raw, parts },
                         span: tok.span,
                     })),
+                    Err(diag) => {
+                        self.diags.push(diag);
+                        None
+                    }
+                }
+            }
+            TokenKind::FStr(raw) => {
+                self.advance();
+                match crate::lexer::parse_f_interpolation(raw, tok.span) {
+                    Ok(raw_parts) => {
+                        let mut parts = Vec::with_capacity(raw_parts.len());
+                        for p in raw_parts {
+                            match p {
+                                crate::lexer::FInterpPart::Lit(s) => {
+                                    parts.push(crate::ast::FStrPart::Lit(s));
+                                }
+                                crate::lexer::FInterpPart::Expr(expr_src, expr_span) => {
+                                    let eid = self.parse_fstr_sub_expr(expr_src, expr_span)?;
+                                    parts.push(crate::ast::FStrPart::Expr(eid));
+                                }
+                            }
+                        }
+                        Some(self.program.alloc_expr(Expr {
+                            kind: ExprKind::FStr { raw, parts },
+                            span: tok.span,
+                        }))
+                    }
                     Err(diag) => {
                         self.diags.push(diag);
                         None
@@ -4066,6 +4176,41 @@ impl<'a, 'src> Parser<'a, 'src> {
             }
         }?;
         self.parse_postfix_methods(base_id)
+    }
+
+    fn parse_fstr_sub_expr(&mut self, expr_src: &'src str, expr_span: Span) -> Option<ExprId> {
+        let sub_tokens = match crate::lexer::tokenize(expr_src) {
+            Ok(t) => t,
+            Err(mut errs) => {
+                for d in &mut errs {
+                    d.span = expr_span;
+                }
+                self.diags.extend(errs);
+                return None;
+            }
+        };
+        let mut sub = Parser {
+            tokens: &sub_tokens,
+            pos: 0,
+            program: std::mem::replace(&mut self.program, Program::with_capacity(0, 0)),
+            diags: std::mem::take(&mut self.diags),
+        };
+        let res = sub.parse_expr(true);
+        if res.is_some() && !matches!(sub.current().kind, TokenKind::Newline | TokenKind::Eof) {
+            sub.diags.push(Diagnostic::error(
+                "P020",
+                "Unexpected Trailing Token in f-string",
+                "Unexpected token after expression inside `{...}` in `f\"...\"`.",
+                "Ensure `{...}` contains a single valid expression.",
+                expr_span,
+            ));
+            self.program = sub.program;
+            self.diags = sub.diags;
+            return None;
+        }
+        self.program = sub.program;
+        self.diags = sub.diags;
+        res
     }
 
     fn parse_postfix_methods(&mut self, mut expr_id: ExprId) -> Option<ExprId> {

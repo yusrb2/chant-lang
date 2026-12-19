@@ -17,6 +17,7 @@ pub struct IrProgram {
     pub main: Vec<IrInstr>,
     pub folded_constants: usize,
     pub eliminated_instrs: usize,
+    pub embedded_assets: Vec<Vec<u8>>,
 }
 
 /// Embedded `test "..."` block lowered to typed IR (only compiled during `chant test`).
@@ -42,6 +43,7 @@ pub enum IrValue {
     ConstText(String),
     ConstFlag(bool),
     ConstEnum { enum_id: u16, variant_id: u16 },
+    EmbeddedAsset { id: u32, len: usize },
     Temp(u32),
     Var(String),
     Args,
@@ -441,6 +443,7 @@ pub fn lower_to_ir(checked: &CheckedProgram<'_>) -> IrProgram {
         main,
         folded_constants: 0,
         eliminated_instrs: 0,
+        embedded_assets: checked.embedded_assets.clone(),
     }
 }
 
@@ -534,6 +537,7 @@ impl<'a, 'src> Lowerer<'a, 'src> {
 
             StmtKind::Decl {
                 mutable,
+                is_const: _,
                 name,
                 name_span,
                 value,
@@ -1316,6 +1320,40 @@ impl<'a, 'src> Lowerer<'a, 'src> {
                 });
                 IrValue::Temp(dst)
             }
+            ExprKind::FStr { parts, .. } => {
+                let has_exprs = parts
+                    .iter()
+                    .any(|p| matches!(p, crate::ast::FStrPart::Expr(_)));
+                if !has_exprs {
+                    let mut text = String::new();
+                    for part in parts {
+                        if let crate::ast::FStrPart::Lit(lit) = part {
+                            text.push_str(&unescape_chant_str(lit));
+                        }
+                    }
+                    return IrValue::ConstText(text);
+                }
+                let mut ir_parts = Vec::with_capacity(parts.len());
+                for part in parts {
+                    match part {
+                        crate::ast::FStrPart::Lit(lit) => {
+                            ir_parts.push(IrInterpPart::Lit(unescape_chant_str(lit)))
+                        }
+                        crate::ast::FStrPart::Expr(eid) => {
+                            let ty = self.expr_type(eid);
+                            let val = self.lower_expr(eid, out);
+                            ir_parts.push(IrInterpPart::Val { val, ty });
+                        }
+                    }
+                }
+                let dst = self.alloc_temp();
+                out.push(IrInstr::AssignTemp {
+                    dst,
+                    ty: Type::Text,
+                    op: IrOp::Interpolate { parts: ir_parts },
+                });
+                IrValue::Temp(dst)
+            }
             ExprKind::Str { parts, .. } => {
                 let has_vars = parts.iter().any(|p| match p {
                     InterpPart::Var(name, _) => {
@@ -1694,6 +1732,21 @@ impl<'a, 'src> Lowerer<'a, 'src> {
                 });
                 IrValue::Temp(dst)
             }
+            ExprKind::EmbedAsset { .. } => {
+                let asset_id = self
+                    .checked
+                    .embedded_asset_ids
+                    .get(&expr_id.0)
+                    .copied()
+                    .unwrap_or(0);
+                let len = self
+                    .checked
+                    .embedded_assets
+                    .get(asset_id as usize)
+                    .map(|b| b.len())
+                    .unwrap_or(0);
+                IrValue::EmbeddedAsset { id: asset_id, len }
+            }
             ExprKind::EnumVariant {
                 enum_name,
                 variant_name,
@@ -1859,6 +1912,7 @@ impl fmt::Display for IrValue {
                 enum_id,
                 variant_id,
             } => write!(f, "enum#{enum_id}.{variant_id}"),
+            IrValue::EmbeddedAsset { id, len } => write!(f, "asset#{id}({len}B)"),
             IrValue::Temp(id) => write!(f, "t{id}"),
             IrValue::Var(name) => write!(f, "{name}"),
             IrValue::Args => f.write_str("args"),

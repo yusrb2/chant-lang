@@ -23,15 +23,29 @@
    - `if let <Pattern> = <expr>:` (with optional `else:`) lowers directly to `StmtKind::Match`.
    - `let <Pattern> = <expr> else:` enforces a diverging `else` block (`[E015]` if it can fall through) and lowers to `IrInstr::Match`.
 
+5. **F-String Interpolation (`f"..."`)**
+   - Lexer/Parser: `TokenKind::FStr` + `parse_f_interpolation` parses `{expr}` and escapes `{{` / `}}` into `ExprKind::FStr`.
+   - Checker & Purity: Validates formattable types (`TEXT`, `NUMBER`, `FLAG`, `SLICE`, `ENUM`) and enforces `[E014]` purity on `{expr}` inside `[pure]` tasks.
+   - Codegen: Lowers directly to `IrOp::Interpolate` with zero runtime format-string parser.
+
+6. **Compile-Time Asset Embedding (`@embed_str` & `@embed_bytes`)**
+   - Parser/Loader/Checker: Resolves relative paths from the `.chs` source file, blocks path traversal outside the project root (`[E017]`), and validates UTF-8 at compile time for `@embed_str`.
+   - Codegen: Emits `static const unsigned char _chant_asset_N[]` + `ChantSlice { ptr, len }` with zero runtime disk I/O.
+
+7. **Pure Compile-Time Constants (`const`)**
+   - Parser/Checker: `const name: [TYPE =] expr` validates that all referenced values are `const` and any called `task` is pure (`[E016]` otherwise), leveraging `ir_opt` constant folding.
+
 ---
 
 ## Remaining Design Specifications (Requires Type-System Expansion)
 
-### A. Explicit Error Propagation (`?` on `Result<T, E>`)
-- **Prerequisite:** Introduce parameterized `Result<T, E>` (or payload-carrying 2-variant `enum`) in `ast::Type` and C tagged-union codegen (`typedef struct { bool is_ok; union { T ok; E err; }; }`).
-- **Type Checker:** Postfix `expr?` requires `Result<T, E>` operand and compatible enclosing `task` return type `Result<_, E>`; compatible with `[pure]`.
-- **Codegen:** Desugars to an explicit `Ok`/`Err` check that runs active `defer` cleanups and returns `Err(e)` on failure.
+### A. `Option<T>` / `Result<T, E>`, `?`, and Optional Chaining (`?.`)
+- **Prerequisite:** Introduce parameterized `Option<T>` (`Some(v)` / `None`) and `Result<T, E>` (`Ok(v)` / `Err(e)`) in `ast::Type` plus C tagged-union codegen (`typedef struct { bool is_some; T val; }`).
+- **Optional Chaining (`?.`):** Restricted to `Option<T>`; short-circuits to `None` without evaluating the RHS (`Option<U>`), never swallowing `Result` errors.
+- **Error Propagation (`?`):** Postfix `expr?` on `Result<T, E>` inside a compatible `Result` task, running active `defer` cleanups before `return Err(e)`.
 
-### B. Struct Shorthand & Struct Update (`Type { a, b }`, `Type { ..base, field: val }`)
+### B. Fixed-Size Stack Array (`[T; N]`) & Slice View (`[]T`)
+- **Prerequisite:** Introduce `Type::FixedArray(Box<Type>, usize)` with compile-time constant length `N` and `Type::SliceView(Box<Type>)` (`ptr + len`) in `ast.rs`, `checker.rs`, and `c_backend.rs` (`T arr[N]`) with bounds checks and `[W006]` dangling-slice compatibility.
+
+### C. Struct Shorthand & Struct Update (`Type { a, b }`, `Type { ..base, field: val }`)
 - **Prerequisite:** Introduce `struct` declarations (`Type::Struct(u16)`), field definitions, and C struct emission in `c_backend.rs`.
-- **Type Checker:** Validate that `base` matches the target `struct` type, all fields are initialized, and no field name is duplicated.

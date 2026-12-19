@@ -147,6 +147,8 @@ pub struct Program<'src> {
     pub exprs: Vec<Expr<'src>>,
     pub stmts: Vec<Stmt<'src>>,
     pub root: Vec<StmtId>,
+    pub embed_dirs: Vec<std::path::PathBuf>,
+    pub project_root: Option<std::path::PathBuf>,
 }
 
 impl<'src> Program<'src> {
@@ -161,6 +163,8 @@ impl<'src> Program<'src> {
             exprs: Vec::with_capacity(expr_cap),
             stmts: Vec::with_capacity(stmt_cap),
             root: Vec::with_capacity(stmt_cap),
+            embed_dirs: Vec::new(),
+            project_root: None,
         }
     }
 
@@ -242,10 +246,20 @@ pub enum BinOp {
 
 /// Expression variants.
 #[derive(Debug, Clone)]
+pub enum FStrPart<'src> {
+    Lit(&'src str),
+    Expr(ExprId),
+}
+
+#[derive(Debug, Clone)]
 pub enum ExprKind<'src> {
     Str {
         raw: &'src str,
         parts: Vec<InterpPart<'src>>,
+    },
+    FStr {
+        raw: &'src str,
+        parts: Vec<FStrPart<'src>>,
     },
     Num {
         value: f64,
@@ -302,6 +316,11 @@ pub enum ExprKind<'src> {
         target: ExprId,
         start: Option<ExprId>,
         end: Option<ExprId>,
+    },
+    EmbedAsset {
+        path: &'src str,
+        is_str: bool,
+        dir_idx: Option<u32>,
     },
     EnumVariant {
         enum_name: &'src str,
@@ -406,6 +425,7 @@ pub enum RepeatKind {
 pub enum StmtKind<'src> {
     Decl {
         mutable: bool,
+        is_const: bool,
         name: &'src str,
         name_span: Span,
         declared_ty: Option<(TypeSpec<'src>, Span)>,

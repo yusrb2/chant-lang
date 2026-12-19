@@ -1415,6 +1415,10 @@ fn expr_is_pure<'a>(
                 && end.is_none_or(|e| expr_is_pure(program, e, visiting))
         }
         ExprKind::List(items) => items.iter().all(|&i| expr_is_pure(program, i, visiting)),
+        ExprKind::FStr { parts, .. } => parts.iter().all(|p| match p {
+            chant_core::ast::FStrPart::Lit(_) => true,
+            chant_core::ast::FStrPart::Expr(eid) => expr_is_pure(program, *eid, visiting),
+        }),
         ExprKind::Str { .. }
         | ExprKind::Num { .. }
         | ExprKind::Bool(_)
@@ -1425,6 +1429,7 @@ fn expr_is_pure<'a>(
         | ExprKind::Timestamp
         | ExprKind::Os
         | ExprKind::Arch
+        | ExprKind::EmbedAsset { .. }
         | ExprKind::EnumVariant { .. } => true,
     }
 }
@@ -1646,6 +1651,16 @@ fn expr_purity_violation<'a>(
 ) -> Option<(chant_core::span::Span, String)> {
     let expr = &program.exprs[id.0 as usize];
     match &expr.kind {
+        ExprKind::FStr { parts, .. } => {
+            for p in parts {
+                if let chant_core::ast::FStrPart::Expr(eid) = p {
+                    if let Some(err) = expr_purity_violation(program, *eid, visiting) {
+                        return Some(err);
+                    }
+                }
+            }
+            None
+        }
         ExprKind::Exists(_) | ExprKind::NotExists(_) => {
             Some((expr.span, "exists".to_string()))
         }
@@ -4038,6 +4053,19 @@ impl<'a, 'src> DryRunner<'a, 'src> {
     fn eval_expr(&mut self, id: ExprId) -> SimVal {
         let expr = self.checked.program.expr(id);
         match &expr.kind {
+            ExprKind::FStr { parts, .. } => {
+                let mut out = String::new();
+                for part in parts {
+                    match part {
+                        chant_core::ast::FStrPart::Lit(l) => push_unescaped_lit(&mut out, l),
+                        chant_core::ast::FStrPart::Expr(eid) => {
+                            let v = self.eval_expr(*eid);
+                            out.push_str(&v.display());
+                        }
+                    }
+                }
+                SimVal::Text(out)
+            }
             ExprKind::Str { parts, .. } => {
                 let mut out = String::new();
                 for part in parts {
@@ -4063,6 +4091,9 @@ impl<'a, 'src> DryRunner<'a, 'src> {
                     }
                 }
                 SimVal::Text(out)
+            }
+            ExprKind::EmbedAsset { path, .. } => {
+                SimVal::Text(format!("<embedded:{path}>"))
             }
             ExprKind::Num { value, .. } => SimVal::Number(*value),
             ExprKind::Bool(b) => SimVal::Flag(*b),

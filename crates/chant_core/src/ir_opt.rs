@@ -1558,6 +1558,7 @@ fn mark_val_live(
         | IrValue::ConstText(_)
         | IrValue::ConstFlag(_)
         | IrValue::ConstEnum { .. }
+        | IrValue::EmbeddedAsset { .. }
         | IrValue::Args => {}
     }
 }
