@@ -1597,4 +1597,23 @@ show "[r]"
             }
         }
     }
+
+    #[test]
+    fn idiom_translator_catches_foreign_reflexes_cleanly() {
+        for bad in [
+            "x: null\n",
+            "x: nil\n",
+            "class Foo:\n    x: 1\n",
+            "try:\n    show \"hi\"\n",
+            "mut i: 5\ni--\n",
+            "if 1 === 1:\n    show \"ok\"\n",
+            "if 1 !== 2:\n    show \"ok\"\n",
+        ] {
+            let errs = compile_frontend(bad).expect_err("foreign idiom should emit P061");
+            assert!(
+                errs.iter().any(|d| d.code == "P061"),
+                "expected P061 for `{bad}`, got: {errs:?}"
+            );
+        }
+    }
 }

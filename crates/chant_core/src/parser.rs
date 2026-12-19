@@ -347,6 +347,48 @@ impl<'a, 'src> Parser<'a, 'src> {
                 self.parse_arg()
             }
             TokenKind::HashBracket => self.parse_attributed_item(),
+            TokenKind::Ident("class")
+                if !matches!(
+                    self.peek(1).kind,
+                    TokenKind::Colon | TokenKind::Eq | TokenKind::PlusEq | TokenKind::PlusPlus | TokenKind::LParen
+                ) =>
+            {
+                let t = self.advance();
+                self.diags.push(Diagnostic::error(
+                    "P061",
+                    "`class` Is Not Supported in Chant",
+                    "Chant uses data-oriented design (`enum` + `task` / UFCS) without `class` or inheritance.",
+                    "Replace `class` with an `enum` or free `task` functions.",
+                    t.span,
+                ));
+                while !self.at(TokenKind::Newline) && !self.at(TokenKind::Eof) {
+                    self.advance();
+                }
+                None
+            }
+            TokenKind::Ident("try" | "catch" | "throw")
+                if !matches!(
+                    self.peek(1).kind,
+                    TokenKind::Eq | TokenKind::PlusEq | TokenKind::PlusPlus | TokenKind::LParen
+                ) =>
+            {
+                let t = self.advance();
+                let kw = match t.kind {
+                    TokenKind::Ident(s) => s,
+                    _ => "try",
+                };
+                self.diags.push(Diagnostic::error(
+                    "P061",
+                    format!("Exception Keyword `{kw}` Not Supported"),
+                    "Chant handles errors explicitly through `or stop` / `or skip` guards and `let ... else:` rather than exceptions.",
+                    "Use an explicit `or stop \"...\"` guard or `if ... return` instead.",
+                    t.span,
+                ));
+                while !self.at(TokenKind::Newline) && !self.at(TokenKind::Eof) {
+                    self.advance();
+                }
+                None
+            }
             TokenKind::Ident("task")
                 if !matches!(
                     self.peek(1).kind,
@@ -2402,6 +2444,21 @@ impl<'a, 'src> Parser<'a, 'src> {
                 }
                 let close_tok = self.advance();
                 Some((TypeSpec::Known(map_ty), tok.span.merge(close_tok.span)))
+            }
+            TokenKind::Ident("null" | "nil") => {
+                let t = self.advance();
+                let kw = match t.kind {
+                    TokenKind::Ident(s) => s,
+                    _ => "null",
+                };
+                self.diags.push(Diagnostic::error(
+                    "P061",
+                    format!("Chant Has No `{kw}`"),
+                    format!("Chant forbids implicit `{kw}` values to prevent null-pointer bugs."),
+                    "Use an explicit value, `()` for unit, or `Option<T>` (`Some(val)` / `None`) when supported.",
+                    t.span,
+                ));
+                None
             }
             TokenKind::Ident(name) => {
                 self.advance();
@@ -4470,6 +4527,21 @@ impl<'a, 'src> Parser<'a, 'src> {
                     },
                     span: e_tok.span.merge(v_tok.span),
                 }))
+            }
+            TokenKind::Ident("null" | "nil") => {
+                let t = self.advance();
+                let kw = match t.kind {
+                    TokenKind::Ident(s) => s,
+                    _ => "null",
+                };
+                self.diags.push(Diagnostic::error(
+                    "P061",
+                    format!("Chant Has No `{kw}`"),
+                    format!("Chant forbids implicit `{kw}` values to prevent null-pointer bugs."),
+                    "Use an explicit value, `()` for unit, or `Option<T>` (`Some(val)` / `None`) when supported.",
+                    t.span,
+                ));
+                None
             }
             TokenKind::Ident(name) => {
                 let t = self.advance();

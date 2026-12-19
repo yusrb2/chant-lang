@@ -42,6 +42,8 @@ fn main() {
         "run" => cmd_run(&args[1..]),
         "test" => cmd_test(&args[1..]),
         "inspect" => cmd_inspect(&args[1..]),
+        "fix" => cmd_fix(&args[1..]),
+        "learn" => cmd_learn(&args[1..]),
         "doc" => doc_cmd::cmd_doc(&args[1..]),
         "explain" => cmd_explain(&args[1..]),
         "peek" => cmd_peek(&args[1..]),
@@ -80,7 +82,9 @@ fn print_usage() {
          \tcheck [--strict] [--audit] <file.chs> Validate syntax, types, and Mentor Guardrails (or print taint/effect audit)\n\
          \tdoc <file_or_dir> [--format html|markdown] [-o <out>]\n\
          \t                                       Generate static HTML or Markdown API docs\n\
-         \tinspect [--map] <file.chs>             Inspect inferred types, mutability, taint & concept map\n\
+         \tinspect [--map] <file.chs> [<Type>]   Inspect types, memory layout & concept map\n\
+         \tfix [--dry-run] <file.chs>             Auto-fix mechanical mutability/lint issues via diff\n\
+         \tlearn [status|verify <id>|hint <id>]   Interactive Chant guardrail exercises\n\
          \tbuild <file.chs> [--release|--size|--debug] [--native] [--musl] [--static] [--no-cache] [--stats] [-o <out>]\n\
          \t                                       Compile to native ELF binary (optimized by default, cached)\n\
          \trun <file.chs> [--dry-run|--no-cache|--sanitize] [-- args...]\n\
@@ -909,26 +913,30 @@ Equivalent: Rust `assert!(...)` / `assert_eq!(...)`, Python `assert cond`, C `<a
 fn cmd_inspect(args: &[String]) -> i32 {
     let mut show_map = false;
     let mut file_path: Option<&str> = None;
+    let mut type_name: Option<&str> = None;
 
     for arg in args {
         match arg.as_str() {
             "--map" => show_map = true,
             a if a.starts_with('-') => {
-                eprintln!("Unknown flag `{a}`.\nUsage: chant inspect [--map] <file.chs>");
+                eprintln!("Unknown flag `{a}`.\nUsage: chant inspect [--map] <file.chs> [<TypeName>]");
                 return 1;
             }
             a => {
-                if file_path.is_some() {
-                    eprintln!("Usage: chant inspect [--map] <file.chs>");
+                if file_path.is_none() {
+                    file_path = Some(a);
+                } else if type_name.is_none() {
+                    type_name = Some(a);
+                } else {
+                    eprintln!("Usage: chant inspect [--map] <file.chs> [<TypeName>]");
                     return 1;
                 }
-                file_path = Some(a);
             }
         }
     }
 
     let Some(path) = file_path else {
-        eprintln!("Usage: chant inspect [--map] <file.chs>");
+        eprintln!("Usage: chant inspect [--map] <file.chs> [<TypeName>]");
         return 1;
     };
 
@@ -936,11 +944,22 @@ fn cmd_inspect(args: &[String]) -> i32 {
         return 1;
     };
 
+    if let Some(target_ty) = type_name {
+        return print_type_memory_layout(path, target_ty, &checked.enums);
+    }
+
     println!("Inspect: {path}");
     if !checked.enums.is_empty() {
         println!("  Enums:");
         for def in &checked.enums {
-            println!("    enum {:<12} ({})", def.name, def.variants.join(", "));
+            let (tag_ty, bytes) = enum_tag_info(def.variants.len());
+            println!(
+                "    enum {:<12} ({} | size={}B, align={}B, tag={tag_ty})",
+                def.name,
+                def.variants.join(", "),
+                bytes,
+                bytes
+            );
         }
     }
     let tasks = inspect_tasks(&checked.program);
@@ -1070,6 +1089,392 @@ pub(crate) fn extract_leading_doc_comments(lines: &[&str], one_based_line: u32) 
     }
     collected.reverse();
     collected
+}
+
+fn enum_tag_info(variant_count: usize) -> (&'static str, usize) {
+    if variant_count <= 256 {
+        ("uint8_t", 1)
+    } else if variant_count <= 65536 {
+        ("uint16_t", 2)
+    } else {
+        ("uint32_t", 4)
+    }
+}
+
+fn print_type_memory_layout(
+    path: &str,
+    type_name: &str,
+    enums: &[chant_core::ast::EnumDef],
+) -> i32 {
+    if let Some(def) = enums.iter().find(|e| e.name == type_name) {
+        let (tag_ty, bytes) = enum_tag_info(def.variants.len());
+        println!("Memory Layout: {path} :: enum {}", def.name);
+        println!("  size: {bytes} byte(s), align: {bytes} byte(s), padding: 0 byte(s)");
+        println!("  optimization: auto-shrink enum tag -> `typedef {tag_ty} chant_enum_{};`", def.name);
+        println!("  offset | size | field / [PADDING]");
+        println!("  -------+------+------------------");
+        println!(
+            "  0      | {:<4} | tag ({tag_ty}: {})",
+            bytes,
+            def.variants
+                .iter()
+                .enumerate()
+                .map(|(i, v)| format!("{v}={i}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        return 0;
+    }
+
+    match type_name.to_ascii_uppercase().as_str() {
+        "()" | "UNIT" => {
+            println!("Memory Layout: {path} :: () (UNIT)");
+            println!("  size: 0 byte(s), align: 1 byte(s), padding: 0 byte(s)");
+            println!("  optimization: Zero-Sized Type (ZST) eliminated from C stack and signatures");
+            println!("  offset | size | field / [PADDING]");
+            println!("  -------+------+------------------");
+            println!("  -      | 0    | (eliminated ZST)");
+            0
+        }
+        "FLAG" | "BOOL" => {
+            println!("Memory Layout: {path} :: FLAG");
+            println!("  size: 1 byte(s), align: 1 byte(s), padding: 0 byte(s)");
+            println!("  offset | size | field / [PADDING]");
+            println!("  -------+------+------------------");
+            println!("  0      | 1    | value (bool: 0=false, 1=true)");
+            0
+        }
+        "OPTION<BOOL>" | "OPTION<FLAG>" => {
+            println!("Memory Layout: {path} :: Option<bool>");
+            println!("  size: 1 byte(s), align: 1 byte(s), padding: 0 byte(s)");
+            println!("  optimization: niche optimization (0=false, 1=true, 2=None; zero tag overhead)");
+            println!("  offset | size | field / [PADDING]");
+            println!("  -------+------+------------------");
+            println!("  0      | 1    | niche uint8_t (0=false, 1=true, 2=None)");
+            0
+        }
+        "SLICE" => {
+            println!("Memory Layout: {path} :: SLICE (ChantSlice)");
+            println!("  size: 16 byte(s), align: 8 byte(s), padding: 0 byte(s)");
+            println!("  optimization: zero-copy view (ptr + len, no heap allocation)");
+            println!("  offset | size | field / [PADDING]");
+            println!("  -------+------+------------------");
+            println!("  0      | 8    | ptr (const char *)");
+            println!("  8      | 8    | len (size_t)");
+            0
+        }
+        "OPTION<SLICE>" => {
+            println!("Memory Layout: {path} :: Option<SLICE>");
+            println!("  size: 16 byte(s), align: 8 byte(s), padding: 0 byte(s)");
+            println!("  optimization: niche optimization (ptr == NULL encodes None; zero tag overhead)");
+            println!("  offset | size | field / [PADDING]");
+            println!("  -------+------+------------------");
+            println!("  0      | 8    | ptr (const char *, NULL = None)");
+            println!("  8      | 8    | len (size_t)");
+            0
+        }
+        "NUMBER" => {
+            println!("Memory Layout: {path} :: NUMBER");
+            println!("  size: 8 byte(s), align: 8 byte(s), padding: 0 byte(s)");
+            println!("  offset | size | field / [PADDING]");
+            println!("  -------+------+------------------");
+            println!("  0      | 8    | value (IEEE-754 double)");
+            0
+        }
+        "TEXT" => {
+            println!("Memory Layout: {path} :: TEXT");
+            println!("  size: 8 byte(s), align: 8 byte(s), padding: 0 byte(s)");
+            println!("  offset | size | field / [PADDING]");
+            println!("  -------+------+------------------");
+            println!("  0      | 8    | ptr (const char *)");
+            0
+        }
+        _ => {
+            eprintln!("Unknown type `{type_name}` in `{path}`.");
+            if !enums.is_empty() {
+                let names: Vec<&str> = enums.iter().map(|e| e.name.as_str()).collect();
+                eprintln!("Available enums in file: {}", names.join(", "));
+            }
+            eprintln!("Built-in types: NUMBER, TEXT, FLAG, SLICE, UNIT, Option<bool>, Option<SLICE>");
+            1
+        }
+    }
+}
+
+fn cmd_fix(args: &[String]) -> i32 {
+    let mut dry_run = false;
+    let mut file_path: Option<&str> = None;
+    for arg in args {
+        match arg.as_str() {
+            "--dry-run" => dry_run = true,
+            a if a.starts_with('-') => {
+                eprintln!("Unknown flag `{a}`.\nUsage: chant fix [--dry-run] <file.chs>");
+                return 1;
+            }
+            a => {
+                if file_path.is_some() {
+                    eprintln!("Usage: chant fix [--dry-run] <file.chs>");
+                    return 1;
+                }
+                file_path = Some(a);
+            }
+        }
+    }
+    let Some(path) = file_path else {
+        eprintln!("Usage: chant fix [--dry-run] <file.chs>");
+        return 1;
+    };
+    let Ok(source) = fs::read_to_string(path) else {
+        eprintln!("Failed to read `{path}`.");
+        return 1;
+    };
+
+    let mut lines: Vec<String> = source.lines().map(str::to_string).collect();
+    let had_trailing_nl = source.ends_with('\n');
+    let mut changed = false;
+
+    match chant_core::compile_frontend(&source) {
+        Ok(checked) => {
+            for w in &checked.warnings {
+                if w.code == "W001" && w.title == "Dead `mut` Binding" {
+                    let idx = w.span.line.saturating_sub(1) as usize;
+                    if let Some(line) = lines.get_mut(idx) {
+                        let indent_len = line.len() - line.trim_start().len();
+                        let trimmed = &line[indent_len..];
+                        if let Some(rest) = trimmed.strip_prefix("mut ") {
+                            *line = format!("{}{rest}", &line[..indent_len]);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        Err(errs) => {
+            for e in &errs {
+                if e.code == "E002" {
+                    if let Some(rest) = e.reason.strip_prefix("Cannot mutate `") {
+                        if let Some(var_name) = rest.split('`').next() {
+                            let err_line = e.span.line.saturating_sub(1) as usize;
+                            for idx in (0..err_line.min(lines.len())).rev() {
+                                let indent_len = lines[idx].len() - lines[idx].trim_start().len();
+                                let trimmed = &lines[idx][indent_len..];
+                                if trimmed.starts_with(&format!("{var_name}:")) {
+                                    lines[idx] = format!("{}mut {trimmed}", &lines[idx][..indent_len]);
+                                    changed = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !changed {
+        println!("No mechanical fixes needed in `{path}`.");
+        return 0;
+    }
+
+    let orig_lines: Vec<&str> = source.lines().collect();
+    println!("--- a/{path}");
+    println!("+++ b/{path}");
+    for (idx, (old, new)) in orig_lines.iter().zip(lines.iter()).enumerate() {
+        if *old != new.as_str() {
+            println!("@@ -{},1 +{},1 @@", idx + 1, idx + 1);
+            println!("-{old}");
+            println!("+{new}");
+        }
+    }
+
+    if dry_run {
+        return 0;
+    }
+
+    let mut new_source = lines.join("\n");
+    if had_trailing_nl {
+        new_source.push('\n');
+    }
+    if let Err(e) = fs::write(path, &new_source) {
+        eprintln!("Failed to write `{path}`: {e}");
+        return 1;
+    }
+    if let Err(errs) = chant_core::compile_frontend(&new_source) {
+        for d in errs {
+            eprintln!("{}", d.render(&new_source, path));
+        }
+        return 1;
+    }
+    println!("Applied fix(es) to `{path}`.");
+    0
+}
+
+fn find_exercises_dir(override_dir: Option<&str>) -> Option<PathBuf> {
+    if let Some(d) = override_dir {
+        let p = PathBuf::from(d);
+        if p.is_dir() {
+            return Some(p);
+        }
+        return None;
+    }
+    let local = PathBuf::from("exercises");
+    if local.is_dir() {
+        return Some(local);
+    }
+    let fallback = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join("exercises");
+    if fallback.is_dir() {
+        return Some(fallback);
+    }
+    None
+}
+
+fn list_exercises(dir: &Path) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = fs::read_dir(dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.ok().map(|x| x.path()))
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("chs"))
+        .collect();
+    files.sort();
+    files
+}
+
+fn resolve_exercise<'a>(files: &'a [PathBuf], query: &str) -> Option<&'a PathBuf> {
+    let q = query.trim();
+    files.iter().find(|p| {
+        let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        stem == q || name == q || stem.starts_with(&format!("{q}_")) || stem.starts_with(q)
+    })
+}
+
+fn strict_check_exercise(path: &Path) -> Result<(), (String, String)> {
+    let source = fs::read_to_string(path)
+        .map_err(|e| ("IO".to_string(), format!("Failed to read `{}`: {e}", path.display())))?;
+    let path_str = path.to_string_lossy().to_string();
+    match chant_core::compile_frontend(&source) {
+        Ok(checked) => {
+            if let Some(w) = checked.warnings.first() {
+                Err((w.code.to_string(), w.render(&source, &path_str)))
+            } else {
+                Ok(())
+            }
+        }
+        Err(errs) => {
+            let first = &errs[0];
+            Err((first.code.to_string(), first.render(&source, &path_str)))
+        }
+    }
+}
+
+fn cmd_learn(args: &[String]) -> i32 {
+    let mut dir_override: Option<String> = None;
+    let mut rest: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--dir" {
+            if i + 1 >= args.len() {
+                eprintln!("Expected directory path after `--dir`.");
+                return 1;
+            }
+            dir_override = Some(args[i + 1].clone());
+            i += 2;
+        } else {
+            rest.push(args[i].clone());
+            i += 1;
+        }
+    }
+
+    let Some(dir) = find_exercises_dir(dir_override.as_deref()) else {
+        eprintln!("Could not locate `exercises/` directory.");
+        return 1;
+    };
+    let files = list_exercises(&dir);
+    if files.is_empty() {
+        eprintln!("No `.chs` exercises found in `{}`.", dir.display());
+        return 1;
+    }
+
+    let sub = rest.first().map(String::as_str).unwrap_or("status");
+    match sub {
+        "status" => {
+            let mut passed = 0usize;
+            let mut next_pending: Option<String> = None;
+            println!("Chant Learn Status ({}):", dir.display());
+            for f in &files {
+                let name = f.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                match strict_check_exercise(f) {
+                    Ok(()) => {
+                        passed += 1;
+                        println!("  [PASS] {name}");
+                    }
+                    Err((code, _)) => {
+                        if next_pending.is_none() {
+                            next_pending = Some(name.to_string());
+                        }
+                        println!("  [FAIL] {name:<28} ({code})");
+                    }
+                }
+            }
+            println!("Progress: {passed}/{} exercise(s) passing.", files.len());
+            if let Some(next) = next_pending {
+                println!("Next: edit `{}/{next}` and run `chant learn verify {next}`", dir.display());
+            }
+            0
+        }
+        "verify" => {
+            let Some(target) = rest.get(1) else {
+                eprintln!("Usage: chant learn verify <number_or_name>");
+                return 1;
+            };
+            let Some(file) = resolve_exercise(&files, target) else {
+                eprintln!("Exercise `{target}` not found in `{}`.", dir.display());
+                return 1;
+            };
+            let name = file.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            match strict_check_exercise(file) {
+                Ok(()) => {
+                    println!("[PASS] {name} passed `chant check --strict`!");
+                    0
+                }
+                Err((code, rendered)) => {
+                    eprintln!("[FAIL] {name} failed with [{code}]:\n{rendered}");
+                    eprintln!("Tip: run `chant explain {code}` or `chant learn hint {target}`.");
+                    1
+                }
+            }
+        }
+        "hint" => {
+            let Some(target) = rest.get(1) else {
+                eprintln!("Usage: chant learn hint <number_or_name>");
+                return 1;
+            };
+            let Some(file) = resolve_exercise(&files, target) else {
+                eprintln!("Exercise `{target}` not found in `{}`.", dir.display());
+                return 1;
+            };
+            let Ok(src) = fs::read_to_string(file) else {
+                eprintln!("Failed to read `{}`.", file.display());
+                return 1;
+            };
+            let name = file.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            println!("Hint for {name}:");
+            for line in src.lines().take(3) {
+                if let Some(comment) = line.strip_prefix('#') {
+                    println!("  {}", comment.trim());
+                }
+            }
+            0
+        }
+        other => {
+            eprintln!("Unknown `learn` subcommand `{other}`.");
+            eprintln!("Usage: chant learn [status | verify <id> | hint <id>] [--dir <path>]");
+            1
+        }
+    }
 }
 
 fn collect_concept_mappings(checked: &CheckedProgram<'_>) -> Vec<(String, String)> {

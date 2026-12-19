@@ -550,8 +550,39 @@ pub fn tokenize<'src>(source: &'src str) -> Result<Vec<Token<'src>>, Vec<Diagnos
                 continue;
             }
 
-            // Two-character operators
+            // Three-character / idiom-translator operators
             let next_b = if pos + 1 < len { Some(bytes[pos + 1]) } else { None };
+            let next2_b = if pos + 2 < len { Some(bytes[pos + 2]) } else { None };
+            if (b == b'=' && next_b == Some(b'=') && next2_b == Some(b'='))
+                || (b == b'!' && next_b == Some(b'=') && next2_b == Some(b'='))
+            {
+                let op = if b == b'=' { "===" } else { "!==" };
+                let rep = if b == b'=' { "==" } else { "!=" };
+                diags.push(Diagnostic::error(
+                    "P061",
+                    "Strict Equality Operator Not Needed",
+                    format!("Chant does not perform implicit type coercion, so `{op}` does not exist."),
+                    format!("Use `{rep}` (or `is` / `is not`) instead."),
+                    Span::new(line_num, col, col.saturating_add(3)),
+                ));
+                pos += 3;
+                col += 3;
+                continue;
+            }
+            if b == b'-' && next_b == Some(b'-') {
+                diags.push(Diagnostic::error(
+                    "P061",
+                    "Decrement Operator `--` Not Supported",
+                    "Chant requires explicit mutation instead of `--`.",
+                    "Use `i -= 1` or `i = [i] - 1`.",
+                    Span::new(line_num, col, col.saturating_add(2)),
+                ));
+                pos += 2;
+                col += 2;
+                continue;
+            }
+
+            // Two-character operators
             let two_char = match (b, next_b) {
                 (b'-', Some(b'>')) => Some(TokenKind::Arrow),
                 (b'.', Some(b'.')) => Some(TokenKind::DotDot),

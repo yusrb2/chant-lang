@@ -1,0 +1,28 @@
+# Tier 3: Systems, Layout & Optimization
+
+This tier covers low-level layout control, C interoperability, and diagnostic tooling.
+
+## 1. Memory Layout Inspection (`chant inspect`)
+
+Inspect enum tag sizes, ZST elimination, and niche layouts directly from the terminal:
+
+```bash
+chant inspect script.chs Status
+chant inspect script.chs SLICE
+chant inspect script.chs "Option<bool>"
+```
+
+- Non-`#[repr(C)]` enums auto-shrink to `uint8_t` (`<= 256` variants) or `uint16_t` (`<= 65536`).
+- `()` (`Type::Unit`) is a Zero-Sized Type (0 bytes) stripped from C signatures and stack locals.
+
+## 2. Performance Attributes & Numeric Guards
+
+- `#[inline]`, `#[inline(always)]`, `#[inline(never)]`, `#[cold]`, `#[align(N)]`, `#[packed]`.
+- `wrapping_add/sub/mul` for modular arithmetic; `checked_add/sub/mul/div` and `--checked-math` for overflow and division-by-zero traps.
+- Direct float equality (`[a] == [b]`) emits `[W014]`; use `#[allow(W014)]` only with a documented reason, never `#[allow(all)]` (`[P060]`).
+
+## 3. Debugging & Profiling Generated C
+
+- `chant build --emit-c=out.c --timings script.chs`: outputs readable C99 with `#line` directives and per-stage millisecond timings.
+- `chant fix --dry-run script.chs`: previews deterministic mechanical diffs (`mut` / dead `mut`).
+- `chant run --sanitize script.chs`: compiles and executes with `-Wall -Wextra -Werror -fsanitize=address,undefined`.

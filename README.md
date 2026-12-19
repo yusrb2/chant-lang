@@ -71,6 +71,16 @@ cargo build --release --bin chant
 | `chant fmt [--check] <file.chs>...` | Format `.chs` files to canonical 4-space style. |
 | `chant watch <file.chs> [--check-only]` | Poll file changes and re-run check/execution on save. |
 | `chant lsp` | Start the JSON-RPC Language Server Protocol process on stdio. |
+| `chant fix [--dry-run] <file.chs>` | Preview or apply mechanical diff-based fixes (`mut`, dead `mut`). |
+| `chant learn [status\|verify\|hint]` | Run the 10 built-in interactive guardrail exercises. |
+
+---
+
+## Learning Path (3-Tier Mental Model)
+
+1. [Tier 1: Daily Core Syntax](./docs/learn/01_tier1_core.md) — `mut`, types, `enum`, `match`, `task`, slices.
+2. [Tier 2: Memory & Resource Discipline](./docs/learn/02_tier2_memory_discipline.md) — `defer`, move semantics, `#[must_close]`, `[pure]`.
+3. [Tier 3: Systems, Layout & Optimization](./docs/learn/03_tier3_systems_optimization.md) — `chant inspect`, `--emit-c`, `--timings`, sanitizers.
 
 ---
 
