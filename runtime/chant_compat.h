@@ -107,6 +107,28 @@ static inline int chant_c11_mul_overflow(long long a, long long b, long long *ou
 #define CHANT_BLACK_BOX(x) do { volatile unsigned char _chant_bb = *(volatile unsigned char *)&(x); (void)_chant_bb; } while (0)
 #endif
 
+/* ASan manual memory poisoning & redzones (0-byte overhead when ASan is inactive) */
+#if defined(__SANITIZE_ADDRESS__)
+#define CHANT_HAS_ASAN 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define CHANT_HAS_ASAN 1
+#else
+#define CHANT_HAS_ASAN 0
+#endif
+#else
+#define CHANT_HAS_ASAN 0
+#endif
+
+#if CHANT_HAS_ASAN
+#include <sanitizer/asan_interface.h>
+#define CHANT_ASAN_POISON(addr, size) ASAN_POISON_MEMORY_REGION((addr), (size))
+#define CHANT_ASAN_UNPOISON(addr, size) ASAN_UNPOISON_MEMORY_REGION((addr), (size))
+#else
+#define CHANT_ASAN_POISON(addr, size) ((void)0)
+#define CHANT_ASAN_UNPOISON(addr, size) ((void)0)
+#endif
+
 /* Direct OS page allocation & unbuffered fd I/O (bypasses stdio/glibc heap) */
 #ifndef CHANT_PAGE_SIZE
 #define CHANT_PAGE_SIZE 4096u

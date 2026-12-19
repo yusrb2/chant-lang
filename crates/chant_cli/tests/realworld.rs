@@ -517,3 +517,177 @@ fn e2e_libc_musl_and_invalid_libc_flag() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn e2e_asan_arena_redzone_and_use_after_reset() {
+    let dir = temp_dir("asan_poison");
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+
+    // 1. Overflow by 1 byte into 16-byte redzone must trigger ASan use-after-poison.
+    let overflow_c = dir.join("overflow.c");
+    let overflow_bin = dir.join("overflow");
+    fs::write(
+        &overflow_c,
+        r#"#define _DEFAULT_SOURCE
+#include "runtime/chant_runtime.h"
+int main(void) {
+    ChantBumpArena a = chant_bump_create(8192u);
+    char *p = (char *)chant_bump_alloc(&a, 16u, 8u);
+    p[16] = 'X'; /* 1 byte past allocation -> hits poisoned 16-byte redzone */
+    chant_bump_destroy(&a);
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+    let cc1 = Command::new("gcc")
+        .args([
+            "-std=c99",
+            "-fsanitize=address,undefined",
+            "-g",
+            "-I",
+            repo_root.to_str().unwrap(),
+            "-I",
+            repo_root.join("runtime").to_str().unwrap(),
+            overflow_c.to_str().unwrap(),
+            "-o",
+            overflow_bin.to_str().unwrap(),
+        ])
+        .output()
+        .expect("compile overflow.c");
+    assert!(cc1.status.success(), "{}", String::from_utf8_lossy(&cc1.stderr));
+    let r1 = Command::new(&overflow_bin).output().expect("run overflow");
+    assert!(!r1.status.success(), "ASan should catch redzone overflow");
+    let err1 = String::from_utf8_lossy(&r1.stderr);
+    assert!(
+        err1.contains("use-after-poison") || err1.contains("AddressSanitizer"),
+        "expected ASan use-after-poison, got:\n{err1}"
+    );
+
+    // 2. Use-after-reset must trigger ASan use-after-poison.
+    let uar_c = dir.join("uar.c");
+    let uar_bin = dir.join("uar");
+    fs::write(
+        &uar_c,
+        r#"#define _DEFAULT_SOURCE
+#include "runtime/chant_runtime.h"
+int main(void) {
+    ChantBumpArena a = chant_bump_create(8192u);
+    char *p = (char *)chant_bump_alloc(&a, 32u, 8u);
+    p[0] = 'A';
+    chant_bump_reset(&a);
+    p[0] = 'B'; /* use-after-reset */
+    chant_bump_destroy(&a);
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+    let cc2 = Command::new("gcc")
+        .args([
+            "-std=c99",
+            "-fsanitize=address,undefined",
+            "-g",
+            "-I",
+            repo_root.to_str().unwrap(),
+            "-I",
+            repo_root.join("runtime").to_str().unwrap(),
+            uar_c.to_str().unwrap(),
+            "-o",
+            uar_bin.to_str().unwrap(),
+        ])
+        .output()
+        .expect("compile uar.c");
+    assert!(cc2.status.success(), "{}", String::from_utf8_lossy(&cc2.stderr));
+    let r2 = Command::new(&uar_bin).output().expect("run uar");
+    assert!(!r2.status.success(), "ASan should catch use-after-reset");
+    let err2 = String::from_utf8_lossy(&r2.stderr);
+    assert!(
+        err2.contains("use-after-poison") || err2.contains("AddressSanitizer"),
+        "expected ASan use-after-poison, got:\n{err2}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn e2e_buf_writer_10k_lines_and_io_module() {
+    let dir = temp_dir("buf_writer");
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let io_path = repo_root.join("stdlib/std/io.chs");
+    let t_io = Command::new(chant_bin())
+        .args(["test", io_path.to_str().unwrap()])
+        .output()
+        .expect("test std/io.chs");
+    assert!(
+        t_io.status.success(),
+        "std/io.chs test failed: {}",
+        String::from_utf8_lossy(&t_io.stderr)
+    );
+
+    let mass = dir.join("mass_bw.chs");
+    fs::write(
+        &mass,
+        r#"
+import "std/io"
+w: call io_stdout_writer()
+defer call io_close([w])
+repeat 10000 times:
+    _r: call io_write_str([w], "line\n")
+"#,
+    )
+    .unwrap();
+    let run = Command::new(chant_bin())
+        .current_dir(&repo_root)
+        .args(["run", mass.to_str().unwrap()])
+        .output()
+        .expect("run mass_bw.chs");
+    assert!(
+        run.status.success(),
+        "mass_bw.chs failed: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let line_count = String::from_utf8_lossy(&run.stdout).lines().count();
+    assert_eq!(line_count, 10000);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn e2e_release_strip_and_split_debuginfo() {
+    let dir = temp_dir("split_dbg");
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let src = repo_root.join("examples/01_hello_vars.chs");
+    let bin_rel = dir.join("app_rel");
+    let bin_strip = dir.join("app_strip");
+    let bin_split = dir.join("app_split");
+    let dbg_split = dir.join("app_split.debug");
+
+    let b1 = Command::new(chant_bin())
+        .args(["build", src.to_str().unwrap(), "--release", "--no-cache", "-o", bin_rel.to_str().unwrap()])
+        .output()
+        .expect("build release");
+    assert!(b1.status.success(), "{}", String::from_utf8_lossy(&b1.stderr));
+
+    let b2 = Command::new(chant_bin())
+        .args(["build", src.to_str().unwrap(), "--release", "--strip", "--no-cache", "-o", bin_strip.to_str().unwrap()])
+        .output()
+        .expect("build strip");
+    assert!(b2.status.success(), "{}", String::from_utf8_lossy(&b2.stderr));
+
+    let b3 = Command::new(chant_bin())
+        .args(["build", src.to_str().unwrap(), "--release", "--split-debuginfo", "--no-cache", "-o", bin_split.to_str().unwrap()])
+        .output()
+        .expect("build split-debuginfo");
+    assert!(b3.status.success(), "{}", String::from_utf8_lossy(&b3.stderr));
+
+    assert!(dbg_split.is_file(), "expected app_split.debug to exist");
+    let rel_size = fs::metadata(&bin_rel).unwrap().len();
+    let strip_size = fs::metadata(&bin_strip).unwrap().len();
+    assert!(
+        strip_size <= rel_size,
+        "stripped binary ({strip_size}) should not be larger than unstripped release ({rel_size})"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

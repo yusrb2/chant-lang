@@ -88,6 +88,7 @@ struct UsageFlags {
     uses_arena_trim: bool,
     uses_tests: bool,
     uses_stdio: bool,
+    uses_buf_writer: bool,
     used_enums: HashSet<u16>,
     used_enum_names: HashSet<u16>,
     used_results: Vec<(chant_core::ast::ScalarType, chant_core::ast::ScalarType)>,
@@ -1204,6 +1205,13 @@ fn analyze_block_usage(
                     IrOp::BlackBox { val, .. } => check_ir_val_args(val, u),
                     IrOp::Call { name, args } => {
                         if name == "byte_at" {
+                            u.uses_slice = true;
+                        }
+                        if matches!(
+                            name.as_str(),
+                            "buf_writer_new" | "buf_writer_write" | "buf_writer_flush"
+                        ) {
+                            u.uses_buf_writer = true;
                             u.uses_slice = true;
                         }
                         if matches!(
@@ -3893,6 +3901,56 @@ CHANT_UNUSED static void chant_trace_mem_report(void) {
             );
         }
 
+        if self.usage.uses_buf_writer {
+            self.out.push_str(
+                r#"typedef struct {
+    int fd;
+    size_t pos;
+    unsigned char buf[4096];
+} ChantBufWriter;
+static ChantBufWriter chant_bw_slots[4] = {
+    { 1, 0u, {0} },
+    { 2, 0u, {0} },
+    { 1, 0u, {0} },
+    { 1, 0u, {0} }
+};
+static inline double chant_buf_writer_new(double fd_num) {
+    int fd = (int)fd_num;
+    size_t idx = (fd == 2) ? 1u : 0u;
+    chant_bw_slots[idx].fd = fd;
+    chant_bw_slots[idx].pos = 0u;
+    return (double)idx;
+}
+static inline bool chant_buf_writer_flush_id(double id_num) {
+    size_t idx = (size_t)id_num;
+    if (CHANT_UNLIKELY(idx >= 4u)) return false;
+    ChantBufWriter *w = &chant_bw_slots[idx];
+    if (w->pos > 0u) {
+        chant_write_fd(w->fd, w->buf, w->pos);
+        w->pos = 0u;
+    }
+    return true;
+}
+static inline bool chant_buf_writer_write_id(double id_num, ChantSlice s) {
+    size_t idx = (size_t)id_num;
+    if (CHANT_UNLIKELY(idx >= 4u)) return false;
+    ChantBufWriter *w = &chant_bw_slots[idx];
+    if (s.len == 0u) return true;
+    if (w->pos + s.len > sizeof(w->buf)) {
+        chant_buf_writer_flush_id(id_num);
+    }
+    if (s.len >= sizeof(w->buf)) {
+        chant_write_fd(w->fd, s.ptr, s.len);
+        return true;
+    }
+    memcpy(w->buf + w->pos, s.ptr, s.len);
+    w->pos += s.len;
+    return true;
+}
+"#,
+            );
+        }
+
         if self.usage.uses_stop {
             self.out.push_str(
                 "CHANT_UNUSED CHANT_COLD static void chant_stop(const char *msg) {\n    chant_write_fd(2, \"Error: \", 7u);\n    if (msg) chant_write_fd(2, msg, strlen(msg));\n    chant_write_fd(2, \"\\n\", 1u);\n    exit(1);\n}\n\n",
@@ -3943,6 +4001,7 @@ static void chant_arena_free_chain(ChantArena *a) {
     ChantArenaChunk *c = a->head;
     while (c) {
         ChantArenaChunk *next = c->next;
+        CHANT_ASAN_UNPOISON(c->data, c->cap);
         chant_page_free(c, c->total_cap);
         c = next;
     }
@@ -3964,9 +4023,14 @@ static void chant_arena_destroy(void) {
 
 static void *chant_arena_alloc_in(ChantArena *a, size_t sz) {
     size_t aligned = (sz == 0u ? 8u : (sz + 7u) & ~(size_t)7u);
+#if CHANT_HAS_ASAN
+    size_t step = aligned + 16u;
+#else
+    size_t step = aligned;
+#endif
     ChantArenaChunk *c = a->head;
-    if (CHANT_UNLIKELY(!c || c->used + aligned > c->cap)) {
-        size_t min_cap = aligned > 4096u ? aligned : 4096u;
+    if (CHANT_UNLIKELY(!c || c->used + step > c->cap)) {
+        size_t min_cap = step > 4096u ? step : 4096u;
         size_t total_cap = chant_align_page(sizeof(ChantArenaChunk) + min_cap);
         ChantArenaChunk *nc = (ChantArenaChunk *)chant_page_alloc(total_cap);
         if (CHANT_UNLIKELY(!nc)) chant_stop("Out of memory");
@@ -3975,6 +4039,7 @@ static void *chant_arena_alloc_in(ChantArena *a, size_t sz) {
         nc->cap = total_cap - sizeof(ChantArenaChunk);
         nc->total_cap = total_cap;
         nc->high_water = 0;
+        CHANT_ASAN_POISON(nc->data, nc->cap);
         a->head = nc;
         if (!chant_atexit_registered) {
             atexit(chant_arena_destroy);
@@ -3983,8 +4048,9 @@ static void *chant_arena_alloc_in(ChantArena *a, size_t sz) {
         c = nc;
     }
     void *ptr = c->data + c->used;
-    c->used += aligned;
+    c->used += step;
     if (c->used > c->high_water) c->high_water = c->used;
+    CHANT_ASAN_UNPOISON(ptr, sz);
 #ifdef CHANT_TRACE_MEM
     chant_trace_allocs++;
     chant_trace_bytes += aligned;
@@ -4034,9 +4100,16 @@ CHANT_UNUSED static void chant_arena_reset(ChantArenaMark m) {
     while (chant_arena.head && chant_arena.head != m.chunk) {
         ChantArenaChunk *old = chant_arena.head;
         chant_arena.head = old->next;
+        CHANT_ASAN_UNPOISON(old->data, old->cap);
         chant_page_free(old, old->total_cap);
     }
     if (chant_arena.head) {
+        if (chant_arena.head->used > m.used) {
+            CHANT_ASAN_POISON(
+                chant_arena.head->data + m.used,
+                chant_arena.head->used - m.used
+            );
+        }
         chant_arena.head->used = m.used;
         if (chant_arena.head->high_water >= 65536u) {
             chant_arena_trim();
@@ -8536,6 +8609,19 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
                 format!("chant_num_map_new({persist})")
             }
             IrOp::Call { name, args } => {
+                if name == "buf_writer_new" && args.len() == 1 {
+                    return format!("chant_buf_writer_new({})", self.val_to_c(&args[0]));
+                }
+                if name == "buf_writer_write" && args.len() == 2 {
+                    return format!(
+                        "chant_buf_writer_write_id({}, {})",
+                        self.val_to_c(&args[0]),
+                        self.val_as_slice_expr(&args[1])
+                    );
+                }
+                if name == "buf_writer_flush" && args.len() == 1 {
+                    return format!("chant_buf_writer_flush_id({})", self.val_to_c(&args[0]));
+                }
                 if name == "byte_at" && args.len() == 2 {
                     return format!(
                         "chant_byte_at({}, {})",

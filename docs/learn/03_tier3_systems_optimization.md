@@ -41,4 +41,8 @@ chant inspect script.chs "Option<bool>"
 - Demand-paged `Arena` & `stdio` bypass (`runtime/chant_compat.h`, `runtime/chant_runtime.h`):
   - Basic `show` and `stop` emit directly via `write()`/`WriteFile` with a 1024-byte stack buffer, avoiding `stdio` locking on simple binaries.
   - `ChantArena` / `ChantBumpArena` allocate 4 KB-aligned pages via `mmap` / `VirtualAlloc` with zero initial `memset` (demand paging), and `call arena_trim()` / `chant_bump_trim()` return idle pages to the OS (`madvise(MADV_DONTNEED)` / `VirtualAlloc(..., MEM_RESET)`).
-- Static musl linking: pass `--libc=musl` (or `--musl`) to `chant build` / `chant run` for static musl binaries with `-ffunction-sections -fdata-sections -Wl,--gc-sections`.
+  - In `--sanitize` builds, `Arena` inserts 16-byte ASan redzones and poisons unused/reset regions (`CHANT_ASAN_POISON` / `CHANT_ASAN_UNPOISON`), compiling out to 0 bytes in `--release`.
+- Stack `BufWriter` (`stdlib/std/io.chs`): 4096-byte buffered fd writer (`io_stdout_writer`, `io_write_str`, `io_flush`, `defer call io_close([w])`) for high-throughput output without `stdio`.
+- Static musl & symbol control:
+  - Pass `--libc=musl` (or `--musl`) to `chant build` / `chant run` for static musl binaries.
+  - `--release` preserves basic symbols by default for profiling/stack traces; pass `--strip` for minimal size or `--split-debuginfo` to emit `<binary>.debug` via `objcopy`.

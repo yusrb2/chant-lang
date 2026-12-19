@@ -87,7 +87,7 @@ fn print_usage() {
          \tfix [--dry-run] <file.chs>             Auto-fix mechanical mutability/lint issues via diff\n\
          \tbench <file.chs> [--filter <substr>]   Run embedded bench \"...\" blocks\n\
          \tlearn [status|verify <id>|hint <id>]   Interactive Chant guardrail exercises\n\
-         \tbuild <file.chs> [--release|--size|--debug] [--native] [--musl|--libc=musl|glibc] [--static] [--no-cache] [--stats] [-o <out>]\n\
+         \tbuild <file.chs> [--release|--size|--debug] [--strip] [--split-debuginfo] [--native] [--musl|--libc=musl|glibc] [--static] [--no-cache] [--stats] [-o <out>]\n\
          \t                                       Compile to native ELF binary (optimized by default, cached)\n\
          \trun <file.chs> [--dry-run|--no-cache|--sanitize] [-- args...]\n\
          \t                                       Compile/run script (fast temp binary in /tmp)\n\
@@ -2358,7 +2358,9 @@ fn fnv1a_64_build_key(
         | ((opts.debug as u64) << 3)
         | ((opts.sanitize as u64) << 4)
         | ((static_build as u64) << 5)
-        | ((musl_build as u64) << 6);
+        | ((musl_build as u64) << 6)
+        | ((opts.strip as u64) << 7)
+        | ((opts.split_debuginfo as u64) << 8);
     h ^= flags;
     h.wrapping_mul(PRIME)
 }
@@ -2510,6 +2512,8 @@ fn cmd_build(args: &[String]) -> i32 {
     let mut size_opt = false;
     let mut native_arch = false;
     let mut checked_math = false;
+    let mut strip_build = false;
+    let mut split_debuginfo = false;
     let mut show_stats = false;
     let mut show_timings = false;
     let mut emit_c_flag = false;
@@ -2569,6 +2573,14 @@ fn cmd_build(args: &[String]) -> i32 {
             }
             "--checked-math" => {
                 checked_math = true;
+                i += 1;
+            }
+            "--strip" => {
+                strip_build = true;
+                i += 1;
+            }
+            "--split-debuginfo" => {
+                split_debuginfo = true;
                 i += 1;
             }
             "--stats" => {
@@ -2680,6 +2692,13 @@ fn cmd_build(args: &[String]) -> i32 {
         (loaded, checked)
     };
 
+    if split_debuginfo && !tool_exists("objcopy", "--version") {
+        eprintln!(
+            "[E012] Missing `objcopy` Toolchain\n    Reason: `--split-debuginfo` requires `objcopy` (GNU binutils) to extract `.debug` symbols.\n    How to fix: Install `binutils` on the host or build without `--split-debuginfo`."
+        );
+        return 1;
+    }
+
     let opts = BuildOptions {
         release: release_build,
         size: size_opt,
@@ -2688,6 +2707,8 @@ fn cmd_build(args: &[String]) -> i32 {
         sanitize: false,
         checked_math,
         trace_mem: false,
+        strip: strip_build || size_opt,
+        split_debuginfo,
     };
     let key = fnv1a_64_build_key(loaded, "build", opts, static_build, musl_build);
     let cache_dir = resolve_cache_dir();
@@ -2740,7 +2761,12 @@ fn cmd_build(args: &[String]) -> i32 {
         None
     } else if musl_build {
         match compile_musl_static(&checked, &out, size_opt, native_arch) {
-            Ok(tc) => Some(tc),
+            Ok(tc) => {
+                if opts.strip {
+                    run_strip_on_elf(&out, size_opt);
+                }
+                Some(tc)
+            }
             Err(msg) => {
                 eprintln!("{msg}");
                 return 1;
@@ -2864,6 +2890,43 @@ fn write_temp_c(checked: &CheckedProgram<'_>) -> Result<PathBuf, String> {
     write_temp_c_code(c_backend::emit_c(checked))
 }
 
+fn run_split_debuginfo(out: &Path) -> Result<(), String> {
+    if !tool_exists("objcopy", "--version") {
+        return Err(
+            "[E012] Missing `objcopy` Toolchain\n    Reason: `--split-debuginfo` requires `objcopy` (GNU binutils) to extract `.debug` symbols.\n    How to fix: Install `binutils` on the host or build without `--split-debuginfo`."
+                .to_string(),
+        );
+    }
+    let dbg_path = PathBuf::from(format!("{}.debug", out.display()));
+    let s1 = Command::new("objcopy")
+        .args(["--only-keep-debug"])
+        .arg(out)
+        .arg(&dbg_path)
+        .status()
+        .map_err(|e| format!("Failed to invoke `objcopy --only-keep-debug`: {e}"))?;
+    if !s1.success() {
+        return Err("`objcopy --only-keep-debug` failed".to_string());
+    }
+    let s2 = Command::new("objcopy")
+        .args(["--strip-debug"])
+        .arg(out)
+        .status()
+        .map_err(|e| format!("Failed to invoke `objcopy --strip-debug`: {e}"))?;
+    if !s2.success() {
+        return Err("`objcopy --strip-debug` failed".to_string());
+    }
+    let dbg_arg = format!("--add-gnu-debuglink={}", dbg_path.display());
+    let s3 = Command::new("objcopy")
+        .arg(&dbg_arg)
+        .arg(out)
+        .status()
+        .map_err(|e| format!("Failed to invoke `objcopy --add-gnu-debuglink`: {e}"))?;
+    if !s3.success() {
+        return Err("`objcopy --add-gnu-debuglink` failed".to_string());
+    }
+    Ok(())
+}
+
 fn run_strip_on_elf(out: &Path, extreme_size: bool) {
     if !tool_exists("strip", "--version") {
         return;
@@ -2943,7 +3006,6 @@ fn compile_musl_static(
         "-Wl,-O1",
         "-Wl,--as-needed",
         "-Wl,--build-id=none",
-        "-s",
     ]);
     let (compiler, res) = if has_musl_gcc {
         (
@@ -2976,10 +3038,7 @@ fn compile_musl_static(
     };
     let _ = fs::remove_file(&tmp_c);
     match res {
-        Ok(o) if o.status.success() => {
-            run_strip_on_elf(out, size_opt);
-            Ok(compiler)
-        }
+        Ok(o) if o.status.success() => Ok(compiler),
         Ok(o) => Err(format!(
             "[E012] `{compiler}` Static Link Failed\n    Reason: {}\n    How to fix: Ensure `musl-tools` / musl C runtime headers are installed, or build with `--libc=glibc`.",
             String::from_utf8_lossy(&o.stderr).trim()
@@ -2997,6 +3056,8 @@ struct BuildOptions {
     sanitize: bool,
     checked_math: bool,
     trace_mem: bool,
+    strip: bool,
+    split_debuginfo: bool,
 }
 
 fn run_binary_with_env(
@@ -3101,6 +3162,9 @@ fn compile_modules_incremental(
         if opts.native {
             v.push("-march=native");
         }
+        if opts.split_debuginfo {
+            v.push("-g");
+        }
         if opts.checked_math || !opts.release {
             v.push("-DCHANT_CHECKED_MATH");
         } else {
@@ -3176,7 +3240,9 @@ fn compile_modules_incremental(
     if !link_status.success() {
         return Err("`gcc` failed linking cached module objects".to_string());
     }
-    if opts.release && !opts.sanitize {
+    if opts.split_debuginfo {
+        run_split_debuginfo(out)?;
+    } else if opts.strip && !opts.sanitize {
         run_strip_on_elf(out, opts.size);
     }
     Ok((compiled, cached))
@@ -3218,6 +3284,9 @@ fn compile_c_with_opts(c_code: String, out: &Path, opts: BuildOptions) -> Result
         };
         if opts.native {
             v.push("-march=native");
+        }
+        if opts.split_debuginfo {
+            v.push("-g");
         }
         if opts.trace_mem {
             v.push("-DCHANT_TRACE_MEM=1");
@@ -3264,7 +3333,7 @@ fn compile_c_with_opts(c_code: String, out: &Path, opts: BuildOptions) -> Result
                     "-O1",
                 ]
             } else if opts.release {
-                vec!["-O2", "-s"]
+                vec!["-O2"]
             } else {
                 vec!["-Os"]
             };
@@ -3280,7 +3349,9 @@ fn compile_c_with_opts(c_code: String, out: &Path, opts: BuildOptions) -> Result
 
     match status {
         Ok(st) if st.success() => {
-            if opts.release && !opts.sanitize {
+            if opts.split_debuginfo {
+                run_split_debuginfo(out)?;
+            } else if opts.strip && !opts.sanitize {
                 run_strip_on_elf(out, opts.size);
             }
             Ok(())

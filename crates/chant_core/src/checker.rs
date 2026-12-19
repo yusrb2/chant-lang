@@ -4489,6 +4489,54 @@ impl<'src> Checker<'src> {
             ));
         }
 
+        if name == "buf_writer_new" {
+            if arg_evals.len() != 1 {
+                self.diags.push(Diagnostic::error(
+                    "E001",
+                    "Wrong Argument Count",
+                    format!("`buf_writer_new` expects 1 NUMBER fd argument, got {}.", arg_evals.len()),
+                    "Call `buf_writer_new(1)` for stdout or `buf_writer_new(2)` for stderr.",
+                    name_span,
+                ));
+            }
+            return ExprEval {
+                ty: Some(Type::Number),
+                tainted: false,
+            };
+        }
+
+        if name == "buf_writer_write" {
+            if arg_evals.len() != 2 {
+                self.diags.push(Diagnostic::error(
+                    "E001",
+                    "Wrong Argument Count",
+                    format!("`buf_writer_write` expects 2 arguments (handle, SLICE), got {}.", arg_evals.len()),
+                    "Call `buf_writer_write(w, s)`.",
+                    name_span,
+                ));
+            }
+            return ExprEval {
+                ty: Some(Type::Flag),
+                tainted: any_tainted,
+            };
+        }
+
+        if name == "buf_writer_flush" {
+            if arg_evals.len() != 1 {
+                self.diags.push(Diagnostic::error(
+                    "E001",
+                    "Wrong Argument Count",
+                    format!("`buf_writer_flush` expects 1 handle argument, got {}.", arg_evals.len()),
+                    "Call `buf_writer_flush(w)`.",
+                    name_span,
+                ));
+            }
+            return ExprEval {
+                ty: Some(Type::Flag),
+                tainted: false,
+            };
+        }
+
         if name == "arena_trim" {
             if !arg_evals.is_empty() {
                 self.diags.push(Diagnostic::error(
@@ -4666,7 +4714,17 @@ impl<'src> Checker<'src> {
                     }
                 }
             }
-        } else if !self.suppress_shadow_warnings && !self.in_defer {
+        } else if !self.suppress_shadow_warnings
+            && !self.in_defer
+            && !matches!(
+                name,
+                "io_write_str"
+                    | "io_write_bytes"
+                    | "io_flush"
+                    | "buf_writer_write"
+                    | "buf_writer_flush"
+            )
+        {
             for &arg_id in args {
                 let arg_span = self.program.expr(arg_id).span;
                 if let ExprKind::Var(vname) = self.program.expr(arg_id).kind {

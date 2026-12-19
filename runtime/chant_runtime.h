@@ -29,6 +29,9 @@ static inline ChantBumpArena chant_bump_create(size_t capacity_bytes) {
     a.offset = 0u;
     a.high_water = 0u;
     a.owns_buf = (a.buf != NULL);
+    if (a.buf != NULL) {
+        CHANT_ASAN_POISON(a.buf, a.cap);
+    }
     return a;
 }
 
@@ -48,12 +51,20 @@ static inline void *chant_bump_alloc(ChantBumpArena *arena, size_t size, size_t 
     uintptr_t base = (uintptr_t)arena->buf + arena->offset;
     uintptr_t aligned = (base + (align - 1)) & ~(uintptr_t)(align - 1);
     size_t pad = (size_t)(aligned - base);
-    if (CHANT_UNLIKELY(pad > arena->cap - arena->offset || size > arena->cap - arena->offset - pad)) {
+#if CHANT_HAS_ASAN
+    size_t total_need = size + 16u;
+#else
+    size_t total_need = size;
+#endif
+    if (CHANT_UNLIKELY(pad > arena->cap - arena->offset || total_need > arena->cap - arena->offset - pad)) {
         return NULL;
     }
-    arena->offset += pad + size;
+    arena->offset += pad + total_need;
     if (arena->offset > arena->high_water) {
         arena->high_water = arena->offset;
+    }
+    if (arena->owns_buf) {
+        CHANT_ASAN_UNPOISON((void *)aligned, size);
     }
     return (void *)aligned;
 }
@@ -73,6 +84,9 @@ static inline void chant_bump_trim(ChantBumpArena *arena) {
 
 static inline void chant_bump_reset(ChantBumpArena *arena) {
     if (CHANT_LIKELY(arena != NULL)) {
+        if (arena->owns_buf && arena->buf && arena->offset > 0u) {
+            CHANT_ASAN_POISON(arena->buf, arena->offset);
+        }
         arena->offset = 0u;
         if (arena->high_water >= 65536u) {
             chant_bump_trim(arena);
@@ -83,6 +97,7 @@ static inline void chant_bump_reset(ChantBumpArena *arena) {
 static inline void chant_bump_destroy(ChantBumpArena *arena) {
     if (CHANT_UNLIKELY(!arena)) return;
     if (arena->owns_buf && arena->buf) {
+        CHANT_ASAN_UNPOISON(arena->buf, arena->cap);
         chant_page_free(arena->buf, arena->cap);
     }
     arena->buf = NULL;
@@ -119,6 +134,49 @@ static inline bool chant_short_str_from(
 
 static inline const char *chant_short_str_cstr(const ChantShortStr *s) {
     return (s && s->len <= CHANT_SHORT_STR_CAP) ? s->data : "";
+}
+
+/* -------------------------------------------------------------------------
+ * Thin Stack BufWriter (4096 bytes, zero stdio, zero heap allocation)
+ * ------------------------------------------------------------------------- */
+#define CHANT_BUF_WRITER_CAP 4096u
+
+typedef struct {
+    int fd;
+    size_t pos;
+    unsigned char buf[CHANT_BUF_WRITER_CAP];
+} ChantBufWriter;
+
+static inline void chant_buf_writer_init(ChantBufWriter *w, int fd) {
+    if (CHANT_UNLIKELY(!w)) return;
+    w->fd = fd;
+    w->pos = 0u;
+}
+
+static inline bool chant_buf_writer_flush(ChantBufWriter *w) {
+    if (CHANT_UNLIKELY(!w)) return false;
+    if (w->pos > 0u) {
+        chant_write_fd(w->fd, w->buf, w->pos);
+        w->pos = 0u;
+    }
+    return true;
+}
+
+static inline bool chant_buf_writer_write(
+    ChantBufWriter * CHANT_RESTRICT w, const void * CHANT_RESTRICT data, size_t len
+) {
+    if (CHANT_UNLIKELY(!w || (!data && len > 0u))) return false;
+    if (len == 0u) return true;
+    if (w->pos + len > CHANT_BUF_WRITER_CAP) {
+        if (!chant_buf_writer_flush(w)) return false;
+    }
+    if (len >= CHANT_BUF_WRITER_CAP) {
+        chant_write_fd(w->fd, data, len);
+        return true;
+    }
+    memcpy(w->buf + w->pos, data, len);
+    w->pos += len;
+    return true;
 }
 
 #endif /* CHANT_RUNTIME_H */
