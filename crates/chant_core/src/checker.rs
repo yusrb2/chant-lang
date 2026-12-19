@@ -1616,6 +1616,7 @@ impl<'src> Checker<'src> {
             }
 
             StmtKind::Task {
+                attrs: _,
                 name,
                 name_span,
                 params,
@@ -3695,7 +3696,7 @@ fn guard_has_pacing_or_exit<'src>(program: &Program<'src>, guard: Option<&Guard>
     }
 }
 
-fn task_body_is_pure<'src>(
+pub fn task_body_is_pure<'src>(
     program: &Program<'src>,
     task_name: &'src str,
     visiting: &mut std::collections::HashSet<&'src str>,

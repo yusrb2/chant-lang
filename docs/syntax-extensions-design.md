@@ -35,6 +35,13 @@
 7. **Pure Compile-Time Constants (`const`)**
    - Parser/Checker: `const name: [TYPE =] expr` validates that all referenced values are `const` and any called `task` is pure (`[E016]` otherwise), leveraging `ir_opt` constant folding.
 
+8. **Compiler & C Backend Performance Optimizations**
+   - **Branch Hints:** Portable `CHANT_LIKELY(x)` / `CHANT_UNLIKELY(x)` (`__builtin_expect`) emitted in C prelude and applied to bounds clamping (`chant_slice_range`) and assertion/error branches.
+   - **Function Attributes:** `#[inline]`, `#[inline(always)]`, `#[inline(never)]`, and `#[cold]` on `task` declarations emit `inline`, `CHANT_ALWAYS_INLINE`, `CHANT_NOINLINE`, and `CHANT_COLD`, with `CHANT_COLD` applied to `chant_stop`.
+   - **Pure Qualifiers:** `[pure]` tasks emit `const ChantSlice` on read-only slice parameters and `const char * CHANT_RESTRICT` on non-aliasing single-pointer `TEXT` parameters.
+   - **Runtime Header (`runtime/chant_runtime.h`):** Provides `ChantBumpArena` ($O(1)$ bump allocation and $O(1)$ reset for CGI requests and scratch JSON parsing) and `ChantShortStr` (23-byte inline SSO stack buffer preserving `ChantSlice` ABI).
+   - **Layout Validation:** `#[align(N)]` validates positive power-of-two integer alignments (`[P059]` otherwise); `#[packed]` is parsed and reserved for `struct` declarations.
+
 ---
 
 ## Remaining Design Specifications (Requires Type-System Expansion)

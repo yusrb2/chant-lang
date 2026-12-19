@@ -2,7 +2,7 @@ use std::fmt::{self, Write};
 
 use crate::ast::{
     AssignOp, BinOp, ElemType, EnumDef, ExprId, ExprKind, Guard, MapValType, MatchPattern,
-    ReadMode, RepeatKind, SleepUnit, StmtId, StmtKind, Type, TypeSpec, UnaryOp,
+    ReadMode, RepeatKind, SleepUnit, StmtId, StmtKind, TaskAttrs, Type, TypeSpec, UnaryOp,
 };
 use crate::checker::CheckedProgram;
 use crate::lexer::InterpPart;
@@ -31,6 +31,8 @@ pub struct IrTest {
 #[derive(Debug, Clone, PartialEq)]
 pub struct IrTask {
     pub name: String,
+    pub attrs: TaskAttrs,
+    pub is_pure: bool,
     pub params: Vec<(String, Type)>,
     pub return_ty: Option<Type>,
     pub body: Vec<IrInstr>,
@@ -386,6 +388,7 @@ pub fn lower_to_ir(checked: &CheckedProgram<'_>) -> IrProgram {
     let mut tasks = Vec::new();
     for &id in &root {
         if let StmtKind::Task {
+            attrs,
             name,
             params,
             return_ty,
@@ -393,6 +396,8 @@ pub fn lower_to_ir(checked: &CheckedProgram<'_>) -> IrProgram {
             ..
         } = &checked.program.stmt(id).kind
         {
+            let mut visiting = std::collections::HashSet::new();
+            let is_pure = crate::checker::task_body_is_pure(&checked.program, name, &mut visiting);
             let mut task_scope = Vec::with_capacity(params.len());
             let mut ir_params = Vec::with_capacity(params.len());
             for p in params {
@@ -409,6 +414,8 @@ pub fn lower_to_ir(checked: &CheckedProgram<'_>) -> IrProgram {
             lowerer.scopes = saved_scopes;
             tasks.push(IrTask {
                 name: (*name).to_string(),
+                attrs: *attrs,
+                is_pure,
                 params: ir_params,
                 return_ty: return_ty.map(|rt| lowerer.resolve_type_spec(rt)),
                 body: task_body,

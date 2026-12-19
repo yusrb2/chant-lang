@@ -1199,4 +1199,34 @@ show "[s] [b]"
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
+
+    #[test]
+    fn task_attrs_and_align_power_of_two_validation() {
+        let valid = r#"
+#[inline(always)]
+task fast_add(a: NUMBER, b: NUMBER) -> NUMBER:
+    return [a] + [b]
+
+#[cold]
+#[inline(never)]
+task slow_err(msg: TEXT):
+    show [msg]
+
+x: NUMBER = call fast_add(2, 3)
+show "[x]"
+do slow_err("warn")
+"#;
+        let checked = compile_frontend(valid).expect("attributed tasks must pass");
+        let _ = compile_to_ir(&checked);
+
+        assert_eq!(
+            ast::validate_align_power_of_two(64.0, span::Span::new(1, 1, 2)).unwrap(),
+            64
+        );
+        assert!(ast::validate_align_power_of_two(12.0, span::Span::new(1, 1, 2)).is_err());
+
+        let bad_align = "#[align(12)]\ntask nope():\n    show \"x\"\n";
+        let errs = compile_frontend(bad_align).unwrap_err();
+        assert!(errs.iter().any(|d| d.code == "P059"), "got: {errs:?}");
+    }
 }

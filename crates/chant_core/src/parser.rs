@@ -346,13 +346,14 @@ impl<'a, 'src> Parser<'a, 'src> {
             {
                 self.parse_arg()
             }
+            TokenKind::HashBracket => self.parse_attributed_item(),
             TokenKind::Ident("task")
                 if !matches!(
                     self.peek(1).kind,
                     TokenKind::Colon | TokenKind::Eq | TokenKind::PlusEq | TokenKind::PlusPlus
                 ) =>
             {
-                self.parse_task()
+                self.parse_task(crate::ast::TaskAttrs::default())
             }
             TokenKind::Ident("enum")
                 if !matches!(
@@ -2389,7 +2390,161 @@ impl<'a, 'src> Parser<'a, 'src> {
         Some((args, close.span))
     }
 
-    fn parse_task(&mut self) -> Option<StmtId> {
+    fn parse_attributed_item(&mut self) -> Option<StmtId> {
+        let mut attrs = crate::ast::TaskAttrs::default();
+        let mut has_layout_attr = false;
+        let mut first_span = self.current().span;
+        while self.at(TokenKind::HashBracket) {
+            let hb_tok = self.advance();
+            let name_tok = self.current();
+            match name_tok.kind {
+                TokenKind::Ident("inline") => {
+                    self.advance();
+                    if self.at(TokenKind::LParen) {
+                        self.advance();
+                        let mode_tok = self.current();
+                        match mode_tok.kind {
+                            TokenKind::Ident("always") => {
+                                self.advance();
+                                attrs.inline = crate::ast::InlineAttr::Always;
+                            }
+                            TokenKind::Ident("never") => {
+                                self.advance();
+                                attrs.inline = crate::ast::InlineAttr::Never;
+                            }
+                            _ => {
+                                self.diags.push(Diagnostic::error(
+                                    "P059",
+                                    "Invalid `#[inline(...)]` Mode",
+                                    "Expected `always` or `never` inside `#[inline(...)]`.",
+                                    "Use `#[inline]`, `#[inline(always)]`, or `#[inline(never)]`.",
+                                    mode_tok.span,
+                                ));
+                                return None;
+                            }
+                        }
+                        if !self.at(TokenKind::RParen) {
+                            let t = self.current();
+                            self.diags.push(Diagnostic::error(
+                                "P059",
+                                "Expected `)` After Inline Mode",
+                                "Expected closing `)` in `#[inline(...)]`.",
+                                "Close with `)`.",
+                                t.span,
+                            ));
+                            return None;
+                        }
+                        self.advance();
+                    } else {
+                        attrs.inline = crate::ast::InlineAttr::Default;
+                    }
+                }
+                TokenKind::Ident("cold") => {
+                    self.advance();
+                    attrs.cold = true;
+                }
+                TokenKind::Ident("align") => {
+                    self.advance();
+                    has_layout_attr = true;
+                    if !self.at(TokenKind::LParen) {
+                        let t = self.current();
+                        self.diags.push(Diagnostic::error(
+                            "P059",
+                            "Expected `(N)` After `#[align`",
+                            "Expected `#[align(N)]` with a power-of-two integer.",
+                            "Write `#[align(64)]`.",
+                            t.span,
+                        ));
+                        return None;
+                    }
+                    self.advance();
+                    let num_tok = self.current();
+                    let TokenKind::Number(raw) = num_tok.kind else {
+                        self.diags.push(Diagnostic::error(
+                            "P059",
+                            "Invalid `#[align(N)]` Argument",
+                            "Expected a positive integer power of two inside `#[align(...)]`.",
+                            "Write `#[align(16)]` or `#[align(64)]`.",
+                            num_tok.span,
+                        ));
+                        return None;
+                    };
+                    self.advance();
+                    let val = raw.parse::<f64>().unwrap_or(f64::NAN);
+                    if let Err(diag) = crate::ast::validate_align_power_of_two(val, num_tok.span) {
+                        self.diags.push(diag);
+                        return None;
+                    }
+                    if !self.at(TokenKind::RParen) {
+                        let t = self.current();
+                        self.diags.push(Diagnostic::error(
+                            "P059",
+                            "Expected `)` After Alignment",
+                            "Expected closing `)` in `#[align(N)]`.",
+                            "Close with `)`.",
+                            t.span,
+                        ));
+                        return None;
+                    }
+                    self.advance();
+                }
+                TokenKind::Ident("packed") => {
+                    self.advance();
+                    has_layout_attr = true;
+                }
+                _ => {
+                    self.diags.push(Diagnostic::error(
+                        "P059",
+                        "Unknown Attribute",
+                        "Supported attributes are `#[inline]`, `#[inline(always)]`, `#[inline(never)]`, `#[cold]`, `#[align(N)]`, and `#[packed]`.",
+                        "Use a supported attribute before `task`.",
+                        hb_tok.span.merge(name_tok.span),
+                    ));
+                    return None;
+                }
+            }
+            if !self.at(TokenKind::RBracket) {
+                let t = self.current();
+                self.diags.push(Diagnostic::error(
+                    "P059",
+                    "Expected `]` After Attribute",
+                    "Attribute must end with `]`.",
+                    "Close the attribute with `]`.",
+                    t.span,
+                ));
+                return None;
+            }
+            self.advance();
+            let _ = self.expect_line_end("attribute");
+            self.skip_newlines();
+            first_span = hb_tok.span;
+        }
+        if has_layout_attr {
+            self.diags.push(Diagnostic::error(
+                "P059",
+                "Layout Attribute Requires `struct`",
+                "`#[align(N)]` and `#[packed]` are memory-layout attributes for `struct` definitions.",
+                "Remove layout attributes from `task` declarations.",
+                first_span,
+            ));
+            return None;
+        }
+        if matches!(self.current().kind, TokenKind::Ident("task")) {
+            self.parse_task(attrs)
+        } else {
+            let t = self.current();
+            self.diags.push(Diagnostic::error(
+                "P059",
+                "Expected `task` After Attribute",
+                "Function attributes must precede a `task` declaration.",
+                "Place `#[inline]` or `#[cold]` immediately above `task <name>:`.",
+                t.span,
+            ));
+            None
+        }
+    }
+
+    fn parse_task(&mut self, attrs: crate::ast::TaskAttrs) -> Option<StmtId> {
         let task_tok = self.advance();
         let name_tok = self.current();
         let Some(name) = token_as_task_name(name_tok.kind) else {
@@ -2485,6 +2640,7 @@ impl<'a, 'src> Parser<'a, 'src> {
             .unwrap_or(name_tok.span);
         Some(self.program.alloc_stmt(Stmt {
             kind: StmtKind::Task {
+                attrs,
                 name,
                 name_span: name_tok.span,
                 params,

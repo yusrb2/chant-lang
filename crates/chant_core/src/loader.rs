@@ -719,6 +719,7 @@ fn rebase_stmt<'src>(stmt: &Stmt<'src>, expr_offset: u32, stmt_offset: u32) -> S
             guard: rg(guard),
         },
         StmtKind::Task {
+            attrs,
             name,
             name_span,
             params,
@@ -726,6 +727,7 @@ fn rebase_stmt<'src>(stmt: &Stmt<'src>, expr_offset: u32, stmt_offset: u32) -> S
             return_span,
             body,
         } => StmtKind::Task {
+            attrs: *attrs,
             name,
             name_span: *name_span,
             params: params.clone(),

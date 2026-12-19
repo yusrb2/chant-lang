@@ -1064,3 +1064,114 @@ task pure_fn() -> TEXT:
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn e2e_perf_attributes_and_runtime_arena_sso() {
+    let chant_bin = env!("CARGO_BIN_EXE_chant");
+    let tmp_dir = std::env::temp_dir().join(format!("chant_e2e_perf_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).expect("create tmp dir");
+
+    let script = tmp_dir.join("perf.chs");
+    let bin = tmp_dir.join("perf_bin");
+    std::fs::write(
+        &script,
+        r#"#[inline(always)]
+task fast_double(n: NUMBER) -> NUMBER:
+    return [n] * 2
+
+#[cold]
+#[inline(never)]
+task cold_note(msg: TEXT):
+    show [msg]
+
+v: NUMBER = call fast_double(21)
+show "v=[v]"
+do cold_note("ok")
+"#,
+    )
+    .expect("write perf.chs");
+
+    let build = std::process::Command::new(chant_bin)
+        .args(["build", script.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .output()
+        .expect("build perf.chs");
+    assert!(
+        build.status.success(),
+        "build failed: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let run = std::process::Command::new(&bin)
+        .output()
+        .expect("run perf_bin");
+    assert!(run.status.success());
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "v=42\nok\n");
+
+    // Compile and run C test for runtime/chant_runtime.h (ChantBumpArena + ChantShortStr)
+    let c_test = tmp_dir.join("test_runtime.c");
+    let c_bin = tmp_dir.join("test_runtime_bin");
+    let runtime_h = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../runtime/chant_runtime.h");
+    std::fs::write(
+        &c_test,
+        format!(
+            r#"#include <assert.h>
+#include <stdint.h>
+#include "{}"
+
+int main(void) {{
+    unsigned char stack_buf[64];
+    ChantBumpArena s_arena;
+    chant_bump_init_stack(&s_arena, stack_buf, sizeof(stack_buf));
+    void *p1 = chant_bump_alloc(&s_arena, 5, 1);
+    void *p2 = chant_bump_alloc(&s_arena, 8, 16);
+    assert(p1 != NULL && p2 != NULL);
+    assert(((uintptr_t)p2 % 16u) == 0u);
+    assert(chant_bump_alloc(&s_arena, 128, 8) == NULL);
+    chant_bump_reset(&s_arena);
+    assert(s_arena.offset == 0u);
+    void *p3 = chant_bump_alloc(&s_arena, 16, 16);
+    assert(p3 != NULL);
+    chant_bump_destroy(&s_arena);
+
+    ChantBumpArena h_arena = chant_bump_create(128);
+    assert(chant_bump_alloc(&h_arena, 32, 8) != NULL);
+    chant_bump_destroy(&h_arena);
+
+    ChantShortStr ss;
+    assert(chant_short_str_from("Content-Type", 12, &ss));
+    assert(ss.len == 12);
+    assert(!chant_short_str_from("012345678901234567890123", 24, &ss));
+    return 0;
+}}
+"#,
+            runtime_h.display()
+        ),
+    )
+    .expect("write test_runtime.c");
+
+    let gcc = std::process::Command::new("gcc")
+        .args([
+            "-std=c11",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            c_test.to_str().unwrap(),
+            "-o",
+            c_bin.to_str().unwrap(),
+        ])
+        .output()
+        .expect("compile test_runtime.c");
+    assert!(
+        gcc.status.success(),
+        "gcc failed: {}",
+        String::from_utf8_lossy(&gcc.stderr)
+    );
+    let c_run = std::process::Command::new(&c_bin)
+        .output()
+        .expect("run test_runtime_bin");
+    assert!(c_run.status.success());
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

@@ -1,5 +1,6 @@
 use std::fmt;
 
+use crate::diagnostics::Diagnostic;
 use crate::lexer::InterpPart;
 use crate::span::Span;
 
@@ -330,6 +331,52 @@ pub enum ExprKind<'src> {
     },
 }
 
+/// Function optimization/layout attributes attached to a `task`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InlineAttr {
+    #[default]
+    None,
+    Default,
+    Always,
+    Never,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TaskAttrs {
+    pub inline: InlineAttr,
+    pub cold: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LayoutAttrs {
+    pub align: Option<u32>,
+    pub packed: bool,
+}
+
+/// Validates that `#[align(N)]` specifies a positive integer power of two.
+pub fn validate_align_power_of_two(n: f64, span: Span) -> Result<u32, Diagnostic> {
+    if !n.is_finite() || n < 1.0 || n.fract() != 0.0 || n > u32::MAX as f64 {
+        return Err(Diagnostic::error(
+            "P059",
+            "Invalid `#[align(N)]` Alignment",
+            format!("Alignment `{n}` must be a positive integer power of two."),
+            "Use a power of two such as `#[align(8)]`, `#[align(16)]`, `#[align(32)]`, or `#[align(64)]`.",
+            span,
+        ));
+    }
+    let val = n as u32;
+    if !val.is_power_of_two() {
+        return Err(Diagnostic::error(
+            "P059",
+            "Invalid `#[align(N)]` Alignment",
+            format!("Alignment `{val}` is not a power of two."),
+            "Use a power of two such as `#[align(8)]`, `#[align(16)]`, `#[align(32)]`, or `#[align(64)]`.",
+            span,
+        ));
+    }
+    Ok(val)
+}
+
 /// Typed parameter inside a `task` definition.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskParam<'src> {
@@ -562,6 +609,7 @@ pub enum StmtKind<'src> {
         guard: Option<Guard>,
     },
     Task {
+        attrs: TaskAttrs,
         name: &'src str,
         name_span: Span,
         params: Vec<TaskParam<'src>>,

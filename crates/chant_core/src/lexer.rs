@@ -46,6 +46,7 @@ pub enum TokenKind<'src> {
     Dot,
     DotDot,
     At,
+    HashBracket,
     LBracket,
     RBracket,
     LParen,
@@ -344,7 +345,11 @@ pub fn tokenize<'src>(source: &'src str) -> Result<Vec<Token<'src>>, Vec<Diagnos
         }
 
         // Check if blank line or comment-only line.
-        if scan >= len || bytes[scan] == b'\n' || bytes[scan] == b'\r' || bytes[scan] == b'#' {
+        if scan >= len
+            || bytes[scan] == b'\n'
+            || bytes[scan] == b'\r'
+            || (bytes[scan] == b'#' && !(scan + 1 < len && bytes[scan + 1] == b'['))
+        {
             while scan < len && bytes[scan] != b'\n' {
                 scan += 1;
             }
@@ -431,6 +436,15 @@ pub fn tokenize<'src>(source: &'src str) -> Result<Vec<Token<'src>>, Vec<Diagnos
             if b == b' ' || b == b'\t' {
                 pos += 1;
                 col += 1;
+                continue;
+            }
+            if b == b'#' && pos + 1 < len && bytes[pos + 1] == b'[' {
+                tokens.push(Token {
+                    kind: TokenKind::HashBracket,
+                    span: Span::new(line_num, col, col.saturating_add(2)),
+                });
+                pos += 2;
+                col += 2;
                 continue;
             }
             if b == b'#' {

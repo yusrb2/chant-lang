@@ -2691,12 +2691,8 @@ fn emit_c_internal(ir: &IrProgram, test_mode: bool) -> String {
 
     for task in &ir.tasks {
         let sig = c_task_signature(task, &ir.enums);
-        let inline_kw = if is_inlineable_task(task) {
-            "inline "
-        } else {
-            ""
-        };
-        let _ = writeln!(emitter.out, "CHANT_UNUSED static {inline_kw}{sig};");
+        let attr_kw = c_task_attr_prefix(task);
+        let _ = writeln!(emitter.out, "CHANT_UNUSED static {attr_kw}{sig};");
     }
     if !ir.tasks.is_empty() {
         emitter.out.push('\n');
@@ -2784,12 +2780,8 @@ impl CEmitter {
         let saved_loop_depth = self.loop_depth;
         self.loop_depth = 0;
         let sig = c_task_signature(task, &self.enums);
-        let inline_kw = if is_inlineable_task(task) {
-            "inline "
-        } else {
-            ""
-        };
-        let _ = writeln!(self.out, "CHANT_UNUSED static {inline_kw}{sig} {{");
+        let attr_kw = c_task_attr_prefix(task);
+        let _ = writeln!(self.out, "CHANT_UNUSED static {attr_kw}{sig} {{");
         self.push_scope();
         for (p_name, p_ty) in &task.params {
             let c_name = self.declare_c_var(p_name, *p_ty);
@@ -3128,7 +3120,7 @@ impl CEmitter {
             self.out.push_str("#ifdef _WIN32\n#include <windows.h>\n#endif\n");
         }
         self.out.push_str(
-            "\n#if defined(__GNUC__) || defined(__clang__)\n#define CHANT_UNUSED __attribute__((unused))\n#define CHANT_UNLIKELY(x) __builtin_expect(!!(x), 0)\n#else\n#define CHANT_UNUSED\n#define CHANT_UNLIKELY(x) (x)\n#endif\n\n",
+            "\n#if defined(__GNUC__) || defined(__clang__)\n#define CHANT_UNUSED __attribute__((unused))\n#define CHANT_LIKELY(x) __builtin_expect(!!(x), 1)\n#define CHANT_UNLIKELY(x) __builtin_expect(!!(x), 0)\n#define CHANT_COLD __attribute__((cold))\n#define CHANT_ALWAYS_INLINE __attribute__((always_inline)) inline\n#define CHANT_NOINLINE __attribute__((noinline))\n#else\n#define CHANT_UNUSED\n#define CHANT_LIKELY(x) (x)\n#define CHANT_UNLIKELY(x) (x)\n#define CHANT_COLD\n#define CHANT_ALWAYS_INLINE inline\n#define CHANT_NOINLINE\n#endif\n#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 199901L\n#define CHANT_RESTRICT restrict\n#elif defined(__GNUC__) || defined(__clang__)\n#define CHANT_RESTRICT __restrict__\n#else\n#define CHANT_RESTRICT\n#endif\n\n",
         );
 
         if self.usage.uses_os {
@@ -3470,9 +3462,9 @@ CHANT_UNUSED static inline ChantSlice chant_slice_range(
 ) {
     size_t lo = (!has_start || start <= 0.0) ? 0u : (size_t)start;
     size_t hi = !has_end ? s.len : (end <= 0.0 ? 0u : (size_t)end);
-    if (lo > s.len) lo = s.len;
-    if (hi > s.len) hi = s.len;
-    if (hi < lo) hi = lo;
+    if (CHANT_UNLIKELY(lo > s.len)) lo = s.len;
+    if (CHANT_UNLIKELY(hi > s.len)) hi = s.len;
+    if (CHANT_UNLIKELY(hi < lo)) hi = lo;
     return (ChantSlice){ s.ptr + lo, hi - lo };
 }
 
@@ -7028,7 +7020,7 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
                     .unwrap_or("test")
                     .to_string();
                 self.indent(level);
-                let _ = writeln!(self.out, "if (!({cond_c})) {{");
+                let _ = writeln!(self.out, "if (CHANT_UNLIKELY(!({cond_c}))) {{");
                 self.emit_stream_cleanups(level + 1);
                 let marks = self.active_loop_marks.clone();
                 for m in marks.iter().rev() {
@@ -8220,17 +8212,54 @@ fn is_inlineable_task(task: &IrTask) -> bool {
     check_block(&task.body, &task.name, &mut count)
 }
 
+fn c_task_attr_prefix(task: &IrTask) -> String {
+    let mut prefix = String::new();
+    if task.attrs.cold {
+        prefix.push_str("CHANT_COLD ");
+    }
+    match task.attrs.inline {
+        chant_core::ast::InlineAttr::Default => prefix.push_str("inline "),
+        chant_core::ast::InlineAttr::Always => prefix.push_str("CHANT_ALWAYS_INLINE "),
+        chant_core::ast::InlineAttr::Never => prefix.push_str("CHANT_NOINLINE "),
+        chant_core::ast::InlineAttr::None => {
+            if !task.attrs.cold && is_inlineable_task(task) {
+                prefix.push_str("inline ");
+            }
+        }
+    }
+    prefix
+}
+
 fn c_task_signature(task: &IrTask, enums: &[EnumDef]) -> String {
     let ret = match task.return_ty {
         Some(rt) => c_value_type(rt, enums),
         None => Cow::Borrowed("void"),
     };
+    let text_param_count = task
+        .params
+        .iter()
+        .filter(|(_, ty)| *ty == Type::Text)
+        .count();
+    let slice_param_count = task
+        .params
+        .iter()
+        .filter(|(_, ty)| *ty == Type::Slice)
+        .count();
+    let can_restrict_text = task.is_pure && text_param_count == 1 && slice_param_count == 0;
     let params = if task.params.is_empty() {
         "void".to_string()
     } else {
         task.params
             .iter()
-            .map(|(n, ty)| format!("{} v_{n}", c_value_type(*ty, enums)))
+            .map(|(n, ty)| {
+                if task.is_pure && *ty == Type::Slice {
+                    format!("const ChantSlice v_{n}")
+                } else if can_restrict_text && *ty == Type::Text {
+                    format!("const char * CHANT_RESTRICT v_{n}")
+                } else {
+                    format!("{} v_{n}", c_value_type(*ty, enums))
+                }
+            })
             .collect::<Vec<_>>()
             .join(", ")
     };
@@ -8382,6 +8411,40 @@ fn instr_uses_temp_immediately(instr: &IrInstr, dst: u32) -> bool {
         } => val_is_temp(index, dst) || default_val.as_ref().is_some_and(|d| val_is_temp(d, dst)),
         IrInstr::SplitDestruct { text, sep, .. } => val_is_temp(text, dst) || val_is_temp(sep, dst),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::emit_c;
+    use chant_core::compile_frontend;
+
+    #[test]
+    fn emits_branch_hints_attrs_and_pure_qualifiers() {
+        let src = r#"
+#[inline(always)]
+task pure_len_check(s: SLICE) -> NUMBER:
+    return count of [s]
+
+#[cold]
+#[inline(never)]
+task cold_log(msg: TEXT):
+    show [msg]
+
+a: TEXT = "hello"
+sl: SLICE = [a][0..3]
+n: NUMBER = call pure_len_check([sl])
+show "[n]"
+do cold_log("done")
+"#;
+        let checked = compile_frontend(src).expect("frontend");
+        let c_code = emit_c(&checked);
+        assert!(c_code.contains("CHANT_LIKELY(x)"));
+        assert!(c_code.contains("CHANT_UNLIKELY(x)"));
+        assert!(c_code.contains("CHANT_UNLIKELY(lo > s.len)"));
+        assert!(c_code.contains("CHANT_ALWAYS_INLINE"));
+        assert!(c_code.contains("CHANT_COLD CHANT_NOINLINE"), "c_code:\n{c_code}");
+        assert!(c_code.contains("const ChantSlice v_s"));
     }
 }
 
