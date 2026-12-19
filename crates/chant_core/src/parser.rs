@@ -761,6 +761,32 @@ impl<'a, 'src> Parser<'a, 'src> {
         } else {
             None
         };
+        if !is_const && declared_ty.is_none() && had_colon {
+            let saved_pos = self.pos;
+            let saved_diags = self.diags.len();
+            if let Some((ty, ty_span)) = self.parse_type_annotation() {
+                let is_valid_uninit_ty = match ty {
+                    TypeSpec::Known(_) => true,
+                    TypeSpec::Named(s) => s.chars().next().is_some_and(|c| c.is_ascii_uppercase()),
+                };
+                if is_valid_uninit_ty && (self.at(TokenKind::Newline) || self.at(TokenKind::Eof)) {
+                    let _ = self.expect_line_end("declaration");
+                    return Some(self.program.alloc_stmt(Stmt {
+                        kind: StmtKind::Decl {
+                            mutable,
+                            is_const: false,
+                            name,
+                            name_span: name_tok.span,
+                            declared_ty: Some((ty, ty_span)),
+                            value: None,
+                        },
+                        span: mut_tok.span.merge(ty_span),
+                    }));
+                }
+            }
+            self.pos = saved_pos;
+            self.diags.truncate(saved_diags);
+        }
         let value = self.parse_expr(true)?;
         let end_span = self.program.expr(value).span;
         if !self.expect_line_end(if is_const { "`const` declaration" } else { "mutable declaration" }) {
@@ -773,7 +799,7 @@ impl<'a, 'src> Parser<'a, 'src> {
                 name,
                 name_span: name_tok.span,
                 declared_ty,
-                value,
+                value: Some(value),
             },
             span: mut_tok.span.merge(end_span),
         }))
@@ -790,6 +816,32 @@ impl<'a, 'src> Parser<'a, 'src> {
             TokenKind::Colon => {
                 self.advance();
                 let declared_ty = self.try_parse_decl_type_eq();
+                if declared_ty.is_none() {
+                    let saved_pos = self.pos;
+                    let saved_diags = self.diags.len();
+                    if let Some((ty, ty_span)) = self.parse_type_annotation() {
+                        let is_valid_uninit_ty = match ty {
+                            TypeSpec::Known(_) => true,
+                            TypeSpec::Named(s) => s.chars().next().is_some_and(|c| c.is_ascii_uppercase()),
+                        };
+                        if is_valid_uninit_ty && (self.at(TokenKind::Newline) || self.at(TokenKind::Eof)) {
+                            let _ = self.expect_line_end("declaration");
+                            return Some(self.program.alloc_stmt(Stmt {
+                                kind: StmtKind::Decl {
+                                    mutable: false,
+                                    is_const: false,
+                                    name,
+                                    name_span: name_tok.span,
+                                    declared_ty: Some((ty, ty_span)),
+                                    value: None,
+                                },
+                                span: name_tok.span.merge(ty_span),
+                            }));
+                        }
+                    }
+                    self.pos = saved_pos;
+                    self.diags.truncate(saved_diags);
+                }
                 let value = self.parse_expr(true)?;
                 let end_span = self.program.expr(value).span;
                 if !self.expect_line_end("declaration") {
@@ -802,7 +854,7 @@ impl<'a, 'src> Parser<'a, 'src> {
                         name,
                         name_span: name_tok.span,
                         declared_ty,
-                        value,
+                        value: Some(value),
                     },
                     span: name_tok.span.merge(end_span),
                 }))
@@ -2185,10 +2237,11 @@ impl<'a, 'src> Parser<'a, 'src> {
 
     fn try_parse_decl_type_eq(&mut self) -> Option<(TypeSpec<'src>, Span)> {
         let is_type_kw = matches!(self.current().kind, TokenKind::NumberKw)
+            || (self.at(TokenKind::LParen) && self.peek(1).kind == TokenKind::RParen)
             || matches!(
                 self.current().kind,
                 TokenKind::Ident(s)
-                    if matches!(s, "TEXT" | "NUMBER" | "FLAG" | "LIST" | "MAP")
+                    if matches!(s, "TEXT" | "NUMBER" | "FLAG" | "LIST" | "MAP" | "SLICE" | "UNIT")
             )
             || (matches!(self.current().kind, TokenKind::Ident(_))
                 && self.peek(1).kind == TokenKind::Eq);
@@ -2211,6 +2264,15 @@ impl<'a, 'src> Parser<'a, 'src> {
     fn parse_type_annotation(&mut self) -> Option<(TypeSpec<'src>, Span)> {
         let tok = self.current();
         match tok.kind {
+            TokenKind::LParen if self.peek(1).kind == TokenKind::RParen => {
+                self.advance();
+                let close = self.advance();
+                Some((TypeSpec::Known(Type::Unit), tok.span.merge(close.span)))
+            }
+            TokenKind::Ident(s) if s.eq_ignore_ascii_case("UNIT") => {
+                self.advance();
+                Some((TypeSpec::Known(Type::Unit), tok.span))
+            }
             TokenKind::NumberKw => {
                 self.advance();
                 Some((TypeSpec::Known(Type::Number), tok.span))
@@ -2446,6 +2508,10 @@ impl<'a, 'src> Parser<'a, 'src> {
                 TokenKind::Ident("must_close") => {
                     self.advance();
                     attrs.must_close = true;
+                }
+                TokenKind::Ident("move_only") => {
+                    self.advance();
+                    attrs.move_only = true;
                 }
                 TokenKind::Ident("align") => {
                     self.advance();
@@ -3974,7 +4040,14 @@ impl<'a, 'src> Parser<'a, 'src> {
                 }))
             }
             TokenKind::LParen => {
-                self.advance();
+                let open_span = self.advance().span;
+                if self.at(TokenKind::RParen) {
+                    let close_span = self.advance().span;
+                    return Some(self.program.alloc_expr(Expr {
+                        kind: ExprKind::Unit,
+                        span: open_span.merge(close_span),
+                    }));
+                }
                 let inner = self.parse_expr(true)?;
                 if !self.at(TokenKind::RParen) {
                     let t = self.current();

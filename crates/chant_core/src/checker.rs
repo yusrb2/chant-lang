@@ -35,6 +35,23 @@ struct ExprEval {
     tainted: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InitState {
+    Uninit,
+    MaybeInit,
+    Init,
+}
+
+impl InitState {
+    fn join(self, other: Self) -> Self {
+        match (self, other) {
+            (InitState::Init, InitState::Init) => InitState::Init,
+            (InitState::Uninit, InitState::Uninit) => InitState::Uninit,
+            _ => InitState::MaybeInit,
+        }
+    }
+}
+
 struct TaskSig<'src> {
     name: &'src str,
     span: Span,
@@ -43,6 +60,7 @@ struct TaskSig<'src> {
     returns_tainted_from_body: bool,
     shell_sink_param_mask: u64,
     must_close: bool,
+    move_only: bool,
 }
 
 struct Checker<'src> {
@@ -55,6 +73,9 @@ struct Checker<'src> {
     sym_each_reads: Vec<usize>,
     last_unread_write: Vec<Option<Span>>,
     sym_must_close: Vec<Option<Span>>,
+    sym_move_only: Vec<bool>,
+    sym_moved: Vec<Option<Span>>,
+    sym_init: Vec<InitState>,
     read_lines_entries: Vec<(usize, Span)>,
     scopes: Vec<Vec<usize>>,
     tasks: Vec<TaskSig<'src>>,
@@ -70,6 +91,7 @@ struct Checker<'src> {
     current_task_tainted_return: bool,
     current_task_params: Vec<&'src str>,
     in_test_block: bool,
+    in_defer: bool,
     suppress_shadow_warnings: bool,
     outer_top_names: Vec<&'src str>,
 }
@@ -90,6 +112,9 @@ pub fn check<'src>(program: Program<'src>) -> Result<CheckedProgram<'src>, Vec<D
         sym_each_reads: Vec::with_capacity(sym_cap),
         last_unread_write: Vec::with_capacity(sym_cap),
         sym_must_close: Vec::with_capacity(sym_cap),
+        sym_move_only: Vec::with_capacity(sym_cap),
+        sym_moved: Vec::with_capacity(sym_cap),
+        sym_init: Vec::with_capacity(sym_cap),
         read_lines_entries: Vec::new(),
         scopes: vec![Vec::with_capacity(sym_cap)],
         tasks: Vec::new(),
@@ -105,6 +130,7 @@ pub fn check<'src>(program: Program<'src>) -> Result<CheckedProgram<'src>, Vec<D
         current_task_tainted_return: false,
         current_task_params: Vec::new(),
         in_test_block: false,
+        in_defer: false,
         suppress_shadow_warnings: false,
         outer_top_names: Vec::new(),
     };
@@ -160,7 +186,7 @@ pub fn check<'src>(program: Program<'src>) -> Result<CheckedProgram<'src>, Vec<D
             StmtKind::Decl {
                 mutable: false,
                 name,
-                value,
+                value: Some(value),
                 ..
             } if !seen_imperative_targets.contains(&name)
                 && expr_is_precheckable(&checker, value) =>
@@ -252,6 +278,7 @@ impl<'src> Checker<'src> {
         match expr.kind {
             ExprKind::Num { .. }
             | ExprKind::Bool(_)
+            | ExprKind::Unit
             | ExprKind::EnumVariant { .. }
             | ExprKind::EmbedAsset { .. }
             | ExprKind::Os
@@ -480,6 +507,7 @@ impl<'src> Checker<'src> {
                         returns_tainted_from_body: false,
                         shell_sink_param_mask: 0,
                         must_close: attrs.must_close,
+                        move_only: attrs.move_only || attrs.must_close,
                     });
                 }
             }
@@ -543,6 +571,9 @@ impl<'src> Checker<'src> {
         self.sym_each_reads.push(0);
         self.last_unread_write.push(if is_mut { Some(sym_span) } else { None });
         self.sym_must_close.push(None);
+        self.sym_move_only.push(false);
+        self.sym_moved.push(None);
+        self.sym_init.push(InitState::Init);
         if let Some(scope) = self.scopes.last_mut() {
             scope.push(idx);
         }
@@ -559,6 +590,50 @@ impl<'src> Checker<'src> {
     fn clear_unread_writes(&mut self) {
         for slot in &mut self.last_unread_write {
             *slot = None;
+        }
+    }
+
+    fn check_definite_init(&mut self, sym_idx: usize, use_span: Span) {
+        match self.sym_init.get(sym_idx).copied() {
+            Some(InitState::Uninit) => {
+                let name = self.symbols[sym_idx].name;
+                self.diags.push(Diagnostic::error(
+                    "E019",
+                    "Use of Uninitialized Variable",
+                    format!("Variable `{name}` is read before being initialized."),
+                    format!("Assign a value to `{name}` on all paths before reading `[{name}]`."),
+                    use_span,
+                ));
+            }
+            Some(InitState::MaybeInit) => {
+                let name = self.symbols[sym_idx].name;
+                self.diags.push(Diagnostic::error(
+                    "E019",
+                    "Use of Possibly Uninitialized Variable",
+                    format!("Variable `{name}` may be uninitialized along some control-flow path."),
+                    format!("Ensure `{name}` is assigned in every branch of `if`/`else` or `match` before reading `[{name}]`."),
+                    use_span,
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    fn check_not_moved(&mut self, sym_idx: usize, use_span: Span) {
+        if let Some(moved_span) = self.sym_moved.get(sym_idx).copied().flatten() {
+            let name = self.symbols[sym_idx].name;
+            self.diags.push(Diagnostic::error(
+                "E018",
+                "Use After Move",
+                format!(
+                    "Variable `{name}` was already moved on line {} and cannot be used again.",
+                    moved_span.line
+                ),
+                format!(
+                    "Pass a borrowed view instead or call `[{name}].clone()` explicitly before moving."
+                ),
+                use_span,
+            ));
         }
     }
 
@@ -932,75 +1007,138 @@ impl<'src> Checker<'src> {
                 declared_ty,
                 value,
             } => {
-                if is_const {
-                    self.check_const_expr(value);
-                    self.const_vars.insert(name);
-                }
-                let eval = self.check_expr(value);
-                if let Some(existing_idx) = self.lookup_in_current_scope(name) {
-                    let prev_line = self.symbols[existing_idx].span.line;
-                    self.diags.push(Diagnostic::error(
-                        "E008",
-                        "Duplicate Variable Declaration",
-                        format!(
-                            "Variable `{name}` was already declared in this scope on line {prev_line}."
-                        ),
-                        format!(
-                            "If you intended to update `{name}`, declare it with `mut` and assign using `{name} = ...`."
-                        ),
-                        name_span,
-                    ));
-                    return;
-                }
-                let resolved_declared_ty =
-                    declared_ty.and_then(|(spec, sp)| self.resolve_type_spec(spec, sp).map(|t| (t, sp)));
-                let final_ty = match (resolved_declared_ty, eval.ty) {
-                    (Some((ann_ty, _)), Some(val_ty)) => {
-                        if val_ty == Type::List(None) && matches!(ann_ty, Type::List(Some(_))) {
-                            self.expr_types[value.0 as usize] = ann_ty;
-                            Some(ann_ty)
-                        } else if ann_ty == Type::Slice && val_ty == Type::Text {
-                            Some(Type::Slice)
-                        } else if val_ty != ann_ty {
-                            let ann_str = self.fmt_ty(ann_ty);
-                            let val_str = self.fmt_ty(val_ty);
-                            self.diags.push(Diagnostic::error(
-                                "E001",
-                                "Type Annotation Mismatch",
-                                format!(
-                                    "Variable `{name}` is annotated as {ann_str}, but its initial value has type {val_str}."
-                                ),
-                                format!(
-                                    "Provide a {ann_str} expression or update the type annotation (Chant avoids implicit magic coercion)."
-                                ),
-                                self.program.expr(value).span,
-                            ));
-                            Some(ann_ty)
-                        } else {
-                            Some(ann_ty)
+                if let Some(val_id) = value {
+                    if is_const {
+                        self.check_const_expr(val_id);
+                        self.const_vars.insert(name);
+                    }
+                    let eval = self.check_expr(val_id);
+                    if let Some(existing_idx) = self.lookup_in_current_scope(name) {
+                        let prev_line = self.symbols[existing_idx].span.line;
+                        self.diags.push(Diagnostic::error(
+                            "E008",
+                            "Duplicate Variable Declaration",
+                            format!(
+                                "Variable `{name}` was already declared in this scope on line {prev_line}."
+                            ),
+                            format!(
+                                "If you intended to update `{name}`, declare it with `mut` and assign using `{name} = ...`."
+                            ),
+                            name_span,
+                        ));
+                        return;
+                    }
+                    let resolved_declared_ty =
+                        declared_ty.and_then(|(spec, sp)| self.resolve_type_spec(spec, sp).map(|t| (t, sp)));
+                    let final_ty = match (resolved_declared_ty, eval.ty) {
+                        (Some((ann_ty, _)), Some(val_ty)) => {
+                            if val_ty == Type::List(None) && matches!(ann_ty, Type::List(Some(_))) {
+                                self.expr_types[val_id.0 as usize] = ann_ty;
+                                Some(ann_ty)
+                            } else if ann_ty == Type::Slice && val_ty == Type::Text {
+                                Some(Type::Slice)
+                            } else if val_ty != ann_ty {
+                                let ann_str = self.fmt_ty(ann_ty);
+                                let val_str = self.fmt_ty(val_ty);
+                                self.diags.push(Diagnostic::error(
+                                    "E001",
+                                    "Type Annotation Mismatch",
+                                    format!(
+                                        "Variable `{name}` is annotated as {ann_str}, but its initial value has type {val_str}."
+                                    ),
+                                    format!(
+                                        "Provide a {ann_str} expression or update the type annotation (Chant avoids implicit magic coercion)."
+                                    ),
+                                    self.program.expr(val_id).span,
+                                ));
+                                Some(ann_ty)
+                            } else {
+                                Some(ann_ty)
+                            }
+                        }
+                        (Some((ann_ty, _)), None) => Some(ann_ty),
+                        (None, got) => got,
+                    };
+                    if let Some(ty) = final_ty {
+                        let sym_idx = self.declare(Symbol {
+                            name,
+                            ty,
+                            mutable,
+                            tainted: eval.tainted,
+                            scope: self.current_scope_label.clone(),
+                            span: name_span,
+                        });
+                        if !self.suppress_shadow_warnings {
+                            let (must_close_call, move_only_call) = match &self.program.expr(val_id).kind {
+                                ExprKind::Call { name: callee, .. } => {
+                                    if *callee == "clone" {
+                                        (false, true)
+                                    } else {
+                                        let mc = self.tasks.iter().any(|t| t.name == *callee && t.must_close);
+                                        let mo = self.tasks.iter().any(|t| t.name == *callee && t.move_only);
+                                        (mc, mo)
+                                    }
+                                }
+                                ExprKind::Var(src_name) => {
+                                    if let Some(src_idx) = self.lookup(src_name) {
+                                        if self.sym_move_only[src_idx] {
+                                            let src_mc = self.sym_must_close[src_idx];
+                                            self.sym_moved[src_idx] = Some(stmt.span);
+                                            self.sym_must_close[src_idx] = None;
+                                            (src_mc.is_some(), true)
+                                        } else {
+                                            (false, false)
+                                        }
+                                    } else {
+                                        (false, false)
+                                    }
+                                }
+                                _ => (false, false),
+                            };
+                            if must_close_call {
+                                self.sym_must_close[sym_idx] = Some(stmt.span);
+                            }
+                            if move_only_call {
+                                self.sym_move_only[sym_idx] = true;
+                            }
                         }
                     }
-                    (Some((ann_ty, _)), None) => Some(ann_ty),
-                    (None, got) => got,
-                };
-                if let Some(ty) = final_ty {
-                    let sym_idx = self.declare(Symbol {
-                        name,
-                        ty,
-                        mutable,
-                        tainted: eval.tainted,
-                        scope: self.current_scope_label.clone(),
-                        span: name_span,
-                    });
-                    if !self.suppress_shadow_warnings {
-                        let must_close_call = match &self.program.expr(value).kind {
-                            ExprKind::Call { name: callee, .. } => {
-                                self.tasks.iter().any(|t| t.name == *callee && t.must_close)
-                            }
-                            _ => false,
-                        };
-                        if must_close_call {
-                            self.sym_must_close[sym_idx] = Some(stmt.span);
+                } else {
+                    if is_const {
+                        self.diags.push(Diagnostic::error(
+                            "E016",
+                            "`const` Requires Initializer",
+                            format!("`const {name}` must have an initial value."),
+                            format!("Write `const {name}: <value>`."),
+                            name_span,
+                        ));
+                        return;
+                    }
+                    if let Some(existing_idx) = self.lookup_in_current_scope(name) {
+                        let prev_line = self.symbols[existing_idx].span.line;
+                        self.diags.push(Diagnostic::error(
+                            "E008",
+                            "Duplicate Variable Declaration",
+                            format!(
+                                "Variable `{name}` was already declared in this scope on line {prev_line}."
+                            ),
+                            "Use a unique variable name.",
+                            name_span,
+                        ));
+                        return;
+                    }
+                    if let Some((spec, sp)) = declared_ty {
+                        if let Some(ty) = self.resolve_type_spec(spec, sp) {
+                            let sym_idx = self.declare(Symbol {
+                                name,
+                                ty,
+                                mutable,
+                                tainted: false,
+                                scope: self.current_scope_label.clone(),
+                                span: name_span,
+                            });
+                            self.sym_init[sym_idx] = InitState::Uninit;
+                            self.last_unread_write[sym_idx] = None;
                         }
                     }
                 }
@@ -1025,7 +1163,9 @@ impl<'src> Checker<'src> {
                 };
 
                 let (sym_ty, sym_mut) = (self.symbols[sym_idx].ty, self.symbols[sym_idx].mutable);
-                if !sym_mut {
+                let is_definite_first_init =
+                    !sym_mut && op == AssignOp::Set && self.sym_init[sym_idx] == InitState::Uninit;
+                if !sym_mut && !is_definite_first_init {
                     let op_str = match op {
                         AssignOp::Set => "=",
                         AssignOp::AddAssign => "+=",
@@ -1044,8 +1184,11 @@ impl<'src> Checker<'src> {
                 }
                 self.sym_writes[sym_idx] += 1;
                 if matches!(op, AssignOp::Inc | AssignOp::AddAssign) {
+                    self.check_definite_init(sym_idx, name_span);
                     self.mark_sym_read(sym_idx);
                 } else {
+                    self.sym_init[sym_idx] = InitState::Init;
+                    self.sym_moved[sym_idx] = None;
                     if self.loop_depth == 0 && !self.suppress_shadow_warnings {
                         if let Some(prev_span) = self.last_unread_write[sym_idx] {
                             self.diags.push(Diagnostic::warning(
@@ -1229,18 +1372,48 @@ impl<'src> Checker<'src> {
                 }
 
                 if inline {
+                    let before_init = self.sym_init.clone();
                     self.check_block(&then_body, depth);
+                    let then_diverges = block_diverges(&self.program, &then_body, &self.enums);
+                    if !then_diverges {
+                        for idx in 0..before_init.len() {
+                            self.sym_init[idx] = before_init[idx].join(self.sym_init[idx]);
+                        }
+                    } else {
+                        self.sym_init.truncate(before_init.len());
+                    }
                 } else {
                     let next_depth = depth + 1;
                     self.check_depth(next_depth, stmt.span, "Indentation");
+                    let before_init = self.sym_init.clone();
                     self.push_scope();
                     self.check_block(&then_body, next_depth);
                     self.pop_scope();
+                    let then_diverges = block_diverges(&self.program, &then_body, &self.enums);
+                    let then_init = self.sym_init[..before_init.len()].to_vec();
 
-                    if let Some(else_stmts) = else_body {
+                    self.sym_init.truncate(before_init.len());
+                    self.sym_init.copy_from_slice(&before_init);
+
+                    let (else_diverges, else_init) = if let Some(else_stmts) = else_body {
                         self.push_scope();
                         self.check_block(&else_stmts, next_depth);
                         self.pop_scope();
+                        let div = block_diverges(&self.program, &else_stmts, &self.enums);
+                        let init = self.sym_init[..before_init.len()].to_vec();
+                        (div, init)
+                    } else {
+                        (false, before_init.clone())
+                    };
+
+                    self.sym_init.truncate(before_init.len());
+                    for idx in 0..before_init.len() {
+                        self.sym_init[idx] = match (then_diverges, else_diverges) {
+                            (true, true) => InitState::Init,
+                            (true, false) => else_init[idx],
+                            (false, true) => then_init[idx],
+                            (false, false) => then_init[idx].join(else_init[idx]),
+                        };
                     }
                 }
             }
@@ -1838,6 +2011,9 @@ impl<'src> Checker<'src> {
                         self.sym_each_reads.truncate(sym_snap);
                         self.last_unread_write.truncate(sym_snap);
                         self.sym_must_close.truncate(sym_snap);
+                        self.sym_move_only.truncate(sym_snap);
+                        self.sym_moved.truncate(sym_snap);
+                        self.sym_init.truncate(sym_snap);
                     }
                 }
 
@@ -1879,6 +2055,8 @@ impl<'src> Checker<'src> {
                         let variant_count = self.enums[enum_id as usize].variants.len();
                         let mut seen = vec![false; variant_count];
                         let mut seen_wildcard = false;
+                        let before_init = self.sym_init.clone();
+                        let mut arm_inits: Vec<Vec<InitState>> = Vec::new();
 
                         for arm in arms {
                             if seen_wildcard {
@@ -1954,9 +2132,34 @@ impl<'src> Checker<'src> {
                                     ));
                                 }
                             }
+                            self.sym_init.truncate(before_init.len());
+                            self.sym_init.copy_from_slice(&before_init);
+                            self.clear_unread_writes();
                             self.push_scope();
                             self.check_block(&arm.body, next_depth);
                             self.pop_scope();
+                            if !block_diverges(&self.program, &arm.body, &self.enums) {
+                                arm_inits.push(self.sym_init[..before_init.len()].to_vec());
+                            }
+                        }
+
+                        self.sym_init.truncate(before_init.len());
+                        let is_exhaustive = seen_wildcard || seen.iter().all(|&s| s);
+                        if !is_exhaustive {
+                            arm_inits.push(before_init.clone());
+                        }
+                        if arm_inits.is_empty() {
+                            for idx in 0..before_init.len() {
+                                self.sym_init[idx] = InitState::Init;
+                            }
+                        } else {
+                            for idx in 0..before_init.len() {
+                                let mut acc = arm_inits[0][idx];
+                                for a in &arm_inits[1..] {
+                                    acc = acc.join(a[idx]);
+                                }
+                                self.sym_init[idx] = acc;
+                            }
                         }
 
                         if !seen_wildcard {
@@ -2329,7 +2532,10 @@ impl<'src> Checker<'src> {
             }
 
             StmtKind::Defer { body } => {
+                let prev_defer = self.in_defer;
+                self.in_defer = true;
                 self.check_block(&body, depth);
+                self.in_defer = prev_defer;
             }
 
             StmtKind::Import { path_span, .. } => {
@@ -2793,6 +2999,10 @@ impl<'src> Checker<'src> {
     fn check_expr(&mut self, expr_id: ExprId) -> ExprEval {
         let expr = self.program.expr(expr_id).clone();
         let eval = match expr.kind {
+            ExprKind::Unit => ExprEval {
+                ty: Some(Type::Unit),
+                tainted: false,
+            },
             ExprKind::EmbedAsset {
                 path,
                 is_str,
@@ -2878,6 +3088,8 @@ impl<'src> Checker<'src> {
                 for part in parts {
                     if let InterpPart::Var(name, _) = part {
                         if let Some(sym_idx) = self.lookup(name) {
+                            self.check_definite_init(sym_idx, expr.span);
+                            self.check_not_moved(sym_idx, expr.span);
                             self.mark_sym_read(sym_idx);
                             tainted |= self.symbols[sym_idx].tainted;
                         } else if name == "args" {
@@ -3311,6 +3523,8 @@ impl<'src> Checker<'src> {
             }
             ExprKind::Var(name) => {
                 if let Some(sym_idx) = self.lookup(name) {
+                    self.check_definite_init(sym_idx, expr.span);
+                    self.check_not_moved(sym_idx, expr.span);
                     self.mark_sym_read(sym_idx);
                     let sym = &self.symbols[sym_idx];
                     ExprEval {
@@ -3555,6 +3769,24 @@ impl<'src> Checker<'src> {
                                             | (Type::Text, Type::Slice)
                                     );
                                 if same_or_empty_list {
+                                    if lt == Type::Number && rt == Type::Number && !self.suppress_shadow_warnings {
+                                        let is_exact_int_lit = |eid: ExprId| matches!(
+                                            self.program.expr(eid).kind,
+                                            ExprKind::Num { value, .. }
+                                                if value.is_finite()
+                                                    && value.fract() == 0.0
+                                                    && value.abs() <= 9_007_199_254_740_992.0
+                                        );
+                                        if !(is_exact_int_lit(lhs) || is_exact_int_lit(rhs)) {
+                                            self.diags.push(Diagnostic::warning(
+                                                "W014",
+                                                "Direct Float Equality Comparison",
+                                                "Direct `==` / `!=` comparison on `NUMBER` (IEEE-754 double) can fail due to rounding precision.",
+                                                "Use a tolerance check like `([a] - [b]) < 0.000001 and ([b] - [a]) < 0.000001` for floating-point values.",
+                                                expr.span,
+                                            ));
+                                        }
+                                    }
                                     Some(Type::Flag)
                                 } else {
                                     let lt_str = self.fmt_ty(lt);
@@ -3694,11 +3926,43 @@ impl<'src> Checker<'src> {
             ));
         }
 
+        if name == "clone" {
+            if arg_evals.len() != 1 {
+                self.diags.push(Diagnostic::error(
+                    "E001",
+                    "Wrong Argument Count",
+                    format!("`clone` expects 1 argument, got {}.", arg_evals.len()),
+                    "Call `x.clone()` or `clone(x)` with 1 argument.",
+                    name_span,
+                ));
+                return ExprEval {
+                    ty: None,
+                    tainted: any_tainted,
+                };
+            }
+            return arg_evals.into_iter().next().unwrap().1;
+        }
+
         if is_handle_closer_name(name) {
             for &arg_id in args {
                 if let ExprKind::Var(vname) = self.program.expr(arg_id).kind {
                     if let Some(sym_idx) = self.lookup(vname) {
                         self.sym_must_close[sym_idx] = None;
+                        if !self.in_defer {
+                            self.sym_moved[sym_idx] = Some(self.program.expr(arg_id).span);
+                        }
+                    }
+                }
+            }
+        } else if !self.suppress_shadow_warnings && !self.in_defer {
+            for &arg_id in args {
+                let arg_span = self.program.expr(arg_id).span;
+                if let ExprKind::Var(vname) = self.program.expr(arg_id).kind {
+                    if let Some(sym_idx) = self.lookup(vname) {
+                        if self.sym_move_only[sym_idx] {
+                            self.sym_moved[sym_idx] = Some(arg_span);
+                            self.sym_must_close[sym_idx] = None;
+                        }
                     }
                 }
             }
@@ -3712,6 +3976,7 @@ impl<'src> Checker<'src> {
                 | "checked_add"
                 | "checked_sub"
                 | "checked_mul"
+                | "checked_div"
         ) {
             if !expect_value {
                 self.diags.push(Diagnostic::error(
@@ -3956,7 +4221,8 @@ fn ast_block_is_pure<'src>(
     visiting: &mut std::collections::HashSet<&'src str>,
 ) -> bool {
     stmts.iter().all(|&id| match &program.stmt(id).kind {
-        StmtKind::Decl { value, .. } => ast_expr_is_pure(program, *value, visiting),
+        StmtKind::Decl { value, .. } => value
+            .is_none_or(|v| ast_expr_is_pure(program, v, visiting)),
         StmtKind::Assign { value, .. } => value
             .is_none_or(|v| ast_expr_is_pure(program, v, visiting)),
         StmtKind::Return { value } => value
@@ -4068,6 +4334,7 @@ fn ast_expr_is_pure<'src>(
         | ExprKind::FilesIn(_)
         | ExprKind::Exists(_)
         | ExprKind::NotExists(_) => false,
+        ExprKind::Unit => true,
     }
 }
 
@@ -4246,6 +4513,7 @@ fn expr_is_precheckable<'src>(checker: &Checker<'src>, id: ExprId) -> bool {
         }
         ExprKind::Num { .. }
         | ExprKind::Bool(_)
+        | ExprKind::Unit
         | ExprKind::MapInit(_)
         | ExprKind::EnumVariant { .. } => true,
     }
@@ -4451,7 +4719,7 @@ fn stmt_contains_call<'src>(program: &Program<'src>, sid: StmtId, target: &'src 
             *name == target || args.iter().any(|&a| expr_contains_call(program, a, target))
         }
         StmtKind::Do { name, .. } => *name == target,
-        StmtKind::Decl { value, .. } => expr_contains_call(program, *value, target),
+        StmtKind::Decl { value: Some(v), .. } => expr_contains_call(program, *v, target),
         StmtKind::Assign { value: Some(v), .. } => expr_contains_call(program, *v, target),
         _ => false,
     }

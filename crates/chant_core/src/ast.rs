@@ -38,7 +38,12 @@ impl ElemType {
             Type::Text => Some(ElemType::Text),
             Type::Number => Some(ElemType::Number),
             Type::Flag => Some(ElemType::Flag),
-            Type::List(_) | Type::MapText | Type::MapNumber | Type::Enum(_) | Type::Slice => None,
+            Type::List(_)
+            | Type::MapText
+            | Type::MapNumber
+            | Type::Enum(_)
+            | Type::Slice
+            | Type::Unit => None,
         }
     }
 }
@@ -72,6 +77,7 @@ pub enum Type {
     MapNumber,
     Enum(u16),
     Slice,
+    Unit,
 }
 
 /// Source-level type annotation before enum name resolution.
@@ -109,7 +115,14 @@ impl Type {
             Type::MapText | Type::MapNumber => "[MAP]",
             Type::Enum(_) => "[ENUM]",
             Type::Slice => "[SLICE]",
+            Type::Unit => "[UNIT]",
         }
+    }
+
+    /// Returns `true` for zero-sized types (`()` / `Unit`) that occupy 0 bytes at runtime.
+    #[inline]
+    pub const fn is_zst(self) -> bool {
+        matches!(self, Type::Unit)
     }
 
     /// Formats a resolved type, substituting the enum's source name when known.
@@ -138,6 +151,7 @@ impl fmt::Display for Type {
             Type::MapNumber => f.write_str("MAP<TEXT, NUMBER>"),
             Type::Enum(_) => f.write_str("ENUM"),
             Type::Slice => f.write_str("SLICE"),
+            Type::Unit => f.write_str("()"),
         }
     }
 }
@@ -267,6 +281,7 @@ pub enum ExprKind<'src> {
         raw: &'src str,
     },
     Bool(bool),
+    Unit,
     List(Vec<ExprId>),
     MapInit(MapValType),
     Var(&'src str),
@@ -346,6 +361,7 @@ pub struct TaskAttrs {
     pub inline: InlineAttr,
     pub cold: bool,
     pub must_close: bool,
+    pub move_only: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -559,7 +575,7 @@ pub enum StmtKind<'src> {
         name: &'src str,
         name_span: Span,
         declared_ty: Option<(TypeSpec<'src>, Span)>,
-        value: ExprId,
+        value: Option<ExprId>,
     },
     Assign {
         name: &'src str,
@@ -854,4 +870,9 @@ pub fn split_shell_free_literal(cmd: &str) -> Option<Vec<&str>> {
         return None;
     }
     Some(parts)
+}
+
+/// Filters out zero-sized fields (`size == 0`) from a non-`#[repr(C)]` struct layout.
+pub fn eliminate_zst_fields<'a>(fields: &[StructFieldLayout<'a>]) -> Vec<StructFieldLayout<'a>> {
+    fields.iter().cloned().filter(|f| f.size > 0).collect()
 }

@@ -1130,6 +1130,10 @@ fn analyze_block_usage(
                             BinOp::Contains => u.uses_contains = true,
                             BinOp::StartsWith => u.uses_starts_with = true,
                             BinOp::EndsWith => u.uses_ends_with = true,
+                            BinOp::Div | BinOp::Mod => {
+                                u.uses_int_math = true;
+                                u.uses_stop = true;
+                            }
                             BinOp::Matches => {
                                 u.uses_regex = true;
                                 if !matches!(rhs, IrValue::ConstText(_)) {
@@ -1171,6 +1175,7 @@ fn analyze_block_usage(
                                 | "checked_add"
                                 | "checked_sub"
                                 | "checked_mul"
+                                | "checked_div"
                         ) {
                             u.uses_int_math = true;
                             u.uses_stop = true;
@@ -2164,6 +2169,8 @@ struct CEmitter {
     active_defers: Vec<Vec<IrInstr>>,
     switch_depth: usize,
     current_test_name: Option<String>,
+    task_param_zst: HashMap<String, Vec<bool>>,
+    current_tail_task: Option<(String, Vec<(String, Type)>)>,
 }
 
 fn collect_vars_in_val(val: &IrValue, out: &mut HashSet<String>) {
@@ -2632,6 +2639,12 @@ fn emit_c_internal(ir: &IrProgram, test_mode: bool) -> String {
         regex_patterns,
         regex_indices,
         interned_strs,
+        task_param_zst: ir
+            .tasks
+            .iter()
+            .map(|t| (t.name.clone(), t.params.iter().map(|(_, ty)| ty.is_zst()).collect()))
+            .collect(),
+        current_tail_task: None,
         out: String::with_capacity(2048),
         declared_vars: vec![HashMap::new()],
         dyn_text_vars: HashSet::new(),
@@ -2681,7 +2694,15 @@ fn emit_c_internal(ir: &IrProgram, test_mode: bool) -> String {
             if !emitter.usage.used_enums.contains(&(eid as u16)) {
                 continue;
             }
-            let _ = writeln!(emitter.out, "typedef enum {{");
+            let tag_ty = if def.variants.len() <= 256 {
+                "uint8_t"
+            } else if def.variants.len() <= 65536 {
+                "uint16_t"
+            } else {
+                "uint32_t"
+            };
+            let _ = writeln!(emitter.out, "typedef {tag_ty} chant_enum_{};", def.name);
+            let _ = writeln!(emitter.out, "enum {{");
             for (vid, vname) in def.variants.iter().enumerate() {
                 let comma = if vid + 1 < def.variants.len() { "," } else { "" };
                 let _ = writeln!(
@@ -2690,7 +2711,7 @@ fn emit_c_internal(ir: &IrProgram, test_mode: bool) -> String {
                     def.name
                 );
             }
-            let _ = writeln!(emitter.out, "}} chant_enum_{};", def.name);
+            let _ = writeln!(emitter.out, "}};");
             if emitter.usage.used_enum_names.contains(&(eid as u16)) {
                 let lits: Vec<String> = def
                     .variants
@@ -2753,6 +2774,7 @@ fn emit_c_internal(ir: &IrProgram, test_mode: bool) -> String {
                     "CHANT_UNUSED static ChantSlice {c_name} = {{ \"\", 0u }};"
                 );
             }
+            Type::Unit => {}
         }
     }
     if !shared_globals.is_empty() {
@@ -2853,6 +2875,12 @@ impl CEmitter {
         let attr_kw = c_task_attr_prefix(task);
         let _ = writeln!(self.out, "CHANT_UNUSED static {attr_kw}{sig} {{");
         self.push_scope();
+        let can_tail = !block_has_defer(&task.body) && block_has_self_tail_call(&task.body, &task.name);
+        self.current_tail_task = if can_tail {
+            Some((task.name.clone(), task.params.clone()))
+        } else {
+            None
+        };
         for (p_name, p_ty) in &task.params {
             let c_name = self.declare_c_var(p_name, *p_ty);
             if let Some(imm) = self.immutable_vars.last_mut() {
@@ -2861,10 +2889,17 @@ impl CEmitter {
             if *p_ty == Type::Text {
                 self.dyn_text_vars.insert(c_name.clone());
             }
+            if !p_ty.is_zst() {
+                self.indent(1);
+                let _ = writeln!(self.out, "(void){c_name};");
+            }
+        }
+        if can_tail {
             self.indent(1);
-            let _ = writeln!(self.out, "(void){c_name};");
+            self.out.push_str("__chant_tail_start:;\n");
         }
         self.emit_block(&task.body, 1);
+        self.current_tail_task = None;
         if !matches!(task.body.last(), Some(IrInstr::Return { .. })) {
             self.emit_defers(1);
         }
@@ -2888,6 +2923,7 @@ impl CEmitter {
                         );
                     }
                     Type::Slice => self.out.push_str("return (ChantSlice){ \"\", 0u };\n"),
+                    Type::Unit => self.out.push_str("return;\n"),
                 }
             }
         }
@@ -3179,7 +3215,7 @@ impl CEmitter {
             self.out.push_str("#include <stdarg.h>\n");
         }
         self.out
-            .push_str("#include <stdbool.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n");
+            .push_str("#include <stdbool.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n");
         if self.usage.uses_exec || self.usage.uses_capture_exec {
             self.out.push_str("#include <sys/wait.h>\n");
         }
@@ -3823,7 +3859,41 @@ static void chant_flag_list_add(ChantFlagList l, bool v) {
 
         if self.usage.uses_int_math {
             self.out.push_str(
-                r#"CHANT_UNUSED static inline double chant_wrapping_add(double a, double b) {
+                r#"CHANT_UNUSED static inline double chant_div_guard(double a, double b, const char *file, int line) {
+#if !defined(CHANT_FAST_MATH) || defined(CHANT_CHECKED_MATH)
+    if (CHANT_UNLIKELY(b == 0.0)) {
+        fprintf(stderr, "panic: division by zero at %s:%d\n", file, line);
+        exit(1);
+    }
+#endif
+    return a / b;
+}
+CHANT_UNUSED static inline double chant_mod_guard(double a, double b, const char *file, int line) {
+#if !defined(CHANT_FAST_MATH) || defined(CHANT_CHECKED_MATH)
+    long long li = (long long)a;
+    long long ri = (long long)b;
+    if (CHANT_UNLIKELY(ri == 0)) {
+        fprintf(stderr, "panic: division by zero at %s:%d\n", file, line);
+        exit(1);
+    }
+    if (CHANT_UNLIKELY(li == INT64_MIN && ri == -1)) {
+        return 0.0;
+    }
+    return (double)(li % ri);
+#else
+    return (double)((long long)a % (long long)b);
+#endif
+}
+CHANT_UNUSED static inline double chant_checked_div(double a, double b) {
+#if !defined(CHANT_FAST_MATH) || defined(CHANT_CHECKED_MATH)
+    if (CHANT_UNLIKELY(b == 0.0)) {
+        fprintf(stderr, "Error: Division by zero in checked_div\n");
+        exit(1);
+    }
+#endif
+    return a / b;
+}
+CHANT_UNUSED static inline double chant_wrapping_add(double a, double b) {
     return (double)((long long)((uint64_t)(long long)(a) + (uint64_t)(long long)(b)));
 }
 CHANT_UNUSED static inline double chant_wrapping_sub(double a, double b) {
@@ -5506,6 +5576,35 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
         }
     }
 
+    fn emit_tail_call(&mut self, params: &[(String, Type)], args: &[IrValue], level: usize) {
+        self.indent(level);
+        self.out.push_str("{\n");
+        let mut updates = Vec::new();
+        for (idx, ((pname, pty), arg)) in params.iter().zip(args.iter()).enumerate() {
+            if pty.is_zst() {
+                continue;
+            }
+            let c_ty = c_value_type(*pty, &self.enums);
+            let arg_c = if *pty == Type::Slice {
+                self.val_as_slice_expr(arg)
+            } else {
+                self.val_to_c(arg)
+            };
+            self.indent(level + 1);
+            let _ = writeln!(self.out, "{c_ty} __tail_arg_{idx} = {arg_c};");
+            let c_param = self.lookup_c_var(pname);
+            updates.push((c_param, idx));
+        }
+        for (c_param, idx) in updates {
+            self.indent(level + 1);
+            let _ = writeln!(self.out, "{c_param} = __tail_arg_{idx};");
+        }
+        self.indent(level + 1);
+        self.out.push_str("goto __chant_tail_start;\n");
+        self.indent(level);
+        self.out.push_str("}\n");
+    }
+
     fn emit_block(&mut self, instrs: &[IrInstr], level: usize) {
         let mut i = 0usize;
         while i < instrs.len() {
@@ -5539,10 +5638,32 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
                     run_end += 1;
                 }
                 let consumer = instrs.get(run_end);
+                let mut consumed_tail = false;
                 for k in i..run_end {
                     let IrInstr::AssignTemp { dst, ty, op } = &instrs[k] else {
                         unreachable!();
                     };
+                    if k + 1 == run_end
+                        && self.active_defers.is_empty()
+                        && self.active_stream_cleanups.is_empty()
+                        && self.active_loop_marks.is_empty()
+                    {
+                        if let (
+                            Some(IrInstr::Return {
+                                val: Some(IrValue::Temp(ret_dst)),
+                                ..
+                            }),
+                            IrOp::Call { name, args },
+                            Some((cur_name, cur_params)),
+                        ) = (consumer, op, self.current_tail_task.clone())
+                        {
+                            if ret_dst == dst && name == &cur_name && args.len() == cur_params.len() {
+                                self.emit_tail_call(&cur_params, args, level);
+                                consumed_tail = true;
+                                break;
+                            }
+                        }
+                    }
                     self.temp_types.insert(*dst, *ty);
                     let can_inline = *ty == Type::Flag
                         && self.temp_total_uses.get(dst) == Some(&1)
@@ -5559,7 +5680,9 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
                         self.emit_assign_temp(*dst, *ty, op, level);
                     }
                 }
-                if let Some(next_instr) = consumer {
+                if consumed_tail {
+                    i = run_end + 1;
+                } else if let Some(next_instr) = consumer {
                     self.emit_instr(next_instr, level);
                     i = run_end + 1;
                 } else {
@@ -5670,6 +5793,7 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
                                 "CHANT_UNUSED ChantSlice {c_name} = {slice_c};"
                             );
                         }
+                        Type::Unit => {}
                     }
                 }
             }
@@ -5901,6 +6025,9 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
                             self.out,
                             "{{ ChantSlice _sv = {s_c}; if (_sv.len > 0) fwrite(_sv.ptr, 1, _sv.len, stdout); putchar('\\n'); }}"
                         );
+                    }
+                    Type::Unit => {
+                        self.out.push_str("puts(\"()\");\n");
                     }
                 }
             }
@@ -6390,7 +6517,18 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
             }
 
             IrInstr::CallTask { name, args } => {
-                let args_c: Vec<String> = args.iter().map(|a| self.val_to_c(a)).collect();
+                let zst_mask = self.task_param_zst.get(name).cloned();
+                let args_c: Vec<String> = args
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| {
+                        !zst_mask
+                            .as_ref()
+                            .and_then(|m| m.get(*i).copied())
+                            .unwrap_or(false)
+                    })
+                    .map(|(_, a)| self.val_to_c(a))
+                    .collect();
                 self.indent(level);
                 let _ = writeln!(self.out, "chant_task_{name}({});", args_c.join(", "));
             }
@@ -7354,6 +7492,7 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
                     "CHANT_UNUSED ChantSlice {c_name} = {{ \"\", 0u }};"
                 );
             }
+            Type::Unit => {}
         }
         c_name
     }
@@ -7465,6 +7604,22 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
             }
         }
 
+        if ty == Type::Unit {
+            if matches!(op, IrOp::Call { .. }) {
+                let expr_c = self.render_simple_op_c(op);
+                self.indent(level);
+                let _ = writeln!(self.out, "{expr_c};");
+            }
+            return;
+        }
+        if ty == Type::Unit {
+            if matches!(op, IrOp::Call { .. }) {
+                let expr_c = self.render_simple_op_c(op);
+                self.indent(level);
+                let _ = writeln!(self.out, "{expr_c};");
+            }
+            return;
+        }
         let expr_c = self.render_simple_op_c(op);
 
         let c_ty = match ty {
@@ -7483,6 +7638,7 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
                 self.slice_temps.insert(dst);
                 Cow::Borrowed("ChantSlice ")
             }
+            Type::Unit => Cow::Borrowed("void "),
         };
         self.indent(level);
         let _ = writeln!(self.out, "CHANT_UNUSED {c_ty}_t{dst} = {expr_c};");
@@ -7575,9 +7731,15 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
             }
             IrOp::Call { name, args } => {
                 let param_tys = self.task_param_types.get(name.as_str());
+                let zst_mask = self.task_param_zst.get(name.as_str());
                 let args_c: Vec<String> = args
                     .iter()
                     .enumerate()
+                    .filter(|(i, _)| {
+                        !zst_mask
+                            .and_then(|m| m.get(*i).copied())
+                            .unwrap_or(false)
+                    })
                     .map(|(i, a)| {
                         if param_tys.and_then(|v| v.get(i).copied()) == Some(Type::Slice) {
                             self.val_as_slice_expr(a)
@@ -7594,6 +7756,7 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
                         | "checked_add"
                         | "checked_sub"
                         | "checked_mul"
+                        | "checked_div"
                 ) {
                     format!("chant_{name}({})", args_c.join(", "))
                 } else {
@@ -7854,8 +8017,8 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
                     BinOp::Add => format!("({l_c} + {r_c})"),
                     BinOp::Sub => format!("({l_c} - {r_c})"),
                     BinOp::Mul => format!("({l_c} * {r_c})"),
-                    BinOp::Div => format!("({l_c} / {r_c})"),
-                    BinOp::Mod => format!("((double)((long long){l_c} % (long long){r_c}))"),
+                    BinOp::Div => format!("chant_div_guard({l_c}, {r_c}, __FILE__, __LINE__)"),
+                    BinOp::Mod => format!("chant_mod_guard({l_c}, {r_c}, __FILE__, __LINE__)"),
                     BinOp::Eq | BinOp::Is => format!("({l_c} == {r_c})"),
                     BinOp::Ne => format!("({l_c} != {r_c})"),
                     BinOp::Lt => format!("({l_c} < {r_c})"),
@@ -7927,7 +8090,7 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
                                         let ename = &self.enums[*eid as usize].name;
                                         args.push(format!("chant_enum_names_{ename}[(size_t)({val_c})]"));
                                     }
-                                    Type::Text | Type::Number | Type::Slice => unreachable!(),
+                                    Type::Text | Type::Number | Type::Slice | Type::Unit => unreachable!(),
                                 }
                             }
                         }
@@ -8414,6 +8577,7 @@ fn c_value_type(ty: Type, enums: &[EnumDef]) -> Cow<'static, str> {
         Type::MapNumber => Cow::Borrowed("ChantNumMap"),
         Type::Enum(eid) => Cow::Owned(format!("chant_enum_{}", enums[eid as usize].name)),
         Type::Slice => Cow::Borrowed("ChantSlice"),
+        Type::Unit => Cow::Borrowed("void"),
     }
 }
 
@@ -8662,10 +8826,11 @@ fn c_task_signature(task: &IrTask, enums: &[EnumDef]) -> String {
         .filter(|(_, ty)| *ty == Type::Slice)
         .count();
     let can_restrict_text = task.is_pure && text_param_count == 1 && slice_param_count == 0;
-    let params = if task.params.is_empty() {
+    let non_zst_params: Vec<_> = task.params.iter().filter(|(_, ty)| !ty.is_zst()).collect();
+    let params = if non_zst_params.is_empty() {
         "void".to_string()
     } else {
-        task.params
+        non_zst_params
             .iter()
             .map(|(n, ty)| {
                 if task.is_pure && *ty == Type::Slice {
@@ -8907,6 +9072,42 @@ show "[res]"
             "expected folded pure_mul(6, 7) == 42 in C output:\n{c_code}"
         );
     }
+
+    #[test]
+    fn emits_zst_elimination_uint8_enum_switch_and_tail_call_goto() {
+        let src = r#"
+enum Color:
+    Red
+    Green
+    Blue
+
+task sum_tail(n: NUMBER, acc: NUMBER, u: ()) -> NUMBER:
+    if [n] <= 0:
+        return [acc]
+    return call sum_tail([n] - 1, [acc] + [n], [u])
+
+c: Color = Color.Green
+match [c]:
+    Color.Red -> show "r"
+    Color.Green -> show "g"
+    Color.Blue -> show "b"
+
+u: () = ()
+mut n_in: NUMBER = 10
+total: NUMBER = call sum_tail([n_in], 0, [u])
+show "[total]"
+"#;
+        let checked = compile_frontend(src).expect("frontend");
+        let c_code = emit_c(&checked);
+        assert!(c_code.contains("typedef uint8_t chant_enum_Color;"), "c_code:\n{c_code}");
+        assert!(c_code.contains("switch ("), "c_code:\n{c_code}");
+        assert!(c_code.contains("__chant_tail_start:;"), "c_code:\n{c_code}");
+        assert!(c_code.contains("goto __chant_tail_start;"), "c_code:\n{c_code}");
+        assert!(
+            c_code.contains("chant_task_sum_tail(double v_n, double v_acc)"),
+            "ZST parameter `u: ()` should be eliminated from C signature:\n{c_code}"
+        );
+    }
 }
 
 fn temp_used_in_run_or_consumer(
@@ -8918,4 +9119,80 @@ fn temp_used_in_run_or_consumer(
         .iter()
         .any(|ins| instr_uses_temp_immediately(ins, dst))
         || consumer.is_some_and(|ins| instr_uses_temp_immediately(ins, dst))
+}
+
+fn block_has_defer(instrs: &[IrInstr]) -> bool {
+    for instr in instrs {
+        match instr {
+            IrInstr::Defer(_) => return true,
+            IrInstr::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                if block_has_defer(then_body) || block_has_defer(else_body) {
+                    return true;
+                }
+            }
+            IrInstr::Match { arms, .. } => {
+                if arms.iter().any(|a| block_has_defer(&a.body)) {
+                    return true;
+                }
+            }
+            IrInstr::Each { body, .. }
+            | IrInstr::EachMap { body, .. }
+            | IrInstr::EachSlice { body, .. }
+            | IrInstr::EachFileLine { body, .. }
+            | IrInstr::Repeat { body, .. } => {
+                if block_has_defer(body) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn block_has_self_tail_call(instrs: &[IrInstr], task_name: &str) -> bool {
+    for (idx, instr) in instrs.iter().enumerate() {
+        match instr {
+            IrInstr::AssignTemp {
+                dst,
+                op: IrOp::Call { name, .. },
+                ..
+            } if name == task_name => {
+                if matches!(
+                    instrs.get(idx + 1),
+                    Some(IrInstr::Return {
+                        val: Some(IrValue::Temp(r)),
+                        ..
+                    }) if r == dst
+                ) {
+                    return true;
+                }
+            }
+            IrInstr::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                if block_has_self_tail_call(then_body, task_name)
+                    || block_has_self_tail_call(else_body, task_name)
+                {
+                    return true;
+                }
+            }
+            IrInstr::Match { arms, .. } => {
+                if arms
+                    .iter()
+                    .any(|a| block_has_self_tail_call(&a.body, task_name))
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }

@@ -378,6 +378,7 @@ fn rebase_expr<'src>(expr: &Expr<'src>, expr_offset: u32, dir_idx: u32) -> Expr<
                 .collect(),
         },
         ExprKind::Num { value, raw } => ExprKind::Num { value: *value, raw },
+        ExprKind::Unit => ExprKind::Unit,
         ExprKind::Bool(b) => ExprKind::Bool(*b),
         ExprKind::List(items) => ExprKind::List(items.iter().copied().map(reb).collect()),
         ExprKind::MapInit(m) => ExprKind::MapInit(*m),
@@ -503,7 +504,7 @@ fn rebase_stmt<'src>(stmt: &Stmt<'src>, expr_offset: u32, stmt_offset: u32) -> S
             name,
             name_span: *name_span,
             declared_ty: *declared_ty,
-            value: re(*value),
+            value: value.map(&re),
         },
         StmtKind::Assign {
             name,

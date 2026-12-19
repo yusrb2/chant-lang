@@ -56,6 +56,15 @@
      - `[W011]` Unbounded Self-Recursion: warns when a `task` calls itself unconditionally before any `if`/`match`/`let ... else`/`return` base case.
      - `[W012]` Stack Frame Budget Guard: `checker::analyze_stack_frame_budget` warns when static local frame allocation exceeds 65,536 bytes (64 KiB).
 
+10. **Zero-Overhead Codegen, Move Semantics, Definite Assignment & Numeric Guards**
+    - **Zero-Sized Types (ZST) Elimination:** `Type::Unit` (`()`) occupies 0 bytes in generated C (`void` returns, no stack locals, ZST parameters stripped from C task signatures/call sites), and `ast::eliminate_zst_fields` filters 0-byte fields from non-`#[repr(C)]` struct layouts.
+    - **Auto-Shrink Enum Tags:** Non-`#[repr(C)]` enums emit `typedef uint8_t chant_enum_<Name>;` for `<= 256` variants, `uint16_t` for `<= 65536`, and `uint32_t` otherwise.
+    - **Move-by-Default Ownership (`#[move_only]` / `#[must_close]`, `[E018]`):** Values returned from `#[move_only]` or `#[must_close]` tasks transfer ownership on assignment or by-value call (clearing `#[must_close]` on the moved source to prevent double-close). Reading a moved variable emits `[E018]`; `.clone()` creates an explicit copy.
+    - **Jump-Table `match` & Self-Tail-Call Lowering:** Dense `match` on integers/enums lowers to C `switch`; tail-recursive `return self_task(...)` without active `defer`s lowers to temporary arg evaluation + parameter updates + `goto __chant_tail_start;` ($O(1)$ stack).
+    - **Definite Assignment Analysis (`[E019]`):** Local declarations `x: TYPE` / `mut x: TYPE` without an initial value are tracked across `if`/`else` branches (`Uninit` / `MaybeInit` / `Init`). Reading an uninitialized/possibly-uninitialized variable emits `[E019]`; assigning once to an immutable `Uninit` variable is allowed, while a second assignment emits `[E002]`.
+    - **Numeric Guards (`[W014]`, Div-by-Zero Trap, `checked_div`):** Direct `==`/`!=` comparisons on `NUMBER` (`double`) emit `[W014]` (error under `--strict`). Division `/` and modulo `%` emit `chant_div_guard` / `chant_mod_guard` with `file:line` panic on `0` in debug/`chant test`/`--checked-math` mode (inlined away under `-DCHANT_FAST_MATH`). `checked_div(a, b)` provides explicit checked division (trapping on `0`; `Option<NUMBER>` return awaits generic `Option<T>`).
+    - **Buffer-Reuse Idiom (`read_into`):** For low-RAM I/O APIs, prefer caller-owned buffer reuse (`read_into(mut buf: []u8) -> Result<usize, Err>` once slice views/Result land, or `ChantBumpArena` + `arena_reset` per request) over allocating a fresh `TEXT` buffer per read.
+
 ---
 
 ## Remaining Design Specifications (Requires Type-System Expansion)

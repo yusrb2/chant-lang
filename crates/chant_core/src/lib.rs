@@ -1370,4 +1370,106 @@ do use_handle()
             clean_checked.warnings
         );
     }
+
+    #[test]
+    fn zst_move_semantics_definite_assignment_and_float_guard() {
+        // 1. ZST Unit () and eliminate_zst_fields
+        let zst_src = r#"
+task sink(u: (), x: NUMBER) -> NUMBER:
+    return [x] + 1
+
+u: () = ()
+res: NUMBER = call sink([u], 9)
+show "[res]"
+"#;
+        let zst_checked = compile_frontend(zst_src).expect("ZST Unit should typecheck");
+        let _ = compile_to_ir(&zst_checked);
+        let zst_fields = [
+            ast::StructFieldLayout { name: "tag", size: 0, align: 1 },
+            ast::StructFieldLayout { name: "val", size: 8, align: 8 },
+        ];
+        assert_eq!(ast::eliminate_zst_fields(&zst_fields).len(), 1);
+
+        // 2. Move-by-default: use-after-move -> E018; move transfer + clone passes without W013
+        let uam_src = r#"
+#[move_only]
+task make_buf() -> NUMBER:
+    return 1
+
+a: NUMBER = call make_buf()
+b: NUMBER = [a]
+show "[a] [b]"
+"#;
+        let uam_errs = compile_frontend(uam_src).expect_err("use after move must fail");
+        assert!(uam_errs.iter().any(|d| d.code == "E018"), "got: {uam_errs:?}");
+
+        let move_ok_src = r#"
+#[must_close]
+task make_res() -> NUMBER:
+    return 5
+
+task close(r: NUMBER):
+    show "closed [r]"
+
+a: NUMBER = call make_res()
+b: NUMBER = [a].clone()
+c: NUMBER = [a]
+call close([b])
+call close([c])
+"#;
+        let move_ok = compile_frontend(move_ok_src).expect("move + clone must typecheck");
+        assert!(
+            !move_ok.warnings.iter().any(|w| w.code == "W013"),
+            "moved handle should not trigger W013: {:?}",
+            move_ok.warnings
+        );
+
+        // 3. Definite assignment: all-branch init passes, partial init -> E019, double init -> E002
+        let def_ok = r#"
+task pick(flag: FLAG) -> NUMBER:
+    out: NUMBER
+    if [flag]:
+        out = 10
+    else:
+        out = 20
+    return [out]
+
+r: NUMBER = call pick(true)
+show "[r]"
+"#;
+        assert!(compile_frontend(def_ok).is_ok());
+
+        let def_bad = r#"
+task pick_bad(flag: FLAG) -> NUMBER:
+    out: NUMBER
+    if [flag]:
+        out = 10
+    return [out]
+"#;
+        let def_errs = compile_frontend(def_bad).expect_err("partial init must fail");
+        assert!(def_errs.iter().any(|d| d.code == "E019"), "got: {def_errs:?}");
+
+        let double_init = r#"
+x: NUMBER
+x = 1
+x = 2
+show "[x]"
+"#;
+        let dbl_errs = compile_frontend(double_init).expect_err("second init to immutable must fail");
+        assert!(dbl_errs.iter().any(|d| d.code == "E002"), "got: {dbl_errs:?}");
+
+        // 4. Float equality guard -> W014
+        let flt_src = r#"
+a: NUMBER = 0.1 + 0.2
+b: NUMBER = 0.3
+if [a] == [b]:
+    show "eq"
+"#;
+        let flt_checked = compile_frontend(flt_src).expect("float eq is a warning");
+        assert!(
+            flt_checked.warnings.iter().any(|w| w.code == "W014"),
+            "expected W014 in {:?}",
+            flt_checked.warnings
+        );
+    }
 }

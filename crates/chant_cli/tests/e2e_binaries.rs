@@ -1364,3 +1364,92 @@ do run_ok()
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn e2e_tail_call_100k_definite_assign_and_div_by_zero_trap() {
+    let chant_bin = env!("CARGO_BIN_EXE_chant");
+    let tmp_dir = std::env::temp_dir().join(format!("chant_e2e_zero_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp_dir);
+
+    // 1. 100,000-deep tail recursion + definite assignment + uint8_t enum + ZST ()
+    let ok_script = tmp_dir.join("tail_and_def.chs");
+    let ok_bin = tmp_dir.join("tail_and_def_bin");
+    std::fs::write(
+        &ok_script,
+        r#"enum Mode:
+    Fast
+    Safe
+
+task sum_down(n: NUMBER, acc: NUMBER, u: ()) -> NUMBER:
+    if [n] <= 0:
+        return [acc]
+    return call sum_down([n] - 1, [acc] + [n], [u])
+
+task choose_val(m: Mode) -> NUMBER:
+    res: NUMBER
+    match [m]:
+        Mode.Fast -> res = 10
+        Mode.Safe -> res = 20
+    return [res]
+
+unit_arg: () = ()
+ans: NUMBER = call sum_down(100000, 0, [unit_arg])
+v: NUMBER = call choose_val(Mode.Safe)
+show "[ans] [v]"
+"#,
+    )
+    .expect("write tail_and_def.chs");
+
+    let check_ok = std::process::Command::new(chant_bin)
+        .args(["check", "--strict", ok_script.to_str().unwrap()])
+        .output()
+        .expect("check --strict");
+    assert!(
+        check_ok.status.success(),
+        "tail_and_def.chs failed strict check:\n{}",
+        String::from_utf8_lossy(&check_ok.stderr)
+    );
+
+    let build_ok = std::process::Command::new(chant_bin)
+        .args(["build", ok_script.to_str().unwrap(), "-o", ok_bin.to_str().unwrap()])
+        .output()
+        .expect("build tail_and_def.chs");
+    assert!(build_ok.status.success());
+
+    let run_ok = std::process::Command::new(&ok_bin).output().expect("run tail_and_def_bin");
+    assert!(run_ok.status.success());
+    assert_eq!(String::from_utf8_lossy(&run_ok.stdout), "5000050000 20\n");
+
+    // 2. Division by zero traps with file:line in debug/checked mode
+    let div_script = tmp_dir.join("divzero.chs");
+    let div_bin = tmp_dir.join("divzero_bin");
+    std::fs::write(
+        &div_script,
+        "mut d: NUMBER = 0\nx: NUMBER = 10 / [d]\nshow \"[x]\"\n",
+    )
+    .expect("write divzero.chs");
+    let div_build = std::process::Command::new(chant_bin)
+        .args([
+            "build",
+            "--checked-math",
+            div_script.to_str().unwrap(),
+            "-o",
+            div_bin.to_str().unwrap(),
+        ])
+        .output()
+        .expect("build divzero.chs");
+    assert!(
+        div_build.status.success(),
+        "div_build failed: {}",
+        String::from_utf8_lossy(&div_build.stderr)
+    );
+    let div_run = std::process::Command::new(&div_bin).output().expect("run divzero_bin");
+    assert!(!div_run.status.success(), "division by zero must panic");
+    assert!(
+        String::from_utf8_lossy(&div_run.stderr).contains("division by zero"),
+        "stderr: {}",
+        String::from_utf8_lossy(&div_run.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

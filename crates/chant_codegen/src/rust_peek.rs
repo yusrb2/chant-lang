@@ -1669,6 +1669,7 @@ fn rust_type_name(ty: Type) -> &'static str {
         Type::MapNumber => "HashMap<String, f64>",
         Type::Enum(_) => "i32",
         Type::Slice => "&str",
+        Type::Unit => "()",
     }
 }
 

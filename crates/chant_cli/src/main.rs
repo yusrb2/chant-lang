@@ -1232,11 +1232,12 @@ fn block_is_pure<'a>(
             | StmtKind::Arg { .. }
             | StmtKind::Env { .. }
             | StmtKind::EachFileLine { .. } => return false,
-            StmtKind::Decl { value, .. } => {
+            StmtKind::Decl { value: Some(value), .. } => {
                 if !expr_is_pure(program, *value, visiting) {
                     return false;
                 }
             }
+            StmtKind::Decl { value: None, .. } => {}
             StmtKind::Assign { name, value, .. } => {
                 if !locals.contains(*name) {
                     return false;
@@ -1441,7 +1442,8 @@ fn expr_is_pure<'a>(
         | ExprKind::Os
         | ExprKind::Arch
         | ExprKind::EmbedAsset { .. }
-        | ExprKind::EnumVariant { .. } => true,
+        | ExprKind::EnumVariant { .. }
+        | ExprKind::Unit => true,
     }
 }
 
@@ -1559,11 +1561,12 @@ fn block_purity_violation<'a>(
             StmtKind::Arg { .. } => return Some((stmt.span, "arg".to_string())),
             StmtKind::Env { .. } => return Some((stmt.span, "env".to_string())),
             StmtKind::EachFileLine { .. } => return Some((stmt.span, "each line in file".to_string())),
-            StmtKind::Decl { value, .. } => {
+            StmtKind::Decl { value: Some(value), .. } => {
                 if let Some(v) = expr_purity_violation(program, *value, visiting) {
                     return Some(v);
                 }
             }
+            StmtKind::Decl { value: None, .. } => {}
             StmtKind::Assign { name, value, .. } => {
                 if !locals.contains(*name) {
                     return Some((stmt.span, format!("external mutation on `{name}`")));
@@ -3455,8 +3458,10 @@ impl<'a, 'src> DryRunner<'a, 'src> {
         let stmt = self.checked.program.stmt(id).clone();
         match stmt.kind {
             StmtKind::Decl { name, value, .. } => {
-                let v = self.eval_expr(value);
-                self.env.insert(name, v);
+                if let Some(v_id) = value {
+                    let v = self.eval_expr(v_id);
+                    self.env.insert(name, v);
+                }
             }
             StmtKind::Assign {
                 name, op, value, ..
@@ -4076,6 +4081,7 @@ impl<'a, 'src> DryRunner<'a, 'src> {
     fn eval_expr(&mut self, id: ExprId) -> SimVal {
         let expr = self.checked.program.expr(id);
         match &expr.kind {
+            ExprKind::Unit => SimVal::Flag(false),
             ExprKind::FStr { parts, .. } => {
                 let mut out = String::new();
                 for part in parts {

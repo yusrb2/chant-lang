@@ -556,16 +556,37 @@ impl<'a, 'src> Lowerer<'a, 'src> {
                 value,
                 ..
             } => {
-                let expr_ty = self.expr_type(value);
-                let ty = self.resolved_symbol_type(name, name_span, expr_ty);
-                let val = self.lower_expr_with_hint(value, Some(ty), out);
-                self.register_var(name, ty);
-                out.push(IrInstr::DeclVar {
-                    name: name.to_string(),
-                    ty,
-                    mutable,
-                    val,
-                });
+                if let Some(v_id) = value {
+                    let expr_ty = self.expr_type(v_id);
+                    let ty = self.resolved_symbol_type(name, name_span, expr_ty);
+                    let val = self.lower_expr_with_hint(v_id, Some(ty), out);
+                    self.register_var(name, ty);
+                    out.push(IrInstr::DeclVar {
+                        name: name.to_string(),
+                        ty,
+                        mutable,
+                        val,
+                    });
+                } else {
+                    let ty = self.resolved_symbol_type(name, name_span, Type::Number);
+                    let val = match ty {
+                        Type::Text => IrValue::ConstText(String::new()),
+                        Type::Number => IrValue::ConstNum(0.0),
+                        Type::Flag => IrValue::ConstFlag(false),
+                        Type::Enum(eid) => IrValue::ConstEnum {
+                            enum_id: eid,
+                            variant_id: 0,
+                        },
+                        _ => IrValue::ConstNum(0.0),
+                    };
+                    self.register_var(name, ty);
+                    out.push(IrInstr::DeclVar {
+                        name: name.to_string(),
+                        ty,
+                        mutable: true,
+                        val,
+                    });
+                }
             }
 
             StmtKind::Assign {
@@ -1327,6 +1348,7 @@ impl<'a, 'src> Lowerer<'a, 'src> {
         match expr.kind {
             ExprKind::Num { value, .. } => IrValue::ConstNum(normalize_zero(value)),
             ExprKind::Bool(b) => IrValue::ConstFlag(b),
+            ExprKind::Unit => IrValue::ConstFlag(false),
             ExprKind::Var(name) => {
                 if name == "args" && self.lookup_var("args").is_none() {
                     IrValue::Args
@@ -1611,6 +1633,9 @@ impl<'a, 'src> Lowerer<'a, 'src> {
                 IrValue::Temp(dst)
             }
             ExprKind::Call { name, args, .. } => {
+                if name == "clone" && args.len() == 1 {
+                    return self.lower_expr(args[0], out);
+                }
                 let ty = self.expr_type(expr_id);
                 let mut ir_args = Vec::with_capacity(args.len());
                 for a in args {
