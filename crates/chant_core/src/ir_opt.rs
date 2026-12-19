@@ -163,16 +163,18 @@ pub fn optimize_ir(program: &mut IrProgram) {
                 &mut folded_body,
                 &mut stats,
             );
+            let body_cse = cse_pure_block(folded_body, &pure_tasks, &mut stats.folded);
             let mut live_temps = HashSet::new();
             let mut live_vars = HashSet::new();
-            test.body = dce_block(folded_body, &mut live_temps, &mut live_vars, &pure_tasks, &mut stats.eliminated);
+            test.body = dce_block(body_cse, &mut live_temps, &mut live_vars, &pure_tasks, &mut stats.eliminated);
             task_free_vars.extend(live_vars);
         }
 
+        let main_cse = cse_pure_block(folded_main, &pure_tasks, &mut stats.folded);
         let mut main_live_temps = HashSet::new();
         let mut main_live_vars = task_free_vars;
         program.main = dce_block(
-            folded_main,
+            main_cse,
             &mut main_live_temps,
             &mut main_live_vars,
             &pure_tasks,
@@ -294,9 +296,10 @@ fn optimize_task(
         &mut folded_body,
         stats,
     );
+    let body_cse = cse_pure_block(folded_body, pure_tasks, &mut stats.folded);
     let mut live_temps = HashSet::new();
     let mut live_vars = HashSet::new();
-    task.body = dce_block(folded_body, &mut live_temps, &mut live_vars, pure_tasks, &mut stats.eliminated);
+    task.body = dce_block(body_cse, &mut live_temps, &mut live_vars, pure_tasks, &mut stats.eliminated);
     for (p_name, _) in &task.params {
         live_vars.remove(p_name);
     }
@@ -2231,6 +2234,10 @@ fn dce_block(
             }
 
             IrInstr::CallTask { name, args } => {
+                if pure_tasks.contains(&name) {
+                    *eliminated += 1;
+                    continue;
+                }
                 for a in &args {
                     mark_val_live(a, live_temps, live_vars);
                 }
@@ -2257,4 +2264,146 @@ fn dce_block(
 
     kept_rev.reverse();
     kept_rev
+}
+
+#[derive(Hash, PartialEq, Eq)]
+enum CseValKey {
+    Temp(u32),
+    Var(String),
+    Num(u64),
+    Text(String),
+    Flag(bool),
+    Enum(u16, u16),
+}
+
+fn cse_val_key(val: &IrValue) -> Option<CseValKey> {
+    match val {
+        IrValue::Temp(id) => Some(CseValKey::Temp(*id)),
+        IrValue::Var(name) => Some(CseValKey::Var(name.clone())),
+        IrValue::ConstNum(n) => Some(CseValKey::Num(n.to_bits())),
+        IrValue::ConstText(s) => Some(CseValKey::Text(s.clone())),
+        IrValue::ConstFlag(b) => Some(CseValKey::Flag(*b)),
+        IrValue::ConstEnum {
+            enum_id,
+            variant_id,
+        } => Some(CseValKey::Enum(*enum_id, *variant_id)),
+        _ => None,
+    }
+}
+
+/// Eliminates duplicate calls to `# @pure` tasks with identical arguments within a linear block.
+fn cse_pure_block(
+    instrs: Vec<IrInstr>,
+    pure_tasks: &HashSet<String>,
+    folded: &mut usize,
+) -> Vec<IrInstr> {
+    let mut cache: HashMap<(String, Vec<CseValKey>), u32> = HashMap::new();
+    let mut out = Vec::with_capacity(instrs.len());
+
+    for instr in instrs {
+        match instr {
+            IrInstr::AssignTemp { dst, ty, op } => {
+                if let IrOp::Call { ref name, ref args } = op {
+                    if pure_tasks.contains(name) {
+                        if let Some(arg_keys) = args.iter().map(cse_val_key).collect::<Option<Vec<_>>>()
+                        {
+                            let key = (name.clone(), arg_keys);
+                            if let Some(&prev_dst) = cache.get(&key) {
+                                *folded += 1;
+                                out.push(IrInstr::AssignTemp {
+                                    dst,
+                                    ty,
+                                    op: IrOp::Value(IrValue::Temp(prev_dst)),
+                                });
+                                continue;
+                            }
+                            cache.insert(key, dst);
+                        }
+                    } else {
+                        cache.clear();
+                    }
+                }
+                out.push(IrInstr::AssignTemp { dst, ty, op });
+            }
+            IrInstr::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                cache.clear();
+                let then_cse = cse_pure_block(then_body, pure_tasks, folded);
+                let else_cse = cse_pure_block(else_body, pure_tasks, folded);
+                out.push(IrInstr::If {
+                    cond,
+                    then_body: then_cse,
+                    else_body: else_cse,
+                });
+            }
+            IrInstr::Match {
+                target,
+                target_ty,
+                mut arms,
+            } => {
+                cache.clear();
+                for arm in &mut arms {
+                    let body = std::mem::take(&mut arm.body);
+                    arm.body = cse_pure_block(body, pure_tasks, folded);
+                }
+                out.push(IrInstr::Match {
+                    target,
+                    target_ty,
+                    arms,
+                });
+            }
+            IrInstr::Repeat { kind, body } => {
+                cache.clear();
+                let body_cse = cse_pure_block(body, pure_tasks, folded);
+                out.push(IrInstr::Repeat {
+                    kind,
+                    body: body_cse,
+                });
+            }
+            IrInstr::Each {
+                item,
+                item_ty,
+                list,
+                body,
+            } => {
+                cache.clear();
+                let body_cse = cse_pure_block(body, pure_tasks, folded);
+                out.push(IrInstr::Each {
+                    item,
+                    item_ty,
+                    list,
+                    body: body_cse,
+                });
+            }
+            IrInstr::EachFileLine {
+                item,
+                path,
+                guard,
+                body,
+            } => {
+                cache.clear();
+                let body_cse = cse_pure_block(body, pure_tasks, folded);
+                out.push(IrInstr::EachFileLine {
+                    item,
+                    path,
+                    guard,
+                    body: body_cse,
+                });
+            }
+            other @ (IrInstr::DeclVar { .. }
+            | IrInstr::Return { .. }
+            | IrInstr::Assert { .. }
+            | IrInstr::Break
+            | IrInstr::Continue) => out.push(other),
+            other => {
+                cache.clear();
+                out.push(other);
+            }
+        }
+    }
+
+    out
 }

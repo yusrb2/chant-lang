@@ -508,26 +508,53 @@ fn wrap_html_shell(title: &str, sidebar: &str, body: &str) -> String {
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{} — Chant API Docs</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Serif:wght@500;600&display=swap" rel="stylesheet">
   <style>
-    body {{ margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; color: #202122; background: #ffffff; line-height: 1.6; }}
-    .wrap {{ display: grid; grid-template-columns: 240px minmax(0, 1fr); min-height: 100vh; }}
-    .sidebar {{ background: #f8f9fa; border-right: 1px solid #eaecf0; padding: 1.25rem 1rem; font-size: 0.9rem; }}
-    .nav-title {{ font-size: 0.75rem; font-weight: 700; text-transform: uppercase; color: #54595d; margin-bottom: 0.5rem; }}
+    :root {{
+      --bg: #faf9f6;
+      --bg-alt: #f2f0ea;
+      --ink: #1f1e1b;
+      --ink-muted: #5c5850;
+      --rule: #dcd7cc;
+      --accent: #1241b0;
+      --accent-bg: #e9eef8;
+    }}
+    @media (prefers-color-scheme: dark) {{
+      :root {{
+        --bg: #171715;
+        --bg-alt: #1f1f1c;
+        --ink: #e8e5dc;
+        --ink-muted: #9e9a8f;
+        --rule: #34332e;
+        --accent: #7da2f7;
+        --accent-bg: #222b3d;
+      }}
+    }}
+    body {{ margin: 0; font-family: "IBM Plex Sans", system-ui, -apple-system, sans-serif; color: var(--ink); background: var(--bg); line-height: 1.68; }}
+    a {{ color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }}
+    a:hover {{ background: var(--accent-bg); }}
+    .wrap {{ max-width: 1120px; margin: 0 auto; display: grid; grid-template-columns: 240px minmax(0, 1fr); min-height: 100vh; }}
+    .sidebar {{ border-right: 1px solid var(--rule); padding: 1.5rem 1rem; font-size: 0.88rem; }}
+    .nav-title {{ font-size: 0.74rem; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--ink-muted); margin-bottom: 0.5rem; }}
     .sidebar ul {{ list-style: none; padding: 0; margin: 0; }}
     .sidebar li {{ margin: 0.25rem 0; }}
-    .sidebar a {{ color: #202122; text-decoration: none; display: block; padding: 0.2rem 0.4rem; border-left: 2px solid transparent; }}
-    .sidebar a.active {{ font-weight: 700; border-left-color: #202122; background: #ffffff; }}
-    main {{ padding: 2rem 2.5rem; max-width: 78ch; }}
-    h1 {{ font-size: 1.75rem; border-bottom: 1px solid #a2a9b1; padding-bottom: 0.35rem; margin-top: 0; }}
-    h2 {{ font-size: 1.25rem; border-bottom: 1px solid #eaecf0; padding-bottom: 0.2rem; margin-top: 2rem; }}
-    h3 {{ font-size: 1.02rem; margin-bottom: 0.4rem; }}
-    code {{ font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; background: #f6f8fa; border: 1px solid #eaecf0; padding: 0.08em 0.3em; font-size: 0.88em; }}
-    .badge {{ font-family: ui-monospace, monospace; font-size: 0.78rem; border: 1px solid #a2a9b1; background: #f8f9fa; padding: 0.08rem 0.35rem; }}
-    .item {{ border-left: 3px solid #eaecf0; padding-left: 0.9rem; margin-bottom: 1.4rem; }}
-    table {{ width: 100%; border-collapse: collapse; margin: 0.75rem 0 1rem; font-size: 0.9rem; }}
-    th, td {{ border: 1px solid #a2a9b1; padding: 0.4rem 0.6rem; text-align: left; }}
-    th {{ background: #f8f9fa; }}
-    @media (max-width: 760px) {{ .wrap {{ grid-template-columns: 1fr; }} .sidebar {{ border-right: none; border-bottom: 1px solid #eaecf0; }} }}
+    .sidebar a {{ color: var(--ink); text-decoration: none; display: block; padding: 0.16rem 0.5rem; border-left: 2px solid transparent; }}
+    .sidebar a:hover {{ color: var(--accent); background: transparent; text-decoration: underline; }}
+    .sidebar a.active {{ font-weight: 600; color: var(--accent); border-left-color: var(--accent); }}
+    main {{ padding: 2rem 2.5rem; max-width: 72ch; }}
+    h1, h2, h3 {{ font-family: "IBM Plex Serif", Charter, Georgia, serif; color: var(--ink); }}
+    h1 {{ font-size: 1.9rem; font-weight: 600; border-bottom: 1px solid var(--rule); padding-bottom: 0.35rem; margin-top: 0; }}
+    h2 {{ font-size: 1.3rem; font-weight: 600; border-bottom: 1px solid var(--rule); padding-bottom: 0.2rem; margin-top: 2rem; }}
+    h3 {{ font-size: 1.04rem; font-weight: 500; margin-bottom: 0.4rem; }}
+    code {{ font-family: "IBM Plex Mono", ui-monospace, monospace; background: var(--bg-alt); padding: 0.08em 0.3em; border-radius: 2px; font-size: 0.9em; }}
+    .badge {{ font-family: "IBM Plex Mono", ui-monospace, monospace; font-size: 0.78rem; color: var(--accent); background: var(--bg-alt); border: 1px solid var(--rule); padding: 0.08rem 0.38rem; border-radius: 2px; }}
+    .item {{ border-left: 2px solid var(--rule); padding-left: 0.95rem; margin-bottom: 1.5rem; }}
+    table {{ width: 100%; border-collapse: collapse; margin: 0.75rem 0 1rem; font-size: 0.88rem; }}
+    th, td {{ border-bottom: 1px solid var(--rule); padding: 0.45rem 0.6rem; text-align: left; }}
+    th {{ border-top: 1px solid var(--rule); border-bottom: 2px solid var(--rule); font-weight: 600; }}
+    @media (max-width: 760px) {{ .wrap {{ grid-template-columns: 1fr; }} .sidebar {{ border-right: none; border-bottom: 1px solid var(--rule); }} }}
   </style>
 </head>
 <body>

@@ -31,7 +31,7 @@ pub fn serve<R: BufRead, W: Write>(mut reader: R, mut writer: W) -> i32 {
             "initialize" => {
                 if let Some(req_id) = id {
                     let resp = format!(
-                        "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"capabilities\":{{\"textDocumentSync\":1,\"definitionProvider\":true,\"hoverProvider\":true,\"documentFormattingProvider\":true}},\"serverInfo\":{{\"name\":\"chant-lsp\",\"version\":\"{}\"}}}}}}",
+                        "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"capabilities\":{{\"textDocumentSync\":1,\"definitionProvider\":true,\"hoverProvider\":true,\"documentFormattingProvider\":true,\"completionProvider\":{{\"triggerCharacters\":[\".\"]}}}},\"serverInfo\":{{\"name\":\"chant-lsp\",\"version\":\"{}\"}}}}}}",
                         req_id.to_json_raw(),
                         json_escape(env!("CARGO_PKG_VERSION"))
                     );
@@ -160,6 +160,19 @@ pub fn serve<R: BufRead, W: Write>(mut reader: R, mut writer: W) -> i32 {
             "textDocument/formatting" => {
                 if let Some(req_id) = id {
                     let result = handle_formatting(&msg, &docs);
+                    let resp = format!(
+                        "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{}}}",
+                        req_id.to_json_raw(),
+                        result
+                    );
+                    if write_message(&mut writer, &resp).is_err() {
+                        return 1;
+                    }
+                }
+            }
+            "textDocument/completion" => {
+                if let Some(req_id) = id {
+                    let result = handle_completion(&msg, &docs);
                     let resp = format!(
                         "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{}}}",
                         req_id.to_json_raw(),
@@ -754,6 +767,123 @@ impl<'a> JsonParser<'a> {
     }
 }
 
+fn extract_ufcs_receiver(source: &str, line: usize, ch: usize) -> Option<(String, String, String)> {
+    let lines: Vec<&str> = source.lines().collect();
+    let line_str = *lines.get(line)?;
+    let byte_idx: usize = line_str.chars().take(ch).map(char::len_utf8).sum::<usize>().min(line_str.len());
+    let before = &line_str[..byte_idx];
+    let dot_pos = before.rfind('.')?;
+    let partial = &before[dot_pos + 1..];
+    if !partial.is_empty() && !partial.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return None;
+    }
+    let lhs = &before[..dot_pos];
+    let recv_start = lhs
+        .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    let recv = &lhs[recv_start..];
+    if recv.is_empty() {
+        return None;
+    }
+    // Strip the incomplete `.partial` on this line so the checker can resolve receiver's type.
+    let mut sanitized_lines: Vec<String> = lines.iter().map(|s| (*s).to_string()).collect();
+    let mut fixed = line_str[..dot_pos].to_string();
+    fixed.push_str(&line_str[byte_idx..]);
+    if fixed.trim() == recv {
+        fixed.clear();
+    }
+    sanitized_lines[line] = fixed;
+    Some((recv.to_string(), partial.to_string(), sanitized_lines.join("\n")))
+}
+
+fn resolve_type_spec(spec: chant_core::ast::TypeSpec<'_>, enums: &[chant_core::ast::EnumDef]) -> Option<chant_core::ast::Type> {
+    match spec {
+        chant_core::ast::TypeSpec::Known(t) => Some(t),
+        chant_core::ast::TypeSpec::Named(name) => enums
+            .iter()
+            .position(|e| e.name == name)
+            .map(|idx| chant_core::ast::Type::Enum(idx as u16)),
+    }
+}
+
+fn handle_completion(msg: &JsonVal, docs: &HashMap<String, String>) -> String {
+    let Some((uri, line, ch)) = extract_uri_and_pos(msg) else {
+        return "[]".to_string();
+    };
+    let Some(source) = get_doc_text(uri, docs) else {
+        return "[]".to_string();
+    };
+    let Some((recv, partial, sanitized)) = extract_ufcs_receiver(&source, line, ch) else {
+        return "[]".to_string();
+    };
+    let entry_path = uri_to_path(uri);
+    let Ok(loaded) = load_sources(sanitized, entry_path.as_deref()) else {
+        return "[]".to_string();
+    };
+    let Ok(cp) = compile_loaded(&loaded) else {
+        return "[]".to_string();
+    };
+    let Some(recv_ty) = cp
+        .symbols
+        .iter()
+        .rev()
+        .find(|s| s.name == recv)
+        .map(|s| s.ty)
+    else {
+        return "[]".to_string();
+    };
+
+    let mut items = Vec::new();
+    for &sid in &cp.program.root {
+        let stmt = cp.program.stmt(sid);
+        let StmtKind::Task {
+            name,
+            params,
+            return_ty,
+            ..
+        } = &stmt.kind
+        else {
+            continue;
+        };
+        if !partial.is_empty() && !name.starts_with(&partial) {
+            continue;
+        }
+        let Some(first_param) = params.first() else {
+            continue;
+        };
+        let Some(first_ty) = resolve_type_spec(first_param.ty, &cp.enums) else {
+            continue;
+        };
+        let compatible = first_ty == recv_ty
+            || (first_ty == chant_core::ast::Type::Slice && recv_ty == chant_core::ast::Type::Text);
+        if !compatible {
+            continue;
+        }
+        let params_sig = params
+            .iter()
+            .map(|p| format!("{}: {}", p.name, p.ty))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let ret_sig = return_ty
+            .map(|rt| format!(" -> {rt}"))
+            .unwrap_or_default();
+        let mut visiting = HashSet::new();
+        let purity = if crate::task_is_pure(&cp.program, name, &mut visiting) {
+            "[pure]"
+        } else {
+            "[effect]"
+        };
+        let detail = format!("task {name}({params_sig}){ret_sig} {purity}");
+        items.push(format!(
+            "{{\"label\":\"{}\",\"kind\":3,\"detail\":\"{}\"}}",
+            json_escape(name),
+            json_escape(&detail)
+        ));
+    }
+    format!("[{}]", items.join(","))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -826,5 +956,35 @@ mod tests {
         assert!(out_str.contains("task dbl(x: NUMBER) -> NUMBER"));
         assert!(out_str.contains("[pure]"));
         assert!(out_str.contains("\"start\":{\"line\":4,\"character\":0}"));
+    }
+
+    #[test]
+    fn lsp_provides_ufcs_method_completions_by_receiver_type() {
+        let src = "# @pure\ntask trim_it(s: SLICE) -> TEXT:\n    return \"[s]\"\n\n# @pure\ntask double_it(n: NUMBER) -> NUMBER:\n    return [n] * 2\n\nreq: TEXT = \"hello\"\nreq.\n";
+        let mut input = String::new();
+        input.push_str(&frame(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+        ));
+        let open_msg = format!(
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{{\"textDocument\":{{\"uri\":\"file:///tmp/c.chs\",\"text\":\"{}\"}}}}}}",
+            json_escape(src)
+        );
+        input.push_str(&frame(&open_msg));
+        input.push_str(&frame(
+            r#"{"jsonrpc":"2.0","id":2,"method":"textDocument/completion","params":{"textDocument":{"uri":"file:///tmp/c.chs"},"position":{"line":9,"character":4}}}"#,
+        ));
+        input.push_str(&frame(
+            r#"{"jsonrpc":"2.0","id":3,"method":"shutdown"}"#,
+        ));
+        input.push_str(&frame(r#"{"jsonrpc":"2.0","method":"exit"}"#));
+
+        let mut output = Vec::new();
+        let exit_code = serve(io::Cursor::new(input.into_bytes()), &mut output);
+        assert_eq!(exit_code, 0);
+
+        let out_str = String::from_utf8(output).expect("valid utf-8");
+        assert!(out_str.contains("\"completionProvider\""));
+        assert!(out_str.contains("\"label\":\"trim_it\""));
+        assert!(!out_str.contains("\"label\":\"double_it\""));
     }
 }

@@ -711,6 +711,18 @@ Right:
     task add(base: NUMBER) -> NUMBER:
         return [base] + 1
 Equivalent: Clippy `shadow_unrelated` in Rust, ESLint `no-shadow` in JS, GCC `-Wshadow`.",
+        "W006" => "\
+[W006] Potential Dangling Slice View
+Why: A `SLICE` (`ptr + len`) borrows memory without copying. Returning a `SLICE` backed by a local buffer or interpolated string inside a `task` risks pointing into temporary or loop-scratch memory.
+Wrong:
+    task make_view(s: TEXT) -> SLICE:
+        local_buf: TEXT = \"prefix:[s]\"
+        return [local_buf]
+Right:
+    task make_text(s: TEXT) -> TEXT:
+        local_buf: TEXT = \"prefix:[s]\"
+        return [local_buf]
+Equivalent: Rust lifetime borrow error (`cannot return value referencing local variable`), C returning pointer to stack/scratch buffer.",
         "RETURN" => "\
 [RETURN] Pure Functions via `task ... -> <TYPE>` and `return`
 Why: Adding `-> <TYPE>` separates pure value-computing functions (`input -> process -> output`) from side-effecting procedures, and allows early returns that keep nesting flat (`[E005]`).
@@ -2152,7 +2164,7 @@ fn compile_c_with_opts(c_code: String, out: &Path, opts: BuildOptions) -> Result
                 "-fno-stack-protector",
             ]
         } else if opts.release {
-            vec!["-O2", "-flto", "-fomit-frame-pointer"]
+            vec!["-O3", "-flto", "-fomit-frame-pointer"]
         } else {
             vec!["-Os"]
         };

@@ -969,4 +969,49 @@ bad: "hello".add_one()
         let errs2 = compile_frontend(missing).expect_err("missing method must fail");
         assert!(errs2.iter().any(|d| d.code == "E007"));
     }
+
+    #[test]
+    fn warns_w006_on_returning_local_dangling_slice() {
+        let bad = r#"
+task make_dangling(s: TEXT) -> SLICE:
+    local_buf: TEXT = "prefix:[s]"
+    return [local_buf]
+"#;
+        let checked = compile_frontend(bad).expect("W006 is a warning in non-strict mode");
+        assert!(
+            checked.warnings.iter().any(|w| w.code == "W006"),
+            "expected W006 dangling slice warning, got: {:?}",
+            checked.warnings
+        );
+
+        let safe = r#"
+task pass_through(s: SLICE) -> SLICE:
+    return [s]
+"#;
+        let checked_safe = compile_frontend(safe).expect("parameter slice return must pass");
+        assert!(
+            !checked_safe.warnings.iter().any(|w| w.code == "W006"),
+            "unexpected W006 on parameter slice: {:?}",
+            checked_safe.warnings
+        );
+    }
+
+    #[test]
+    fn pure_cse_reuses_identical_pure_call_in_block() {
+        let src = r#"
+task sq(x: NUMBER) -> NUMBER:
+    return [x] * [x]
+
+a: call sq(6)
+b: call sq(6)
+show "[a] [b]"
+"#;
+        let checked = compile_frontend(src).expect("frontend check");
+        let ir = compile_to_ir(&checked);
+        assert!(
+            ir.folded_constants >= 1,
+            "expected CSE to fold duplicate pure call, got folded={}",
+            ir.folded_constants
+        );
+    }
 }

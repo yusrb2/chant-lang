@@ -82,7 +82,7 @@ impl Diagnostic {
         let has_explain = matches!(
             self.code,
             "E001" | "E002" | "E003" | "E004" | "E005" | "E006" | "E007" | "E012" | "E013"
-                | "E014" | "W001" | "W002" | "W003" | "W004" | "W005"
+                | "E014" | "W001" | "W002" | "W003" | "W004" | "W005" | "W006"
         );
         let tip_line = if has_explain {
             format!(

@@ -59,6 +59,7 @@ struct Checker<'src> {
     current_scope_label: String,
     current_task_return: Option<(Option<Type>, Span)>,
     current_task_tainted_return: bool,
+    current_task_params: Vec<&'src str>,
     in_test_block: bool,
     suppress_shadow_warnings: bool,
     outer_top_names: Vec<&'src str>,
@@ -87,6 +88,7 @@ pub fn check<'src>(program: Program<'src>) -> Result<CheckedProgram<'src>, Vec<D
         current_scope_label: "main".to_string(),
         current_task_return: None,
         current_task_tainted_return: false,
+        current_task_params: Vec::new(),
         in_test_block: false,
         suppress_shadow_warnings: false,
         outer_top_names: Vec::new(),
@@ -1512,6 +1514,10 @@ impl<'src> Checker<'src> {
                     .collect();
                 let saved_task_ret = self.current_task_return.take();
                 let saved_task_taint = self.current_task_tainted_return;
+                let saved_task_params = std::mem::replace(
+                    &mut self.current_task_params,
+                    resolved_params.iter().map(|(n, _, _)| *n).collect(),
+                );
                 let diags_before_task = self.diags.len();
                 self.loop_depth = 0;
                 self.current_task_return =
@@ -1592,6 +1598,7 @@ impl<'src> Checker<'src> {
                 }
 
                 self.current_task_tainted_return = saved_task_taint;
+                self.current_task_params = saved_task_params;
                 self.current_task_return = saved_task_ret;
                 self.current_scope_label = saved_scope_label;
                 self.loop_depth = saved_loop_depth;
@@ -1941,6 +1948,30 @@ impl<'src> Checker<'src> {
                     (Some(exp_ty), Some(v)) => {
                         let eval = self.check_expr(v);
                         self.current_task_tainted_return |= eval.tainted;
+                        if exp_ty == Type::Slice && !self.suppress_shadow_warnings {
+                            let v_expr = self.program.expr(v);
+                            let local_dangling = match &v_expr.kind {
+                                ExprKind::Var(var_name) => {
+                                    !self.current_task_params.contains(var_name)
+                                        && self
+                                            .lookup(var_name)
+                                            .is_some_and(|idx| self.symbols[idx].scope == self.current_scope_label)
+                                }
+                                ExprKind::Str { parts, .. } => {
+                                    parts.iter().any(|p| matches!(p, crate::lexer::InterpPart::Var(_, _)))
+                                }
+                                _ => false,
+                            };
+                            if local_dangling {
+                                self.diags.push(Diagnostic::warning(
+                                    "W006",
+                                    "Potential Dangling Slice View",
+                                    "Returning a `SLICE` backed by a local buffer or interpolated string may outlive local/loop scratch memory.",
+                                    "Change the return type to `-> TEXT` or return a `SLICE` passed in as a parameter.",
+                                    v_expr.span,
+                                ));
+                            }
+                        }
                         if let Some(got_ty) = eval.ty {
                             let slice_from_text = exp_ty == Type::Slice && got_ty == Type::Text;
                             if got_ty != exp_ty && !slice_from_text {
