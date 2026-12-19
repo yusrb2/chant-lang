@@ -65,6 +65,15 @@
     - **Numeric Guards (`[W014]`, Div-by-Zero Trap, `checked_div`):** Direct `==`/`!=` comparisons on `NUMBER` (`double`) emit `[W014]` (error under `--strict`). Division `/` and modulo `%` emit `chant_div_guard` / `chant_mod_guard` with `file:line` panic on `0` in debug/`chant test`/`--checked-math` mode (inlined away under `-DCHANT_FAST_MATH`). `checked_div(a, b)` provides explicit checked division (trapping on `0`; `Option<NUMBER>` return awaits generic `Option<T>`).
     - **Buffer-Reuse Idiom (`read_into`):** For low-RAM I/O APIs, prefer caller-owned buffer reuse (`read_into(mut buf: []u8) -> Result<usize, Err>` once slice views/Result land, or `ChantBumpArena` + `arena_reset` per request) over allocating a fresh `TEXT` buffer per read.
 
+11. **Staged Lowering Pipeline, Diagnostics & Regression Infrastructure**
+    - **4-Stage Lowering Pipeline:**
+      1. *Static AST Analysis* (`compile_frontend` -> `checker::check`): types, `[pure]`, definite assignment (`[E019]`), move semantics (`[E018]`), `#[must_close]` (`[W013]`), and strict lints (`[W001]`–`[W014]`).
+      2. *Control-Flow Desugaring & Cleanup Materialization* (`ir::lower_to_ir`): lowers `if let`, `let ... else`, UFCS, and `defer` into explicit IR.
+      3. *IR Optimization* (`ir_opt::optimize_ir`): constant/`[pure]` folding, CSE, DCE, and dead-task elimination.
+      4. *Layout & C Codegen* (`c_backend::emit_c`): ZST elimination, auto-shrunk enum tags, string interning, jump-table `switch`, and tail-call `goto` (skipped when `defer`s are active).
+    - **Hard Errors vs. Strict Lints & `chant explain`:** Hard errors (`E001`–`E019`) always fail compilation; strict lints (`W001`–`W014`) warn by default and fail under `chant check --strict`. Every diagnostic renders 3-part output (*What* + `file:line:col`, *Why* via `Reason:`, *Fix* via `How to fix:`) and supports `chant explain <CODE>`.
+    - **Verification Matrix:** `crates/chant_cli/tests/interaction.rs` and `make test-san` run feature-interaction scenarios with `-Wall -Wextra -Werror` and `-fsanitize=address,undefined`, alongside golden snapshot tests for diagnostics and C output.
+
 ---
 
 ## Remaining Design Specifications (Requires Type-System Expansion)

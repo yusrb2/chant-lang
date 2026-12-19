@@ -381,7 +381,9 @@ struct Lowerer<'a, 'src> {
     loop_depth: usize,
 }
 
-/// Lowers a validated AST into typed Chant IR instructions.
+/// Stage 2 of the staged lowering pipeline:
+/// lowers a validated AST into typed Chant IR, desugaring `if let`, `let ... else`,
+/// UFCS method calls, and `defer` blocks into explicit control flow before optimization and C codegen.
 pub fn lower_to_ir(checked: &CheckedProgram<'_>) -> IrProgram {
     let mut lowerer = Lowerer {
         checked,

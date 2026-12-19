@@ -726,6 +726,140 @@ Right:
         local_buf: TEXT = \"prefix:[s]\"
         return [local_buf]
 Equivalent: Rust lifetime borrow error (`cannot return value referencing local variable`), C returning pointer to stack/scratch buffer.",
+        "E015" => "\
+[E015] Non-Diverging `let ... else` Branch
+Why: The `else:` branch of `let <Pattern> = <expr> else:` must exit the current control flow (`return`, `stop`, `exit`, `break`, or `skip`) so bindings are guaranteed valid afterward.
+Wrong:
+    let Color.Red = [c] else:
+        show \"not red\"
+Right:
+    let Color.Red = [c] else:
+        return 0
+Equivalent: Rust `let ... else { return; }`, Swift `guard let ... else { return }`, Zig `orelse return`.",
+        "E016" => "\
+[E016] Non-Constant `const` Initializer
+Why: `const` values are evaluated at compile time and cannot depend on runtime I/O, mutable state, or non-pure tasks.
+Wrong:
+    const LIMIT: NUMBER = call read_env_num()
+Right:
+    task double(x: NUMBER) -> NUMBER:
+        return [x] * 2
+    const LIMIT: NUMBER = call double(32)
+Equivalent: Rust `const` / `const fn`, C++ `constexpr`.",
+        "E017" => "\
+[E017] Invalid Embedded Asset Path
+Why: `@embed_str` and `@embed_bytes` resolve relative to the source file and block absolute paths or `..` traversal outside the project root.
+Wrong:
+    data: SLICE = @embed_str(\"/etc/passwd\")
+Right:
+    data: SLICE = @embed_str(\"assets/template.html\")
+Equivalent: Rust `include_str!`, Zig `@embedFile`.",
+        "E018" => "\
+[E018] Use After Move
+Why: Values from `#[move_only]` or `#[must_close]` tasks transfer ownership on assignment or by-value call to prevent double-free / double-close.
+Wrong:
+    h: NUMBER = call open_handle()
+    h2: NUMBER = [h]
+    show \"[h]\"
+Right:
+    h: NUMBER = call open_handle()
+    h2: NUMBER = [h].clone()
+    show \"[h] [h2]\"
+Equivalent: Rust move semantics (`let h2 = h;`) & explicit `.clone()`.",
+        "E019" => "\
+[E019] Use of Uninitialized or Possibly Uninitialized Variable
+Why: Definite assignment analysis ensures every local variable is initialized on all control-flow paths before it is read.
+Wrong:
+    out: NUMBER
+    if [flag]:
+        out = 10
+    show \"[out]\"
+Right:
+    out: NUMBER
+    if [flag]:
+        out = 10
+    else:
+        out = 20
+    show \"[out]\"
+Equivalent: Rust definite assignment, Java/C# definite assignment.",
+        "W007" => "\
+[W007] Suboptimal Struct Field Padding
+Why: Ordering small fields before large-alignment fields inserts wasted padding bytes in C struct layouts.
+Wrong:
+    struct Packet: a: u8, b: u64, c: u8   # 24 bytes
+Right:
+    struct Packet: b: u64, a: u8, c: u8   # 16 bytes
+Equivalent: C struct field packing, Rust `#[repr(C)]` layout optimization.",
+        "W008" => "\
+[W008] Loop-Invariant Allocation
+Why: Allocating a new arena (`arena_create`) inside a loop wastes heap/memory per iteration instead of reusing one arena.
+Wrong:
+    repeat 100 times:
+        a: NUMBER = call arena_create(4096)
+Right:
+    a: NUMBER = call arena_create(4096)
+    repeat 100 times:
+        show \"reuse [a]\"
+Equivalent: Hoisting heap/arena allocations outside hot loops in C, Rust, and Zig.",
+        "W009" => "\
+[W009] Dead Store
+Why: Assigning to a `mut` variable and overwriting it before it is ever read is wasted work and often indicates a logic bug.
+Wrong:
+    mut x: NUMBER = 10
+    x = 20
+Right:
+    mut x: NUMBER = 20
+Equivalent: Rust `unused_assignments` lint, Clang `-Wunused-but-set-variable`.",
+        "W010" => "\
+[W010] Dead Pure Call
+Why: Calling a `[pure]` task as a statement without using its return value performs no observable work.
+Wrong:
+    call pure_noop(5)
+Right:
+    res: NUMBER = call pure_calc(5)
+Equivalent: Rust `#[must_use]` / `unused_must_use`, C `__attribute__((warn_unused_result))`.",
+        "W011" => "\
+[W011] Unbounded Self-Recursion
+Why: Calling a `task` recursively before any `if`/`match`/`return` base case can overflow the call stack.
+Wrong:
+    task loop_rec(n: NUMBER) -> NUMBER:
+        r: NUMBER = call loop_rec([n] - 1)
+        return [r]
+Right:
+    task loop_rec(n: NUMBER) -> NUMBER:
+        if [n] <= 0:
+            return 0
+        return call loop_rec([n] - 1)
+Equivalent: Base-case guards in recursive functions across C, Rust, and Go.",
+        "W012" => "\
+[W012] Large Stack Frame (> 64 KiB)
+Why: Large local stack frames risk stack overflow on systems with small default thread stacks.
+Wrong:
+    # Local buffer exceeding 65,536 bytes on stack
+Right:
+    # Allocate large buffers in an arena (`arena_create`) or heap
+Equivalent: Clippy `large_stack_arrays`, Zig stack-usage discipline.",
+        "W013" => "\
+[W013] Unclosed `#[must_close]` Handle
+Why: Resources returned by `#[must_close]` tasks must be closed (`close(...)` or `defer call close(...)`) or moved out via `return` before leaving scope.
+Wrong:
+    h: NUMBER = call open_handle()
+    show \"[h]\"
+Right:
+    h: NUMBER = call open_handle()
+    defer call close([h])
+    show \"[h]\"
+Equivalent: Linear/RAII resource discipline (Rust `Drop`, Zig `defer`, Go `defer f.Close()`).",
+        "W014" => "\
+[W014] Direct Float Equality Comparison
+Why: `NUMBER` is an IEEE-754 `double`, where `0.1 + 0.2 == 0.3` can be `false` due to binary rounding precision.
+Wrong:
+    if [a] == [b]:
+        show \"equal\"
+Right:
+    if ([a] - [b]) < 0.000001 and ([b] - [a]) < 0.000001:
+        show \"approx equal\"
+Equivalent: Clippy `float_cmp`, Python `math.isclose(a, b)`.",
         "RETURN" => "\
 [RETURN] Pure Functions via `task ... -> <TYPE>` and `return`
 Why: Adding `-> <TYPE>` separates pure value-computing functions (`input -> process -> output`) from side-effecting procedures, and allows early returns that keep nesting flat (`[E005]`).
@@ -764,7 +898,7 @@ Right:
 Equivalent: Rust `assert!(...)` / `assert_eq!(...)`, Python `assert cond`, C `<assert.h>`.",
         _ => {
             eprintln!("Unknown diagnostic code `{code}`.");
-            eprintln!("Supported codes: E001, E002, E003, E004, E005, E006, E007, E012, E013, W001, W002, W003, W004, W005, RETURN, TEST, ASSERT");
+            eprintln!("Supported codes: E001..E007, E012..E019, W001..W014, RETURN, TEST, ASSERT");
             return 1;
         }
     };

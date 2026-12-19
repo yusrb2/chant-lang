@@ -2469,7 +2469,10 @@ fn extract_shared_global_inits(
         .collect()
 }
 
-/// Compiles a validated Chant AST via optimized IR into minimal dependency-free C99 source.
+/// Stage 4 of the staged lowering pipeline:
+/// compiles a validated Chant AST through Stages 2–3 (IR lowering & optimization) into
+/// minimal C99 source with ZST elimination, auto-shrunk enum tags, string interning,
+/// jump-table `switch` lowering, and tail-call `goto` lowering (when no `defer`s are active).
 pub fn emit_c(checked: &CheckedProgram<'_>) -> String {
     let ir = chant_core::compile_to_ir(checked);
     emit_c_from_ir(&ir)
@@ -7937,7 +7940,9 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
                 };
                 format!("{fn_name}({l_c}, ({r_s}).ptr, ({r_s}).len)")
             }
-            BinOp::Eq | BinOp::Ne | BinOp::Is if self.val_type(lhs) == Type::Text => {
+            BinOp::Eq | BinOp::Ne | BinOp::Is
+                if matches!(self.val_type(lhs), Type::Text | Type::Slice) =>
+            {
                 let is_ne = op == BinOp::Ne;
                 let lit_pair = match (lhs, rhs) {
                     (_, IrValue::ConstText(lit)) => Some((lhs, lit)),
@@ -9107,6 +9112,44 @@ show "[total]"
             c_code.contains("chant_task_sum_tail(double v_n, double v_acc)"),
             "ZST parameter `u: ()` should be eliminated from C signature:\n{c_code}"
         );
+    }
+
+    #[test]
+    fn golden_snapshot_critical_c_patterns() {
+        let src = r#"
+enum State:
+    Idle
+    Busy
+
+task div_step(n: NUMBER, d: NUMBER) -> NUMBER:
+    if [n] <= 0:
+        return call chant_div_wrap([n], [d])
+    return call div_step([n] - 1, [d])
+
+task chant_div_wrap(a: NUMBER, b: NUMBER) -> NUMBER:
+    return [a] / [b]
+
+mut k: NUMBER = 5
+mut d: NUMBER = 2
+mut st: State = State.Busy
+match [st]:
+    State.Idle -> show "idle"
+    State.Busy -> show "busy"
+res: NUMBER = call div_step([k], [d])
+show "[res]"
+"#;
+        let checked = compile_frontend(src).expect("frontend");
+        let c_code = emit_c(&checked);
+        for pat in [
+            "#define CHANT_UNLIKELY(x)",
+            "typedef uint8_t chant_enum_State;",
+            "switch ((int)",
+            "__chant_tail_start:;",
+            "goto __chant_tail_start;",
+            "chant_div_guard(",
+        ] {
+            assert!(c_code.contains(pat), "missing golden C pattern `{pat}` in:\n{c_code}");
+        }
     }
 }
 

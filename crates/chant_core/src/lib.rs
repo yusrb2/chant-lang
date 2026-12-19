@@ -14,14 +14,18 @@ use crate::diagnostics::Diagnostic;
 use crate::ir::IrProgram;
 pub use loader::{compile_loaded, load_sources, FileDiagnostic, LoadedFile, LoadedSources};
 
-/// Runs the full Chant frontend pipeline (`lex -> parse -> check`).
+/// Runs Stage 1 of the Chant staged lowering pipeline (`lex -> parse -> static AST analysis`):
+/// type checking, purity (`[pure]`), definite assignment (`[E019]`), move semantics (`[E018]`),
+/// `#[must_close]` (`[W013]`), and lints (`[W001]`–`[W014]`).
 pub fn compile_frontend<'src>(source: &'src str) -> Result<CheckedProgram<'src>, Vec<Diagnostic>> {
     let tokens = lexer::tokenize(source)?;
     let program = parser::parse(&tokens)?;
     checker::check(program)
 }
 
-/// Lowers a validated Chant AST to typed IR and runs all optimization passes.
+/// Runs Stages 2–3 of the Chant staged lowering pipeline:
+/// - Stage 2 (`ir::lower_to_ir`): control-flow desugaring (`if let`, `let ... else`, UFCS) and `defer` lowering.
+/// - Stage 3 (`ir_opt::optimize_ir`): constant/`[pure]` folding, CSE, DCE, and dead-task elimination.
 pub fn compile_to_ir(checked: &CheckedProgram<'_>) -> IrProgram {
     let mut ir = ir::lower_to_ir(checked);
     ir_opt::optimize_ir(&mut ir);
@@ -1471,5 +1475,34 @@ if [a] == [b]:
             "expected W014 in {:?}",
             flt_checked.warnings
         );
+    }
+
+    #[test]
+    fn golden_snapshot_three_part_diagnostics() {
+        let uam_src = "#[move_only]\ntask mk() -> NUMBER:\n    return 1\na: NUMBER = call mk()\nb: NUMBER = [a]\nshow \"[a] [b]\"\n";
+        let e018 = compile_frontend(uam_src)
+            .unwrap_err()
+            .into_iter()
+            .find(|d| d.code == "E018")
+            .expect("E018")
+            .render(uam_src, "golden.chs");
+        assert!(e018.contains("[E018] Line 6 | Use After Move"), "{e018}");
+        assert!(e018.contains("--> golden.chs:6:6"), "{e018}");
+        assert!(e018.contains("Reason: Variable `a` was already moved on line 5"), "{e018}");
+        assert!(e018.contains("How to fix: Pass a borrowed view instead or call `[a].clone()`"), "{e018}");
+        assert!(e018.contains("Tip: jalankan 'chant explain E018'"), "{e018}");
+
+        let uninit_src = "x: NUMBER\nshow \"[x]\"\n";
+        let e019 = compile_frontend(uninit_src)
+            .unwrap_err()
+            .into_iter()
+            .find(|d| d.code == "E019")
+            .expect("E019")
+            .render(uninit_src, "golden.chs");
+        assert!(e019.contains("[E019] Line 2 | Use of Uninitialized Variable"), "{e019}");
+        assert!(e019.contains("--> golden.chs:2:6"), "{e019}");
+        assert!(e019.contains("Reason: Variable `x` is read before being initialized."), "{e019}");
+        assert!(e019.contains("How to fix: Assign a value to `x` on all paths"), "{e019}");
+        assert!(e019.contains("Tip: jalankan 'chant explain E019'"), "{e019}");
     }
 }
