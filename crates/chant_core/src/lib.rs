@@ -1616,4 +1616,80 @@ show "[r]"
             );
         }
     }
+
+    #[test]
+    fn generics_monomorphization_and_contracts() {
+        let src = r#"
+contract Printable:
+    fmt_val
+
+task fmt_val(n: NUMBER) -> TEXT:
+    return "[n]"
+
+task identity<T>(x: T) -> T:
+    return [x]
+
+task render_with<T: Printable>(v: T) -> TEXT:
+    return call fmt_val([v])
+
+a: call identity(42)
+b: call identity("hi")
+c: call render_with([a])
+show "[b] [c]"
+"#;
+        let checked = compile_frontend(src).expect("generic program should type-check");
+        assert!(
+            checked
+                .mono_instantiations
+                .iter()
+                .any(|(n, tys)| n == "identity" && tys == &[ast::Type::Number]),
+            "expected identity__NUMBER instantiation"
+        );
+        assert!(
+            checked
+                .mono_instantiations
+                .iter()
+                .any(|(n, tys)| n == "identity" && tys == &[ast::Type::Text]),
+            "expected identity__TEXT instantiation"
+        );
+        let ir_prog = ir::lower_to_ir(&checked);
+        assert!(ir_prog.tasks.iter().any(|t| t.name == "identity__NUMBER"));
+        assert!(ir_prog.tasks.iter().any(|t| t.name == "identity__TEXT"));
+        assert!(ir_prog.tasks.iter().any(|t| t.name == "render_with__NUMBER"));
+        assert!(!ir_prog.tasks.iter().any(|t| t.name == "identity"));
+
+        let bad_contract = r#"
+contract Printable:
+    fmt_val
+
+task fmt_val(n: NUMBER) -> TEXT:
+    return "[n]"
+
+task render_with<T: Printable>(v: T) -> TEXT:
+    return call fmt_val([v])
+
+bad: call render_with(true)
+show "[bad]"
+"#;
+        let errs = compile_frontend(bad_contract).expect_err("unsatisfied contract should fail");
+        assert!(
+            errs.iter().any(|d| d.code == "E001" && d.title.contains("Contract")),
+            "expected contract error, got: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn manifest_parses_optional_entry() {
+        let toml = r#"
+[package]
+name = "demo-app"
+version = "0.1.0"
+entry = "src/main.chs"
+
+[dependencies]
+"#;
+        let m = pkg::Manifest::parse(toml).expect("manifest with entry should parse");
+        assert_eq!(m.entry.as_deref(), Some("src/main.chs"));
+        assert!(m.render().contains("entry = \"src/main.chs\""));
+    }
 }

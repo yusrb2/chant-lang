@@ -1979,6 +1979,7 @@ fn block_is_pure<'a>(
             StmtKind::Break { .. } | StmtKind::Skip { .. } => {}
             StmtKind::Task { .. }
             | StmtKind::Enum { .. }
+            | StmtKind::Contract { .. }
             | StmtKind::Import { .. }
             | StmtKind::Test { .. }
             | StmtKind::Bench { .. }
@@ -4859,7 +4860,7 @@ impl<'a, 'src> DryRunner<'a, 'src> {
                     return SimFlow::Stop(format!("line {line}: assertion failed"));
                 }
             }
-            StmtKind::AssertEq { .. } => {}
+            StmtKind::AssertEq { .. } | StmtKind::Contract { .. } => {}
         }
         if let Some(msg) = self.stopped.take() {
             return SimFlow::Stop(msg);

@@ -143,27 +143,32 @@ fn visit_module(
 
     for &stmt_id in &program.root {
         if let StmtKind::Import { path, path_span } = program.stmt(stmt_id).kind {
-            let joined = match crate::pkg::resolve_package_import(
-                path,
-                state.project_root.as_deref(),
-                state.vendor_root.as_deref(),
-                &state.cache_root,
-            ) {
-                Ok(Some(resolved)) => resolved,
-                Ok(None) => base_dir.join(path),
-                Err(msg) => {
-                    state.errors.push(FileDiagnostic {
-                        path: display_path.clone(),
-                        source: source.clone(),
-                        diag: Diagnostic::error(
-                            "E011",
-                            "Package Import Resolution Failed",
-                            msg,
-                            "Check `chant.toml`, `chant.lock`, or run `chant sync` / `chant vendor`.",
-                            path_span,
-                        ),
-                    });
-                    continue;
+            let joined = if let Some(std_rel) = path.strip_prefix("std/") {
+                resolve_stdlib_import(std_rel, state.project_root.as_deref(), &base_dir)
+                    .unwrap_or_else(|| base_dir.join(path))
+            } else {
+                match crate::pkg::resolve_package_import(
+                    path,
+                    state.project_root.as_deref(),
+                    state.vendor_root.as_deref(),
+                    &state.cache_root,
+                ) {
+                    Ok(Some(resolved)) => resolved,
+                    Ok(None) => base_dir.join(path),
+                    Err(msg) => {
+                        state.errors.push(FileDiagnostic {
+                            path: display_path.clone(),
+                            source: source.clone(),
+                            diag: Diagnostic::error(
+                                "E011",
+                                "Package Import Resolution Failed",
+                                msg,
+                                "Check `chant.toml`, `chant.lock`, or run `chant sync` / `chant vendor`.",
+                                path_span,
+                            ),
+                        });
+                        continue;
+                    }
                 }
             };
             let dep_canon = match fs::canonicalize(&joined) {
@@ -238,6 +243,49 @@ fn visit_module(
     });
 }
 
+fn resolve_stdlib_import(
+    std_rel: &str,
+    project_root: Option<&Path>,
+    base_dir: &Path,
+) -> Option<PathBuf> {
+    let clean = std_rel.trim_end_matches(".chs");
+    if clean.is_empty() || clean.contains("..") || clean.starts_with('/') {
+        return None;
+    }
+    let rel_chs = format!("{clean}.chs");
+
+    if let Some(env_dir) = std::env::var_os("CHANT_STDLIB_DIR") {
+        let p1 = PathBuf::from(&env_dir).join("std").join(&rel_chs);
+        if p1.is_file() {
+            return Some(p1);
+        }
+        let p2 = PathBuf::from(&env_dir).join(&rel_chs);
+        if p2.is_file() {
+            return Some(p2);
+        }
+    }
+
+    for start in [project_root, Some(base_dir)].into_iter().flatten() {
+        let mut cur = Some(start);
+        while let Some(dir) = cur {
+            let candidate = dir.join("stdlib").join("std").join(&rel_chs);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+            cur = dir.parent();
+        }
+    }
+
+    let manifest_stdlib = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../stdlib/std")
+        .join(&rel_chs);
+    if manifest_stdlib.is_file() {
+        return Some(manifest_stdlib);
+    }
+
+    None
+}
+
 /// Parses and merges all modules inside [`LoadedSources`] and runs the Chant type/guardrail checker.
 pub fn compile_loaded<'src>(
     loaded: &'src LoadedSources,
@@ -306,8 +354,12 @@ pub fn compile_loaded<'src>(
                 StmtKind::Import { .. } => {
                     // Already resolved during `load_sources`.
                 }
+                StmtKind::Test { .. } | StmtKind::Bench { .. } if !is_entry => {
+                    // Inline tests/benchmarks in imported modules are skipped during entry compilation.
+                }
                 StmtKind::Task { .. }
                 | StmtKind::Enum { .. }
+                | StmtKind::Contract { .. }
                 | StmtKind::Decl { mutable: false, .. }
                 | StmtKind::Calc { .. } => {
                     merged.root.push(rebased_id);
@@ -723,6 +775,7 @@ fn rebase_stmt<'src>(stmt: &Stmt<'src>, expr_offset: u32, stmt_offset: u32) -> S
             attrs,
             name,
             name_span,
+            generics,
             params,
             return_ty,
             return_span,
@@ -731,10 +784,20 @@ fn rebase_stmt<'src>(stmt: &Stmt<'src>, expr_offset: u32, stmt_offset: u32) -> S
             attrs: *attrs,
             name,
             name_span: *name_span,
+            generics: generics.clone(),
             params: params.clone(),
             return_ty: *return_ty,
             return_span: *return_span,
             body: body.iter().copied().map(rs).collect(),
+        },
+        StmtKind::Contract {
+            name,
+            name_span,
+            methods,
+        } => StmtKind::Contract {
+            name,
+            name_span: *name_span,
+            methods: methods.clone(),
         },
         StmtKind::Do { name, name_span } => StmtKind::Do {
             name,

@@ -60,6 +60,7 @@ pub fn cmd_init(args: &[String]) -> i32 {
     let manifest = Manifest {
         name: pkg_name.clone(),
         version: "0.1.0".to_string(),
+        entry: None,
         dependencies: Vec::new(),
     };
 

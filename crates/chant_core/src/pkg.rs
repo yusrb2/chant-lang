@@ -272,6 +272,7 @@ pub struct DependencySpec {
 pub struct Manifest {
     pub name: String,
     pub version: String,
+    pub entry: Option<String>,
     pub dependencies: Vec<DependencySpec>,
 }
 
@@ -280,6 +281,7 @@ impl Manifest {
         let mut section = String::new();
         let mut name: Option<String> = None;
         let mut version: Option<String> = None;
+        let mut entry: Option<String> = None;
         let mut deps: BTreeMap<String, DependencySpec> = BTreeMap::new();
 
         for (idx, raw_line) in content.lines().enumerate() {
@@ -318,6 +320,13 @@ impl Manifest {
                             return Err(format!("chant.toml:{line_no}: `version` cannot be empty"));
                         }
                         version = Some(parsed);
+                    }
+                    "entry" => {
+                        let parsed = parse_toml_string(val, line_no, "chant.toml")?;
+                        if parsed.trim().is_empty() {
+                            return Err(format!("chant.toml:{line_no}: `entry` cannot be empty"));
+                        }
+                        entry = Some(parsed);
                     }
                     other => {
                         return Err(format!(
@@ -396,6 +405,7 @@ impl Manifest {
         Ok(Self {
             name: pkg_name,
             version: pkg_version,
+            entry,
             dependencies: deps.into_values().collect(),
         })
     }
@@ -405,6 +415,9 @@ impl Manifest {
         out.push_str("[package]\n");
         out.push_str(&format!("name = \"{}\"\n", escape_toml_str(&self.name)));
         out.push_str(&format!("version = \"{}\"\n", escape_toml_str(&self.version)));
+        if let Some(entry) = &self.entry {
+            out.push_str(&format!("entry = \"{}\"\n", escape_toml_str(entry)));
+        }
         out.push_str("\n[dependencies]\n");
         let mut sorted = self.dependencies.clone();
         sorted.sort_by(|a, b| a.name.cmp(&b.name));
@@ -1232,6 +1245,7 @@ local-lib = { path = "../chs-local" }
         let manifest = Manifest {
             name: "app".to_string(),
             version: "0.1.0".to_string(),
+            entry: None,
             dependencies: vec![DependencySpec {
                 name: "demo-lib".to_string(),
                 source: DepSource::Git {

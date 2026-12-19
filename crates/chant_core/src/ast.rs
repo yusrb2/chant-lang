@@ -497,6 +497,14 @@ pub struct TaskParam<'src> {
     pub ty_span: Span,
 }
 
+/// Generic type parameter on a `task` (e.g. `<T>` or `<R: Reader>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GenericParam<'src> {
+    pub name: &'src str,
+    pub name_span: Span,
+    pub contract: Option<(&'src str, Span)>,
+}
+
 /// Single arm inside a `match` statement.
 #[derive(Debug, Clone)]
 pub struct MatchArm<'src> {
@@ -723,10 +731,16 @@ pub enum StmtKind<'src> {
         attrs: TaskAttrs,
         name: &'src str,
         name_span: Span,
+        generics: Vec<GenericParam<'src>>,
         params: Vec<TaskParam<'src>>,
         return_ty: Option<TypeSpec<'src>>,
         return_span: Option<Span>,
         body: Vec<StmtId>,
+    },
+    Contract {
+        name: &'src str,
+        name_span: Span,
+        methods: Vec<(&'src str, Span)>,
     },
     Enum {
         name: &'src str,

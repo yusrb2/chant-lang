@@ -7617,7 +7617,7 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
                         let e_c = self.val_to_c(expected);
                         (
                             format!("(strcmp({a_c}, {e_c}) == 0)"),
-                            "\"%s\"",
+                            "\\\"%s\\\"",
                             a_c,
                             e_c,
                         )
@@ -7627,7 +7627,7 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
                         let e_s = self.val_as_slice_expr(expected);
                         (
                             format!("chant_slice_eq({a_s}, {e_s})"),
-                            "\"%.*s\"",
+                            "\\\"%.*s\\\"",
                             format!("(int)({a_s}).len, ({a_s}).ptr"),
                             format!("(int)({e_s}).len, ({e_s}).ptr"),
                         )

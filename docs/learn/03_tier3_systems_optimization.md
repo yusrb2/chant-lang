@@ -30,3 +30,5 @@ chant inspect script.chs "Option<bool>"
 - `chant run --trace-mem script.chs`: prints `[chant:trace-mem]` arena allocation, peak bytes, and `arena_reset` counts to `stderr` (0 byte overhead without `--trace-mem`).
 - `chant bench script.chs [--filter <substr>]`: runs embedded `bench "name":` blocks using `black_box(x)` and reports `ns/op`, `allocs/op`, and `bytes/op`.
 - `chant test script.chs [--filter <substr>]`: runs inline `test "desc":` blocks with `assert` and `assert_eq(actual, expected)` (excluded from `chant build --release`).
+- Generic `task<T>` and static `contract`: compile-time monomorphization to concrete C functions (`<task>__<Type>`) with zero vtables, zero boxing, and zero runtime dispatch overhead.
+- Packages (`chant.toml`, `chant.lock`, `chant vendor`): deterministic Git/path dependency management with SHA-256 tree checksums.

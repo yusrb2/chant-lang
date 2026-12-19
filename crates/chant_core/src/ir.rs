@@ -397,6 +397,7 @@ struct Lowerer<'a, 'src> {
     next_temp: u32,
     scopes: Vec<Vec<ScopedVar>>,
     loop_depth: usize,
+    active_type_params: Vec<(String, Type)>,
 }
 
 /// Stage 2 of the staged lowering pipeline:
@@ -408,6 +409,7 @@ pub fn lower_to_ir(checked: &CheckedProgram<'_>) -> IrProgram {
         next_temp: 0,
         scopes: vec![Vec::with_capacity(16)],
         loop_depth: 0,
+        active_type_params: Vec::new(),
     };
 
     let root = checked.program.root.clone();
@@ -416,12 +418,16 @@ pub fn lower_to_ir(checked: &CheckedProgram<'_>) -> IrProgram {
         if let StmtKind::Task {
             attrs,
             name,
+            generics,
             params,
             return_ty,
             body,
             ..
         } = &checked.program.stmt(id).kind
         {
+            if !generics.is_empty() {
+                continue;
+            }
             let mut visiting = std::collections::HashSet::new();
             let is_pure = crate::checker::task_body_is_pure(&checked.program, name, &mut visiting);
             let mut task_scope = Vec::with_capacity(params.len());
@@ -446,6 +452,60 @@ pub fn lower_to_ir(checked: &CheckedProgram<'_>) -> IrProgram {
                 return_ty: return_ty.map(|rt| lowerer.resolve_type_spec(rt)),
                 body: task_body,
             });
+        }
+    }
+
+    // Emit monomorphized specializations for generic tasks.
+    for (base_name, concrete_types) in &checked.mono_instantiations {
+        for &id in &root {
+            if let StmtKind::Task {
+                attrs,
+                name,
+                generics,
+                params,
+                return_ty,
+                body,
+                ..
+            } = &checked.program.stmt(id).kind
+            {
+                if *name != base_name.as_str() || generics.is_empty() {
+                    continue;
+                }
+                lowerer.active_type_params = generics
+                    .iter()
+                    .zip(concrete_types.iter())
+                    .map(|(gp, &ty)| (gp.name.to_string(), ty))
+                    .collect();
+                let mangled =
+                    crate::checker::mangle_generic_name(name, concrete_types, &checked.enums);
+                let mut visiting = std::collections::HashSet::new();
+                let is_pure =
+                    crate::checker::task_body_is_pure(&checked.program, name, &mut visiting);
+                let mut task_scope = Vec::with_capacity(params.len());
+                let mut ir_params = Vec::with_capacity(params.len());
+                for p in params {
+                    let resolved_ty = lowerer.resolve_type_spec(p.ty);
+                    task_scope.push(ScopedVar {
+                        name: p.name.to_string(),
+                        ty: resolved_ty,
+                    });
+                    ir_params.push((p.name.to_string(), resolved_ty));
+                }
+                let saved_scopes = std::mem::replace(&mut lowerer.scopes, vec![task_scope]);
+                let mut task_body = Vec::with_capacity(body.len() * 2);
+                lowerer.lower_block(body, &mut task_body);
+                lowerer.scopes = saved_scopes;
+                lowerer.active_type_params.clear();
+                tasks.push(IrTask {
+                    name: mangled,
+                    attrs: *attrs,
+                    is_pure,
+                    params: ir_params,
+                    return_ty: return_ty.map(|rt| lowerer.resolve_type_spec(rt)),
+                    body: task_body,
+                });
+                break;
+            }
         }
     }
 
@@ -502,13 +562,22 @@ impl<'a, 'src> Lowerer<'a, 'src> {
     fn resolve_type_spec(&self, spec: TypeSpec<'_>) -> Type {
         match spec {
             TypeSpec::Known(ty) => ty,
-            TypeSpec::Named(name) => self
-                .checked
-                .enums
-                .iter()
-                .position(|e| e.name == name)
-                .map(|idx| Type::Enum(idx as u16))
-                .unwrap_or(Type::Text),
+            TypeSpec::Named(name) => {
+                if let Some((_, ty)) = self
+                    .active_type_params
+                    .iter()
+                    .rev()
+                    .find(|(gp, _)| gp == name)
+                {
+                    return *ty;
+                }
+                self.checked
+                    .enums
+                    .iter()
+                    .position(|e| e.name == name)
+                    .map(|idx| Type::Enum(idx as u16))
+                    .unwrap_or(Type::Text)
+            }
         }
     }
 
@@ -585,7 +654,8 @@ impl<'a, 'src> Lowerer<'a, 'src> {
             StmtKind::Task { .. }
             | StmtKind::Test { .. }
             | StmtKind::Bench { .. }
-            | StmtKind::Enum { .. } => {
+            | StmtKind::Enum { .. }
+            | StmtKind::Contract { .. } => {
                 // Emitted into `IrProgram::enums` / `tasks` / `tests` before lowering `main`.
             }
 
@@ -1178,12 +1248,18 @@ impl<'a, 'src> Lowerer<'a, 'src> {
             }
 
             StmtKind::Call { name, args, .. } => {
+                let target_name = self
+                    .checked
+                    .mono_stmt_call_targets
+                    .get(&stmt_id.0)
+                    .cloned()
+                    .unwrap_or_else(|| name.to_string());
                 let mut ir_args = Vec::with_capacity(args.len());
                 for a in args {
                     ir_args.push(self.lower_expr(a, out));
                 }
                 out.push(IrInstr::CallTask {
-                    name: name.to_string(),
+                    name: target_name,
                     args: ir_args,
                 });
             }
@@ -1709,12 +1785,18 @@ impl<'a, 'src> Lowerer<'a, 'src> {
                 for a in args {
                     ir_args.push(self.lower_expr(a, out));
                 }
+                let target_name = self
+                    .checked
+                    .mono_call_targets
+                    .get(&expr_id.0)
+                    .cloned()
+                    .unwrap_or_else(|| name.to_string());
                 let dst = self.alloc_temp();
                 out.push(IrInstr::AssignTemp {
                     dst,
                     ty,
                     op: IrOp::Call {
-                        name: name.to_string(),
+                        name: target_name,
                         args: ir_args,
                     },
                 });

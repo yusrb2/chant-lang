@@ -28,6 +28,9 @@ pub struct CheckedProgram<'src> {
     pub warnings: Vec<Diagnostic>,
     pub embedded_assets: Vec<Vec<u8>>,
     pub embedded_asset_ids: std::collections::HashMap<u32, u32>,
+    pub mono_instantiations: Vec<(String, Vec<Type>)>,
+    pub mono_call_targets: std::collections::HashMap<u32, String>,
+    pub mono_stmt_call_targets: std::collections::HashMap<u32, String>,
 }
 
 struct ExprEval {
@@ -55,6 +58,12 @@ impl InitState {
 struct TaskSig<'src> {
     name: &'src str,
     span: Span,
+    generics: Vec<crate::ast::GenericParam<'src>>,
+    raw_params: Vec<crate::ast::TaskParam<'src>>,
+    raw_return_ty: Option<TypeSpec<'src>>,
+    raw_return_span: Option<Span>,
+    body: Vec<StmtId>,
+    attrs: crate::ast::TaskAttrs,
     params: Vec<(&'src str, Type, Span)>,
     return_ty: Option<Type>,
     returns_tainted_from_body: bool,
@@ -67,6 +76,14 @@ struct Checker<'src> {
     program: Program<'src>,
     enums: Vec<EnumDef>,
     enum_spans: Vec<Span>,
+    contracts: Vec<(&'src str, Span, Vec<&'src str>)>,
+    active_type_params: Vec<(&'src str, Type)>,
+    mono_instantiations: Vec<(String, Vec<Type>)>,
+    mono_instantiated_names: std::collections::HashSet<String>,
+    mono_call_targets: std::collections::HashMap<u32, String>,
+    mono_stmt_call_targets: std::collections::HashMap<u32, String>,
+    mono_sigs: std::collections::HashMap<String, (Vec<(&'src str, Type, Span)>, Option<Type>, bool, u64)>,
+    mono_recursion_depth: usize,
     symbols: Vec<Symbol<'src>>,
     sym_reads: Vec<usize>,
     sym_writes: Vec<usize>,
@@ -107,6 +124,14 @@ pub fn check<'src>(program: Program<'src>) -> Result<CheckedProgram<'src>, Vec<D
         program,
         enums: Vec::new(),
         enum_spans: Vec::new(),
+        contracts: Vec::new(),
+        active_type_params: Vec::new(),
+        mono_instantiations: Vec::new(),
+        mono_instantiated_names: std::collections::HashSet::new(),
+        mono_call_targets: std::collections::HashMap::new(),
+        mono_stmt_call_targets: std::collections::HashMap::new(),
+        mono_sigs: std::collections::HashMap::new(),
+        mono_recursion_depth: 0,
         symbols: Vec::with_capacity(sym_cap),
         sym_reads: Vec::with_capacity(sym_cap),
         sym_writes: Vec::with_capacity(sym_cap),
@@ -139,6 +164,7 @@ pub fn check<'src>(program: Program<'src>) -> Result<CheckedProgram<'src>, Vec<D
 
     let root_ids = checker.program.root.clone();
     checker.register_enums(&root_ids);
+    checker.register_contracts(&root_ids);
     checker.register_tasks(&root_ids);
     for &id in &root_ids {
         match &checker.program.stmt(id).kind {
@@ -268,6 +294,9 @@ pub fn check<'src>(program: Program<'src>) -> Result<CheckedProgram<'src>, Vec<D
             warnings,
             embedded_assets: checker.embedded_assets,
             embedded_asset_ids: checker.embedded_asset_ids,
+            mono_instantiations: checker.mono_instantiations,
+            mono_call_targets: checker.mono_call_targets,
+            mono_stmt_call_targets: checker.mono_stmt_call_targets,
         })
     } else {
         Err(errors)
@@ -389,6 +418,14 @@ impl<'src> Checker<'src> {
         match spec {
             TypeSpec::Known(ty) => Some(ty),
             TypeSpec::Named(name) => {
+                if let Some((_, ty)) = self
+                    .active_type_params
+                    .iter()
+                    .rev()
+                    .find(|(gp, _)| *gp == name)
+                {
+                    return Some(*ty);
+                }
                 if let Some((idx, _)) = self
                     .enums
                     .iter()
@@ -413,12 +450,50 @@ impl<'src> Checker<'src> {
     fn resolve_type_spec_silent(&self, spec: TypeSpec<'src>) -> Option<Type> {
         match spec {
             TypeSpec::Known(ty) => Some(ty),
-            TypeSpec::Named(name) => self
-                .enums
-                .iter()
-                .enumerate()
-                .find(|(_, e)| e.name == name)
-                .map(|(idx, _)| Type::Enum(idx as u16)),
+            TypeSpec::Named(name) => {
+                if let Some((_, ty)) = self
+                    .active_type_params
+                    .iter()
+                    .rev()
+                    .find(|(gp, _)| *gp == name)
+                {
+                    return Some(*ty);
+                }
+                self.enums
+                    .iter()
+                    .enumerate()
+                    .find(|(_, e)| e.name == name)
+                    .map(|(idx, _)| Type::Enum(idx as u16))
+            }
+        }
+    }
+
+    fn register_contracts(&mut self, root_ids: &[StmtId]) {
+        for &id in root_ids {
+            if let StmtKind::Contract {
+                name,
+                name_span,
+                methods,
+            } = self.program.stmt(id).kind.clone()
+            {
+                if let Some((_, prev_span, _)) = self.contracts.iter().find(|(c, _, _)| *c == name)
+                {
+                    let prev_line = prev_span.line;
+                    self.diags.push(Diagnostic::error(
+                        "E008",
+                        "Duplicate Contract Definition",
+                        format!("Contract `{name}` was already defined on line {prev_line}."),
+                        "Give each `contract` a unique name.",
+                        name_span,
+                    ));
+                } else {
+                    self.contracts.push((
+                        name,
+                        name_span,
+                        methods.into_iter().map(|(m, _)| m).collect(),
+                    ));
+                }
+            }
         }
     }
 
@@ -475,10 +550,11 @@ impl<'src> Checker<'src> {
                 attrs,
                 name,
                 name_span,
+                generics,
                 params,
                 return_ty,
                 return_span,
-                ..
+                body,
             } = self.program.stmt(id).kind.clone()
             {
                 if let Some(prev) = self.tasks.iter().find(|t| t.name == name) {
@@ -490,9 +566,9 @@ impl<'src> Checker<'src> {
                         "Give each `task` a unique name.",
                         name_span,
                     ));
-                } else {
+                } else if generics.is_empty() {
                     let mut sig_params = Vec::with_capacity(params.len());
-                    for p in params {
+                    for p in &params {
                         let resolved = self
                             .resolve_type_spec(p.ty, p.ty_span)
                             .unwrap_or(Type::Text);
@@ -504,8 +580,45 @@ impl<'src> Checker<'src> {
                     self.tasks.push(TaskSig {
                         name,
                         span: name_span,
+                        generics,
+                        raw_params: params,
+                        raw_return_ty: return_ty,
+                        raw_return_span: return_span,
+                        body,
+                        attrs,
                         params: sig_params,
                         return_ty: resolved_ret,
+                        returns_tainted_from_body: false,
+                        shell_sink_param_mask: 0,
+                        must_close: attrs.must_close,
+                        move_only: attrs.move_only || attrs.must_close,
+                    });
+                } else {
+                    // Generic template task: validate contract bounds and defer type resolution to call sites.
+                    for gp in &generics {
+                        if let Some((cname, cspan)) = gp.contract {
+                            if !self.contracts.iter().any(|(c, _, _)| *c == cname) {
+                                self.diags.push(Diagnostic::error(
+                                    "E001",
+                                    "Unknown Contract",
+                                    format!("Contract `{cname}` in generic bound `{}: {cname}` is not defined.", gp.name),
+                                    format!("Define `contract {cname}:` at the top level before using it as a bound."),
+                                    cspan,
+                                ));
+                            }
+                        }
+                    }
+                    self.tasks.push(TaskSig {
+                        name,
+                        span: name_span,
+                        generics,
+                        raw_params: params,
+                        raw_return_ty: return_ty,
+                        raw_return_span: return_span,
+                        body,
+                        attrs,
+                        params: Vec::new(),
+                        return_ty: None,
                         returns_tainted_from_body: false,
                         shell_sink_param_mask: 0,
                         must_close: attrs.must_close,
@@ -1870,6 +1983,7 @@ impl<'src> Checker<'src> {
                 attrs,
                 name,
                 name_span,
+                generics,
                 params,
                 return_ty,
                 return_span,
@@ -1883,6 +1997,9 @@ impl<'src> Checker<'src> {
                         "Move this `task` definition to the top level of the file.",
                         name_span,
                     ));
+                    return;
+                }
+                if !generics.is_empty() {
                     return;
                 }
                 let global_consts: Vec<usize> = self
@@ -2089,6 +2206,18 @@ impl<'src> Checker<'src> {
                         "`enum` Must Be Top-Level",
                         "`enum` definitions cannot be nested inside blocks.",
                         "Move this `enum` definition to the top level of the file.",
+                        name_span,
+                    ));
+                }
+            }
+
+            StmtKind::Contract { name_span, .. } => {
+                if depth > 0 {
+                    self.diags.push(Diagnostic::error(
+                        "E010",
+                        "`contract` Must Be Top-Level",
+                        "`contract` definitions cannot be nested inside blocks.",
+                        "Move this `contract` definition to the top level of the file.",
                         name_span,
                     ));
                 }
@@ -2486,8 +2615,10 @@ impl<'src> Checker<'src> {
                 name_span,
                 args,
             } => {
-                let _ = self.check_task_call(name, name_span, &args, false);
+                let _ = self.check_task_call(name, name_span, &args, false, None, Some(stmt_id));
                 if !self.suppress_shadow_warnings
+                    && !self.in_defer
+                    && !is_handle_closer_name(name)
                     && self.tasks.iter().any(|t| t.name == name)
                     && task_body_is_pure(
                         &self.program,
@@ -3844,7 +3975,7 @@ impl<'src> Checker<'src> {
                 name,
                 name_span,
                 args,
-            } => self.check_task_call(name, name_span, &args, true),
+            } => self.check_task_call(name, name_span, &args, true, Some(expr_id), None),
             ExprKind::Binary { op, lhs, rhs } => {
                 let l = self.check_expr(lhs);
                 let r = self.check_expr(rhs);
@@ -4032,6 +4163,8 @@ impl<'src> Checker<'src> {
         name_span: Span,
         args: &[ExprId],
         expect_value: bool,
+        call_expr_id: Option<ExprId>,
+        call_stmt_id: Option<StmtId>,
     ) -> ExprEval {
         let mut arg_evals = Vec::with_capacity(args.len());
         let mut any_tainted = false;
@@ -4175,10 +4308,266 @@ impl<'src> Checker<'src> {
             };
         };
 
-        let expected_params = self.tasks[sig_idx].params.clone();
-        let return_ty = self.tasks[sig_idx].return_ty;
-        let body_tainted = self.tasks[sig_idx].returns_tainted_from_body;
-        let sink_mask = self.tasks[sig_idx].shell_sink_param_mask;
+        let (expected_params, return_ty, body_tainted, sink_mask) =
+            if !self.tasks[sig_idx].generics.is_empty() {
+                let generics = self.tasks[sig_idx].generics.clone();
+                let raw_params = self.tasks[sig_idx].raw_params.clone();
+                let raw_return_ty = self.tasks[sig_idx].raw_return_ty;
+                let raw_return_span = self.tasks[sig_idx].raw_return_span;
+                let body = self.tasks[sig_idx].body.clone();
+                let attrs = self.tasks[sig_idx].attrs;
+                let task_span = self.tasks[sig_idx].span;
+
+                if arg_evals.len() != raw_params.len() {
+                    self.diags.push(Diagnostic::error(
+                        "E001",
+                        "Task Argument Count Mismatch",
+                        format!(
+                            "Generic task `{name}` expects {} argument(s), but got {}.",
+                            raw_params.len(),
+                            arg_evals.len()
+                        ),
+                        format!("Pass {} argument(s) to `{name}(...)`.", raw_params.len()),
+                        name_span,
+                    ));
+                    return ExprEval {
+                        ty: None,
+                        tainted: any_tainted,
+                    };
+                }
+
+                // Infer concrete type arguments from parameter type annotations.
+                let mut concrete_types: Vec<Option<Type>> = vec![None; generics.len()];
+                for (p, (_, ev)) in raw_params.iter().zip(arg_evals.iter()) {
+                    if let (TypeSpec::Named(tname), Some(arg_ty)) = (p.ty, ev.ty) {
+                        if let Some(g_idx) = generics.iter().position(|g| g.name == tname) {
+                            if let Some(prev_ty) = concrete_types[g_idx] {
+                                if prev_ty != arg_ty {
+                                    let prev_s = self.fmt_ty(prev_ty);
+                                    let got_s = self.fmt_ty(arg_ty);
+                                    self.diags.push(Diagnostic::error(
+                                        "E001",
+                                        "Generic Type Inference Mismatch",
+                                        format!(
+                                            "Type parameter `{tname}` of `{name}` inferred as both `{prev_s}` and `{got_s}`."
+                                        ),
+                                        "Pass arguments of matching types for the same generic parameter.",
+                                        name_span,
+                                    ));
+                                    return ExprEval {
+                                        ty: None,
+                                        tainted: any_tainted,
+                                    };
+                                }
+                            } else {
+                                concrete_types[g_idx] = Some(arg_ty);
+                            }
+                        }
+                    }
+                }
+
+                let mut resolved_generics = Vec::with_capacity(generics.len());
+                for (g_idx, gp) in generics.iter().enumerate() {
+                    let Some(ty) = concrete_types[g_idx] else {
+                        self.diags.push(Diagnostic::error(
+                            "E001",
+                            "Cannot Infer Generic Type",
+                            format!(
+                                "Could not infer type parameter `{}` in call to generic task `{name}`.",
+                                gp.name
+                            ),
+                            "Ensure all generic type parameters appear in task parameter types.",
+                            name_span,
+                        ));
+                        return ExprEval {
+                            ty: None,
+                            tainted: any_tainted,
+                        };
+                    };
+                    resolved_generics.push(ty);
+                }
+
+                // Verify contract bounds statically (no vtables / no dynamic dispatch).
+                for (gp, &concrete_ty) in generics.iter().zip(resolved_generics.iter()) {
+                    if let Some((contract_name, _)) = gp.contract {
+                        if let Some((_, _, methods)) = self
+                            .contracts
+                            .iter()
+                            .find(|(c, _, _)| *c == contract_name)
+                            .cloned()
+                        {
+                            let ty_disp = self.fmt_ty(concrete_ty);
+                            let ty_prefix = ty_disp.to_lowercase();
+                            for method in methods {
+                                let satisfied = self.tasks.iter().any(|t| {
+                                    (t.name == method
+                                        && t.params
+                                            .first()
+                                            .is_some_and(|p| p.1 == concrete_ty))
+                                        || t.name == format!("{ty_prefix}_{method}")
+                                });
+                                if !satisfied {
+                                    self.diags.push(Diagnostic::error(
+                                        "E001",
+                                        "Contract Bound Not Satisfied",
+                                        format!(
+                                            "Type `{ty_disp}` does not satisfy contract `{contract_name}` required by `{name}` (missing task `{method}({ty_disp})` or `{ty_prefix}_{method}`).",
+                                        ),
+                                        format!(
+                                            "Define `task {method}(x: {ty_disp})` or `task {ty_prefix}_{method}(x: {ty_disp})`."
+                                        ),
+                                        name_span,
+                                    ));
+                                    return ExprEval {
+                                        ty: None,
+                                        tainted: any_tainted,
+                                    };
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let mangled = mangle_generic_name(name, &resolved_generics, &self.enums);
+                if let Some(eid) = call_expr_id {
+                    self.mono_call_targets.insert(eid.0, mangled.clone());
+                }
+                if let Some(sid) = call_stmt_id {
+                    self.mono_stmt_call_targets.insert(sid.0, mangled.clone());
+                }
+
+                if !self.mono_instantiated_names.contains(&mangled) {
+                    if self.mono_recursion_depth >= 16 {
+                        self.diags.push(Diagnostic::error(
+                            "E020",
+                            "Infinite Generic Instantiation",
+                            format!(
+                                "Generic task `{name}` exceeded maximum monomorphization depth (16) while instantiating `{mangled}`."
+                            ),
+                            "Ensure recursive generic calls terminate with a concrete base case.",
+                            name_span,
+                        ));
+                        return ExprEval {
+                            ty: None,
+                            tainted: any_tainted,
+                        };
+                    }
+
+                    self.mono_instantiated_names.insert(mangled.clone());
+                    self.mono_instantiations
+                        .push((name.to_string(), resolved_generics.clone()));
+
+                    let saved_tp_len = self.active_type_params.len();
+                    for (gp, &ty) in generics.iter().zip(resolved_generics.iter()) {
+                        self.active_type_params.push((gp.name, ty));
+                    }
+                    self.mono_recursion_depth += 1;
+
+                    let concrete_params: Vec<(&'src str, Type, Span)> = raw_params
+                        .iter()
+                        .map(|p| {
+                            (
+                                p.name,
+                                self.resolve_type_spec(p.ty, p.ty_span).unwrap_or(Type::Text),
+                                p.name_span,
+                            )
+                        })
+                        .collect();
+                    let concrete_ret = raw_return_ty.and_then(|rt| {
+                        self.resolve_type_spec(rt, raw_return_span.unwrap_or(task_span))
+                    });
+
+                    // Pre-register signature so recursive calls within the same specialization find it.
+                    self.mono_sigs.insert(
+                        mangled.clone(),
+                        (concrete_params.clone(), concrete_ret, false, 0),
+                    );
+
+                    let global_consts: Vec<usize> = self
+                        .scopes
+                        .first()
+                        .map(|s| {
+                            s.iter()
+                                .copied()
+                                .filter(|&idx| !self.symbols[idx].mutable)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let saved_scopes = std::mem::replace(
+                        &mut self.scopes,
+                        vec![global_consts, Vec::new()],
+                    );
+                    let saved_loop_depth = self.loop_depth;
+                    let saved_loop_labels = std::mem::take(&mut self.loop_labels);
+                    let saved_scope_label = std::mem::replace(
+                        &mut self.current_scope_label,
+                        format!("task {mangled}"),
+                    );
+                    let saved_task_ret = self.current_task_return.take();
+                    let saved_task_taint = self.current_task_tainted_return;
+                    let saved_task_params = std::mem::replace(
+                        &mut self.current_task_params,
+                        concrete_params.iter().map(|(n, _, _)| *n).collect(),
+                    );
+                    self.loop_depth = 0;
+                    self.current_task_return =
+                        Some((concrete_ret, raw_return_span.unwrap_or(task_span)));
+                    self.current_task_tainted_return = false;
+
+                    for (p_name, p_ty, p_span) in &concrete_params {
+                        self.declare(Symbol {
+                            name: p_name,
+                            ty: *p_ty,
+                            mutable: false,
+                            tainted: false,
+                            scope: self.current_scope_label.clone(),
+                            span: *p_span,
+                        });
+                    }
+                    self.check_block(&body, 1);
+                    if concrete_ret.is_some()
+                        && !block_definitely_returns(&self.program, &body, &self.enums)
+                    {
+                        self.diags.push(Diagnostic::error(
+                            "E001",
+                            "Missing Return Statement",
+                            format!(
+                                "Task `{name}` declares a return type but does not return a value on all code paths."
+                            ),
+                            format!("Ensure every path in task `{name}` ends with `return <expr>`."),
+                            raw_return_span.unwrap_or(task_span),
+                        ));
+                    }
+                    let mono_tainted = self.current_task_tainted_return;
+                    self.mono_sigs.insert(
+                        mangled.clone(),
+                        (concrete_params.clone(), concrete_ret, mono_tainted, 0),
+                    );
+
+                    self.current_task_tainted_return = saved_task_taint;
+                    self.current_task_params = saved_task_params;
+                    self.current_task_return = saved_task_ret;
+                    self.current_scope_label = saved_scope_label;
+                    self.loop_depth = saved_loop_depth;
+                    self.loop_labels = saved_loop_labels;
+                    self.scopes = saved_scopes;
+                    self.mono_recursion_depth -= 1;
+                    self.active_type_params.truncate(saved_tp_len);
+                    let _ = attrs;
+                }
+
+                self.mono_sigs
+                    .get(&mangled)
+                    .cloned()
+                    .unwrap_or_default()
+            } else {
+                (
+                    self.tasks[sig_idx].params.clone(),
+                    self.tasks[sig_idx].return_ty,
+                    self.tasks[sig_idx].returns_tainted_from_body,
+                    self.tasks[sig_idx].shell_sink_param_mask,
+                )
+            };
 
         if arg_evals.len() != expected_params.len() {
             self.diags.push(Diagnostic::error(
@@ -4901,5 +5290,30 @@ pub fn analyze_stack_frame_budget(
         ))
     } else {
         None
+    }
+}
+
+pub fn mangle_generic_name(base: &str, types: &[Type], enums: &[EnumDef]) -> String {
+    let parts: Vec<String> = types.iter().map(|t| mangle_type_part(*t, enums)).collect();
+    format!("{base}__{}", parts.join("_"))
+}
+
+fn mangle_type_part(ty: Type, enums: &[EnumDef]) -> String {
+    match ty {
+        Type::Text => "TEXT".to_string(),
+        Type::Number => "NUMBER".to_string(),
+        Type::Flag => "FLAG".to_string(),
+        Type::Slice => "SLICE".to_string(),
+        Type::Unit => "UNIT".to_string(),
+        Type::List(None) => "LIST".to_string(),
+        Type::List(Some(ElemType::Text)) => "LIST_TEXT".to_string(),
+        Type::List(Some(ElemType::Number)) => "LIST_NUMBER".to_string(),
+        Type::List(Some(ElemType::Flag)) => "LIST_FLAG".to_string(),
+        Type::MapText => "MAP_TEXT".to_string(),
+        Type::MapNumber => "MAP_NUMBER".to_string(),
+        Type::Enum(id) => enums
+            .get(id as usize)
+            .map(|e| format!("ENUM_{}", e.name))
+            .unwrap_or_else(|| format!("ENUM_{id}")),
     }
 }

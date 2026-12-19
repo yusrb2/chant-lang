@@ -405,6 +405,14 @@ impl<'a, 'src> Parser<'a, 'src> {
             {
                 self.parse_enum()
             }
+            TokenKind::Ident("contract")
+                if !matches!(
+                    self.peek(1).kind,
+                    TokenKind::Colon | TokenKind::Eq | TokenKind::PlusEq | TokenKind::PlusPlus
+                ) =>
+            {
+                self.parse_contract()
+            }
             TokenKind::Ident("match")
                 if !matches!(
                     self.peek(1).kind,
@@ -2783,6 +2791,65 @@ impl<'a, 'src> Parser<'a, 'src> {
         };
         self.advance();
 
+        let mut generics = Vec::new();
+        if self.at(TokenKind::Lt) {
+            self.advance();
+            while !self.at(TokenKind::Gt) && !self.at(TokenKind::Eof) && !self.at(TokenKind::Newline) {
+                let g_tok = self.current();
+                let TokenKind::Ident(g_name) = g_tok.kind else {
+                    self.diags.push(Diagnostic::error(
+                        "P033",
+                        "Expected Generic Type Parameter Name",
+                        "Generic parameters use `<T>` or `<R: Contract>`.",
+                        "Write e.g. `task id<T>(x: T) -> T:`.",
+                        g_tok.span,
+                    ));
+                    return None;
+                };
+                self.advance();
+                let contract = if self.at(TokenKind::Colon) {
+                    self.advance();
+                    let c_tok = self.current();
+                    let TokenKind::Ident(c_name) = c_tok.kind else {
+                        self.diags.push(Diagnostic::error(
+                            "P033",
+                            "Expected Contract Name After `:`",
+                            "Generic contract bounds use `<T: ContractName>`.",
+                            "Write e.g. `<R: Reader>`.",
+                            c_tok.span,
+                        ));
+                        return None;
+                    };
+                    self.advance();
+                    Some((c_name, c_tok.span))
+                } else {
+                    None
+                };
+                generics.push(crate::ast::GenericParam {
+                    name: g_name,
+                    name_span: g_tok.span,
+                    contract,
+                });
+                if self.at(TokenKind::Comma) {
+                    self.advance();
+                } else {
+                    break;
+                }
+            }
+            if !self.at(TokenKind::Gt) {
+                let t = self.current();
+                self.diags.push(Diagnostic::error(
+                    "P033",
+                    "Expected `>` After Generic Parameters",
+                    "Close generic parameter list with `>`.",
+                    "Write `>`.",
+                    t.span,
+                ));
+                return None;
+            }
+            self.advance();
+        }
+
         let mut params = Vec::new();
         if self.at(TokenKind::LParen) {
             self.advance();
@@ -2867,6 +2934,7 @@ impl<'a, 'src> Parser<'a, 'src> {
                 attrs,
                 name,
                 name_span: name_tok.span,
+                generics,
                 params,
                 return_ty,
                 return_span,
@@ -3003,6 +3071,89 @@ impl<'a, 'src> Parser<'a, 'src> {
                 body,
             },
             span: bench_tok.span.merge(end_span),
+        }))
+    }
+
+    fn parse_contract(&mut self) -> Option<StmtId> {
+        let c_tok = self.advance();
+        let name_tok = self.current();
+        let TokenKind::Ident(name) = name_tok.kind else {
+            self.diags.push(Diagnostic::error(
+                "P056",
+                "Expected Contract Name After `contract`",
+                "Contract definitions use `contract Reader:`.",
+                "Write `contract Reader:` followed by indented method names.",
+                name_tok.span,
+            ));
+            return None;
+        };
+        self.advance();
+        if !self.at(TokenKind::Colon) {
+            let t = self.current();
+            self.diags.push(Diagnostic::error(
+                "P056",
+                "Expected `:` After Contract Name",
+                format!("Expected `:` after `contract {name}`."),
+                format!("Write `contract {name}:`."),
+                t.span,
+            ));
+            return None;
+        }
+        self.advance();
+        if !self.expect_line_end("`contract` header") {
+            return None;
+        }
+        self.skip_newlines();
+        if !self.at(TokenKind::Indent) {
+            let t = self.current();
+            self.diags.push(Diagnostic::error(
+                "P056",
+                "Expected Indented Methods in `contract`",
+                format!("Expected indented required method names inside `contract {name}`."),
+                "Indent each required method name by 4 spaces.",
+                t.span,
+            ));
+            return None;
+        }
+        self.advance();
+        let mut methods = Vec::new();
+        let mut end_span = name_tok.span;
+        loop {
+            self.skip_newlines();
+            if self.at(TokenKind::Dedent) || self.at(TokenKind::Eof) {
+                if self.at(TokenKind::Dedent) {
+                    self.advance();
+                }
+                break;
+            }
+            if matches!(self.current().kind, TokenKind::Ident("task")) {
+                self.advance();
+            }
+            let m_tok = self.current();
+            let TokenKind::Ident(m_name) = m_tok.kind else {
+                self.diags.push(Diagnostic::error(
+                    "P056",
+                    "Expected Method Name in `contract`",
+                    "Each line inside `contract` must name a required task/method.",
+                    "Write e.g. `read_into`.",
+                    m_tok.span,
+                ));
+                return None;
+            };
+            self.advance();
+            methods.push((m_name, m_tok.span));
+            end_span = m_tok.span;
+            while !self.at(TokenKind::Newline) && !self.at(TokenKind::Eof) && !self.at(TokenKind::Dedent) {
+                self.advance();
+            }
+        }
+        Some(self.program.alloc_stmt(Stmt {
+            kind: StmtKind::Contract {
+                name,
+                name_span: name_tok.span,
+                methods,
+            },
+            span: c_tok.span.merge(end_span),
         }))
     }
 

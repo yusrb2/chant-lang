@@ -40,4 +40,14 @@ task label(s: Status) -> TEXT:
 - Zero-copy slices: `sub: SLICE = [text][0..5]`.
 - F-string / `[var]` interpolation: `show f"value = {res}"` or `show "value = [res]"`.
 
+### Standard Library Imports (`std/*`)
+
+Import built-in standard modules directly:
+
+```chant
+import "std/time"
+import "std/os"
+import "std/net"
+```
+
 Next: [Tier 2: Memory & Resource Discipline](./02_tier2_memory_discipline.md)

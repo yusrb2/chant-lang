@@ -21,6 +21,7 @@ Chant (`.chs`) is a compiled scripting language written in Rust (`1.1.0`) that t
 | `crates/chant_core/` | Lexer, parser, AST, type checker, taint analyzer, IR, and diagnostics. |
 | `crates/chant_codegen/` | C backend code generator (`c_backend.rs`) and Rust inspection emitter (`rust_peek.rs`). |
 | `examples/` | Reference `.chs` programs and CLI utility examples. |
+| `stdlib/` | Built-in standard modules (`std/time`, `std/os`, `std/net`). |
 | `docs/` | Language specification ([LANGUAGE.md](docs/LANGUAGE.md)). |
 | `scripts/` | Benchmark and maintenance scripts (`bench.sh`). |
 | `Makefile` | Common build, script check, and benchmark targets. |
