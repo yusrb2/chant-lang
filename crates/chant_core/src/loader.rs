@@ -409,6 +409,11 @@ fn rebase_expr<'src>(expr: &Expr<'src>, expr_offset: u32) -> Expr<'src> {
             index: reb(*index),
             default: default.map(|d| reb(d)),
         },
+        ExprKind::SliceRange { target, start, end } => ExprKind::SliceRange {
+            target: reb(*target),
+            start: start.map(|s| reb(s)),
+            end: end.map(|e| reb(e)),
+        },
         ExprKind::EnumVariant {
             enum_name,
             enum_span,
@@ -533,8 +538,8 @@ fn rebase_stmt<'src>(stmt: &Stmt<'src>, expr_offset: u32, stmt_offset: u32) -> S
             duration: re(*duration),
             unit: *unit,
         },
-        StmtKind::Break => StmtKind::Break,
-        StmtKind::Skip => StmtKind::Skip,
+        StmtKind::Break { label } => StmtKind::Break { label: *label },
+        StmtKind::Skip { label } => StmtKind::Skip { label: *label },
         StmtKind::Add {
             value,
             list,
@@ -554,12 +559,14 @@ fn rebase_stmt<'src>(stmt: &Stmt<'src>, expr_offset: u32, stmt_offset: u32) -> S
             list_span: *list_span,
         },
         StmtKind::Each {
+            label,
             item,
             item_span,
             list,
             list_span,
             body,
         } => StmtKind::Each {
+            label: *label,
             item,
             item_span: *item_span,
             list,
@@ -567,19 +574,22 @@ fn rebase_stmt<'src>(stmt: &Stmt<'src>, expr_offset: u32, stmt_offset: u32) -> S
             body: body.iter().copied().map(rs).collect(),
         },
         StmtKind::EachFileLine {
+            label,
             item,
             item_span,
             path,
             guard,
             body,
         } => StmtKind::EachFileLine {
+            label: *label,
             item,
             item_span: *item_span,
             path: re(*path),
             guard: rg(guard),
             body: body.iter().copied().map(rs).collect(),
         },
-        StmtKind::Repeat { kind, body } => StmtKind::Repeat {
+        StmtKind::Repeat { label, kind, body } => StmtKind::Repeat {
+            label: *label,
             kind: match kind {
                 crate::ast::RepeatKind::Forever => crate::ast::RepeatKind::Forever,
                 crate::ast::RepeatKind::Times(c) => crate::ast::RepeatKind::Times(re(*c)),
@@ -703,6 +713,9 @@ fn rebase_stmt<'src>(stmt: &Stmt<'src>, expr_offset: u32, stmt_offset: u32) -> S
         },
         StmtKind::Return { value } => StmtKind::Return {
             value: value.map(re),
+        },
+        StmtKind::Defer { body } => StmtKind::Defer {
+            body: body.iter().copied().map(rs).collect(),
         },
         StmtKind::Import { path, path_span } => StmtKind::Import {
             path,
@@ -828,6 +841,15 @@ fn rebase_stmt<'src>(stmt: &Stmt<'src>, expr_offset: u32, stmt_offset: u32) -> S
                     span: arm.span,
                 })
                 .collect(),
+        },
+        StmtKind::LetElse {
+            pattern,
+            expr,
+            else_body,
+        } => StmtKind::LetElse {
+            pattern: pattern.clone(),
+            expr: re(*expr),
+            else_body: else_body.iter().map(|s| rs(*s)).collect(),
         },
     };
     Stmt {

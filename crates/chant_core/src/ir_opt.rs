@@ -52,8 +52,8 @@ fn block_is_pure(instrs: &[IrInstr], pure_tasks: &HashSet<String>) -> bool {
             },
             IrInstr::DeclVar { .. }
             | IrInstr::AssignVar { .. }
-            | IrInstr::Break
-            | IrInstr::Continue
+            | IrInstr::Break(_)
+            | IrInstr::Continue(_)
             | IrInstr::Return { .. } => {}
             IrInstr::If {
                 then_body,
@@ -71,7 +71,8 @@ fn block_is_pure(instrs: &[IrInstr], pure_tasks: &HashSet<String>) -> bool {
             }
             IrInstr::Repeat { body, .. }
             | IrInstr::Each { body, .. }
-            | IrInstr::EachMap { body, .. } => {
+            | IrInstr::EachMap { body, .. }
+            | IrInstr::Defer(body) => {
                 if !block_is_pure(body, pure_tasks) {
                     return false;
                 }
@@ -227,7 +228,8 @@ pub fn reachable_task_names(ir: &IrProgram, include_tests: bool) -> HashSet<Stri
                 }
                 IrInstr::Each { body, .. }
                 | IrInstr::EachMap { body, .. }
-                | IrInstr::Repeat { body, .. } => scan_block(body, out),
+                | IrInstr::Repeat { body, .. }
+                | IrInstr::Defer(body) => scan_block(body, out),
                 IrInstr::EachFileLine { guard, body, .. } => {
                     scan_guard(guard, out);
                     scan_block(body, out);
@@ -547,7 +549,7 @@ fn fold_block(
                 });
             }
 
-            IrInstr::Repeat { kind, body } => {
+            IrInstr::Repeat { label, kind, body } => {
                 let kind = match kind {
                     IrRepeatKind::Forever => IrRepeatKind::Forever,
                     IrRepeatKind::Times(c) => {
@@ -565,12 +567,14 @@ fn fold_block(
                     stats,
                 );
                 out.push(IrInstr::Repeat {
+                    label,
                     kind,
                     body: child_body,
                 });
             }
 
             IrInstr::Each {
+                label,
                 item,
                 item_ty,
                 list,
@@ -589,6 +593,7 @@ fn fold_block(
                     stats,
                 );
                 out.push(IrInstr::Each {
+                    label,
                     item,
                     item_ty,
                     list,
@@ -597,6 +602,7 @@ fn fold_block(
             }
 
             IrInstr::EachFileLine {
+                label,
                 item,
                 path,
                 guard,
@@ -616,6 +622,7 @@ fn fold_block(
                     stats,
                 );
                 out.push(IrInstr::EachFileLine {
+                    label,
                     item,
                     path,
                     guard,
@@ -916,6 +923,7 @@ fn fold_block(
             }
 
             IrInstr::EachMap {
+                label,
                 item,
                 map,
                 val_ty,
@@ -933,6 +941,7 @@ fn fold_block(
                     stats,
                 );
                 out.push(IrInstr::EachMap {
+                    label,
                     item,
                     map,
                     val_ty,
@@ -973,13 +982,25 @@ fn fold_block(
                 let val = val.map(|v| resolve_val(&v, const_temps, const_vars, stats));
                 out.push(IrInstr::Return { val, ty });
             }
+            IrInstr::Defer(body) => {
+                let mut child_body = Vec::with_capacity(body.len());
+                fold_block(
+                    body,
+                    &mut const_temps.clone(),
+                    &mut const_vars.clone(),
+                    &mut not_origins.clone(),
+                    &mut child_body,
+                    stats,
+                );
+                out.push(IrInstr::Defer(child_body));
+            }
 
             IrInstr::Assert { cond, line } => {
                 let cond = resolve_val(&cond, const_temps, const_vars, stats);
                 out.push(IrInstr::Assert { cond, line });
             }
 
-            other @ (IrInstr::Break | IrInstr::Continue) => {
+            other @ (IrInstr::Break(_) | IrInstr::Continue(_)) => {
                 out.push(other);
             }
         }
@@ -1198,6 +1219,20 @@ fn fold_op(
                 elem_ty,
                 index: resolve_val(&index, const_temps, const_vars, stats),
                 default: default.map(|d| resolve_val(&d, const_temps, const_vars, stats)),
+            },
+            false,
+        ),
+        IrOp::SliceRange {
+            target,
+            target_is_slice,
+            start,
+            end,
+        } => (
+            IrOp::SliceRange {
+                target: resolve_val(&target, const_temps, const_vars, stats),
+                target_is_slice,
+                start: start.map(|s| resolve_val(&s, const_temps, const_vars, stats)),
+                end: end.map(|e| resolve_val(&e, const_temps, const_vars, stats)),
             },
             false,
         ),
@@ -1497,7 +1532,8 @@ fn count_instrs(instrs: &[IrInstr]) -> usize {
             }
             IrInstr::Each { body, .. }
             | IrInstr::EachMap { body, .. }
-            | IrInstr::Repeat { body, .. } => {
+            | IrInstr::Repeat { body, .. }
+            | IrInstr::Defer(body) => {
                 count += count_instrs(body);
             }
             _ => {}
@@ -1558,6 +1594,20 @@ fn mark_op_live(op: &IrOp, live_temps: &mut HashSet<u32>, live_vars: &mut HashSe
             mark_val_live(index, live_temps, live_vars);
             if let Some(d) = default {
                 mark_val_live(d, live_temps, live_vars);
+            }
+        }
+        IrOp::SliceRange {
+            target,
+            start,
+            end,
+            ..
+        } => {
+            mark_val_live(target, live_temps, live_vars);
+            if let Some(s) = start {
+                mark_val_live(s, live_temps, live_vars);
+            }
+            if let Some(e) = end {
+                mark_val_live(e, live_temps, live_vars);
             }
         }
         IrOp::Split { text: a, sep: b } | IrOp::Join { list: a, sep: b } => {
@@ -1728,7 +1778,7 @@ fn dce_block(
                 });
             }
 
-            IrInstr::Repeat { kind, body } => {
+            IrInstr::Repeat { label, kind, body } => {
                 let mut loop_out_temps = live_temps.clone();
                 let mut loop_out_vars = live_vars.clone();
                 for _ in 0..8 {
@@ -1756,12 +1806,14 @@ fn dce_block(
                 }
 
                 kept_rev.push(IrInstr::Repeat {
+                    label,
                     kind,
                     body: body_dce,
                 });
             }
 
             IrInstr::Each {
+                label,
                 item,
                 item_ty,
                 list,
@@ -1794,6 +1846,7 @@ fn dce_block(
                 mark_val_live(&list, live_temps, live_vars);
 
                 kept_rev.push(IrInstr::Each {
+                    label,
                     item,
                     item_ty,
                     list,
@@ -1802,6 +1855,7 @@ fn dce_block(
             }
 
             IrInstr::EachFileLine {
+                label,
                 item,
                 path,
                 guard,
@@ -1840,6 +1894,7 @@ fn dce_block(
                 mark_val_live(&path, live_temps, live_vars);
 
                 kept_rev.push(IrInstr::EachFileLine {
+                    label,
                     item,
                     path,
                     guard,
@@ -2172,6 +2227,7 @@ fn dce_block(
             }
 
             IrInstr::EachMap {
+                label,
                 item,
                 map,
                 val_ty,
@@ -2203,6 +2259,7 @@ fn dce_block(
                 live_vars.insert(map.clone());
 
                 kept_rev.push(IrInstr::EachMap {
+                    label,
                     item,
                     map,
                     val_ty,
@@ -2250,13 +2307,19 @@ fn dce_block(
                 }
                 kept_rev.push(IrInstr::Return { val, ty });
             }
+            IrInstr::Defer(body) => {
+                let body_dce = dce_block(body, live_temps, live_vars, pure_tasks, eliminated);
+                if !body_dce.is_empty() {
+                    kept_rev.push(IrInstr::Defer(body_dce));
+                }
+            }
 
             IrInstr::Assert { cond, line } => {
                 mark_val_live(&cond, live_temps, live_vars);
                 kept_rev.push(IrInstr::Assert { cond, line });
             }
 
-            other @ (IrInstr::Break | IrInstr::Continue) => {
+            other @ (IrInstr::Break(_) | IrInstr::Continue(_)) => {
                 kept_rev.push(other);
             }
         }
@@ -2355,15 +2418,17 @@ fn cse_pure_block(
                     arms,
                 });
             }
-            IrInstr::Repeat { kind, body } => {
+            IrInstr::Repeat { label, kind, body } => {
                 cache.clear();
                 let body_cse = cse_pure_block(body, pure_tasks, folded);
                 out.push(IrInstr::Repeat {
+                    label,
                     kind,
                     body: body_cse,
                 });
             }
             IrInstr::Each {
+                label,
                 item,
                 item_ty,
                 list,
@@ -2372,6 +2437,7 @@ fn cse_pure_block(
                 cache.clear();
                 let body_cse = cse_pure_block(body, pure_tasks, folded);
                 out.push(IrInstr::Each {
+                    label,
                     item,
                     item_ty,
                     list,
@@ -2379,6 +2445,7 @@ fn cse_pure_block(
                 });
             }
             IrInstr::EachFileLine {
+                label,
                 item,
                 path,
                 guard,
@@ -2387,17 +2454,23 @@ fn cse_pure_block(
                 cache.clear();
                 let body_cse = cse_pure_block(body, pure_tasks, folded);
                 out.push(IrInstr::EachFileLine {
+                    label,
                     item,
                     path,
                     guard,
                     body: body_cse,
                 });
             }
+            IrInstr::Defer(body) => {
+                cache.clear();
+                let body_cse = cse_pure_block(body, pure_tasks, folded);
+                out.push(IrInstr::Defer(body_cse));
+            }
             other @ (IrInstr::DeclVar { .. }
             | IrInstr::Return { .. }
             | IrInstr::Assert { .. }
-            | IrInstr::Break
-            | IrInstr::Continue) => out.push(other),
+            | IrInstr::Break(_)
+            | IrInstr::Continue(_)) => out.push(other),
             other => {
                 cache.clear();
                 out.push(other);

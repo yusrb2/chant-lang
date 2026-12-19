@@ -182,7 +182,8 @@ fn any_instr_matches(ir: &IrProgram, pred: &dyn Fn(&IrInstr) -> bool) -> bool {
                 }
                 IrInstr::Each { body, .. }
                 | IrInstr::EachFileLine { body, .. }
-                | IrInstr::Repeat { body, .. } => {
+                | IrInstr::Repeat { body, .. }
+                | IrInstr::Defer(body) => {
                     if walk(body, pred) {
                         return true;
                     }
@@ -282,6 +283,12 @@ fn any_val_matches(ir: &IrProgram, pred: &dyn Fn(&IrValue) -> bool) -> bool {
                 default,
                 ..
             } => pred(list) || pred(index) || default.as_ref().is_some_and(pred),
+            IrOp::SliceRange {
+                target,
+                start,
+                end,
+                ..
+            } => pred(target) || start.as_ref().is_some_and(pred) || end.as_ref().is_some_and(pred),
         }
     }
     fn walk_guard(g: &IrGuard, pred: &dyn Fn(&IrValue) -> bool) -> bool {
@@ -314,7 +321,7 @@ fn any_val_matches(ir: &IrProgram, pred: &dyn Fn(&IrValue) -> bool) -> bool {
                 IrInstr::EachFileLine {
                     path, guard, body, ..
                 } => pred(path) || walk_guard(guard, pred) || walk(body, pred),
-                IrInstr::Repeat { kind, body } => {
+                IrInstr::Repeat { kind, body, .. } => {
                     let k_hit = match kind {
                         IrRepeatKind::Forever => false,
                         IrRepeatKind::Times(c) => pred(c),
@@ -386,12 +393,12 @@ fn any_val_matches(ir: &IrProgram, pred: &dyn Fn(&IrValue) -> bool) -> bool {
                 IrInstr::SplitDestruct {
                     text, sep, guard, ..
                 } => pred(text) || pred(sep) || walk_guard(guard, pred),
-                IrInstr::EachMap { body, .. } => walk(body, pred),
+                IrInstr::EachMap { body, .. } | IrInstr::Defer(body) => walk(body, pred),
                 IrInstr::Extract { source, guard, .. } => pred(source) || walk_guard(guard, pred),
                 IrInstr::Assert { cond, .. } => pred(cond),
                 IrInstr::CallTask { args, .. } => args.iter().any(pred),
                 IrInstr::Return { val: Some(v), .. } => pred(v),
-                IrInstr::Break | IrInstr::Continue | IrInstr::Return { val: None, .. } => false,
+                IrInstr::Break(_) | IrInstr::Continue(_) | IrInstr::Return { val: None, .. } => false,
             };
             if hit {
                 return true;
@@ -458,6 +465,20 @@ fn count_uses_block(instrs: &[IrInstr], uses: &mut HashMap<u32, usize>) {
                         count_val(d, uses);
                     }
                 }
+                IrOp::SliceRange {
+                    target,
+                    start,
+                    end,
+                    ..
+                } => {
+                    count_val(target, uses);
+                    if let Some(s) = start {
+                        count_val(s, uses);
+                    }
+                    if let Some(e) = end {
+                        count_val(e, uses);
+                    }
+                }
             },
             IrInstr::DeclVar { val, .. }
             | IrInstr::Show { val, .. }
@@ -496,7 +517,7 @@ fn count_uses_block(instrs: &[IrInstr], uses: &mut HashMap<u32, usize>) {
                 count_uses_guard(guard, uses);
                 count_uses_block(body, uses);
             }
-            IrInstr::Repeat { kind, body } => {
+            IrInstr::Repeat { kind, body, .. } => {
                 if let IrRepeatKind::Times(c) = kind {
                     count_val(c, uses);
                 }
@@ -603,7 +624,7 @@ fn count_uses_block(instrs: &[IrInstr], uses: &mut HashMap<u32, usize>) {
                 count_val(sep, uses);
                 count_uses_guard(guard, uses);
             }
-            IrInstr::EachMap { body, .. } => count_uses_block(body, uses),
+            IrInstr::EachMap { body, .. } | IrInstr::Defer(body) => count_uses_block(body, uses),
             IrInstr::Extract { source, guard, .. } => {
                 count_val(source, uses);
                 count_uses_guard(guard, uses);
@@ -615,7 +636,7 @@ fn count_uses_block(instrs: &[IrInstr], uses: &mut HashMap<u32, usize>) {
             }
             IrInstr::Return { val: Some(v), .. } => count_val(v, uses),
             IrInstr::Assert { cond, .. } => count_val(cond, uses),
-            IrInstr::Break | IrInstr::Continue | IrInstr::Return { val: None, .. } => {}
+            IrInstr::Break(_) | IrInstr::Continue(_) | IrInstr::Return { val: None, .. } => {}
         }
     }
 }
@@ -930,12 +951,12 @@ impl RustEmitter {
                 }
             }
 
-            IrInstr::Break => {
+            IrInstr::Break(_) => {
                 self.indent(level);
                 self.out.push_str("break;\n");
             }
 
-            IrInstr::Continue => {
+            IrInstr::Continue(_) => {
                 self.indent(level);
                 self.out.push_str("continue;\n");
             }
@@ -954,6 +975,11 @@ impl RustEmitter {
                 } else {
                     self.out.push_str("return;\n");
                 }
+            }
+            IrInstr::Defer(body) => {
+                self.indent(level);
+                self.out.push_str("// defer:\n");
+                self.emit_block(body, level);
             }
 
             IrInstr::ListAdd { list, val, .. } => {
@@ -991,6 +1017,7 @@ impl RustEmitter {
                 path,
                 guard,
                 body,
+                ..
             } => {
                 let path_rs = self.val_to_str_arg(path);
                 self.indent(level);
@@ -1022,7 +1049,7 @@ impl RustEmitter {
                 self.out.push_str("}\n");
             }
 
-            IrInstr::Repeat { kind, body } => {
+            IrInstr::Repeat { kind, body, .. } => {
                 self.indent(level);
                 match kind {
                     IrRepeatKind::Forever => self.out.push_str("loop {\n"),
@@ -1504,6 +1531,17 @@ impl RustEmitter {
                     None => "unwrap_or_default()".to_string(),
                 };
                 format!("({idx_rs} >= 0.0).then(|| {list_rs}.get(({idx_rs}) as usize)).flatten().cloned().{fallback}")
+            }
+            IrOp::SliceRange {
+                target,
+                start,
+                end,
+                ..
+            } => {
+                let t_rs = self.val_to_rust(target);
+                let s_rs = start.as_ref().map_or_else(|| "0".to_string(), |s| format!("({} as usize)", self.val_to_rust(s)));
+                let e_rs = end.as_ref().map_or_else(String::new, |e| format!("({} as usize)", self.val_to_rust(e)));
+                format!("&{t_rs}[{s_rs}..{e_rs}]")
             }
         }
     }

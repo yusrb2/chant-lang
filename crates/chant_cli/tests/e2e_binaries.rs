@@ -874,3 +874,107 @@ each [f] in [entries]:
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn e2e_syntax_slices_labels_defer_and_guards() {
+    let chant_bin = env!("CARGO_BIN_EXE_chant");
+    let tmp_dir = std::env::temp_dir().join(format!("chant_e2e_syntax_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).expect("create tmp dir");
+
+    let script = tmp_dir.join("syntax.chs");
+    let bin = tmp_dir.join("syntax_bin");
+    std::fs::write(
+        &script,
+        r#"enum State:
+    Ready
+    Busy
+
+task run_demo(st: State) -> NUMBER:
+    defer show "d1"
+    defer:
+        show "d2"
+    if let State.Ready = [st]:
+        show "iflet-ready"
+    else:
+        show "iflet-other"
+    let State.Ready = [st] else:
+        return 99
+    return 7
+
+s: TEXT = "abcdef"
+p1: SLICE = [s][1..4]
+p2: SLICE = [s][3..]
+p3: SLICE = [s][..2]
+p4: SLICE = [s][..]
+show "[p1]|[p2]|[p3]|[p4]"
+
+rows: LIST<NUMBER> = [1, 2, 3]
+mut hits: NUMBER = 0
+outer: each r in [rows]:
+    inner: repeat 3 times:
+        hits += 1
+        skip outer if [r] == 1
+        break outer if [r] == 2
+show "hits=[hits]"
+
+r_ok: NUMBER = call run_demo(State.Ready)
+r_busy: NUMBER = call run_demo(State.Busy)
+show "r=[r_ok],[r_busy]"
+"#,
+    )
+    .expect("write syntax.chs");
+
+    let check = std::process::Command::new(chant_bin)
+        .args(["check", "--strict", script.to_str().unwrap()])
+        .output()
+        .expect("run chant check --strict");
+    assert!(
+        check.status.success(),
+        "chant check --strict failed: {}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+
+    let build = std::process::Command::new(chant_bin)
+        .args(["build", script.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .output()
+        .expect("run chant build");
+    assert!(
+        build.status.success(),
+        "chant build failed: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    let run = std::process::Command::new(&bin)
+        .output()
+        .expect("run syntax_bin");
+    assert!(run.status.success());
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    let expected = "bcd|def|ab|abcdef\nhits=2\niflet-ready\nd2\nd1\niflet-other\nd2\nd1\nr=7,99\n";
+    assert_eq!(stdout, expected, "unexpected stdout: {stdout}");
+
+    // Verify `[pure]` rejects side effects inside `defer` with E014
+    let impure_defer = tmp_dir.join("impure_defer.chs");
+    std::fs::write(
+        &impure_defer,
+        r#"# @pure
+task pure_bad() -> NUMBER:
+    defer show "side-effect"
+    return 1
+"#,
+    )
+    .expect("write impure_defer.chs");
+    let pure_check = std::process::Command::new(chant_bin)
+        .args(["check", "--strict", impure_defer.to_str().unwrap()])
+        .output()
+        .expect("run chant check --strict on impure defer");
+    assert!(!pure_check.status.success(), "expected E014 on impure defer");
+    let pure_err = format!(
+        "{}{}",
+        String::from_utf8_lossy(&pure_check.stdout),
+        String::from_utf8_lossy(&pure_check.stderr)
+    );
+    assert!(pure_err.contains("E014"), "expected E014, got: {pure_err}");
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

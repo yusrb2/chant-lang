@@ -1014,4 +1014,109 @@ show "[a] [b]"
             ir.folded_constants
         );
     }
+
+    #[test]
+    fn slice_range_syntax_checks_types_and_w006() {
+        let valid = r#"
+s: TEXT = "abcdef"
+a: SLICE = [s][1..4]
+b: SLICE = [s][2..]
+c: SLICE = [s][..3]
+d: SLICE = [s][..]
+show "[a] [b] [c] [d]"
+"#;
+        let checked = compile_frontend(valid).expect("valid slice ranges must pass");
+        let _ = compile_to_ir(&checked);
+
+        let bad_bound = r#"
+s: TEXT = "abc"
+x: SLICE = [s]["0"..2]
+"#;
+        let errs = compile_frontend(bad_bound).unwrap_err();
+        assert!(errs.iter().any(|d| d.code == "E001"), "got: {errs:?}");
+
+        let dangling = r#"
+task make_slice() -> SLICE:
+    local: TEXT = "hello"
+    return [local][0..2]
+"#;
+        let checked_dangling = compile_frontend(dangling).expect("frontend passes with W006");
+        assert!(
+            checked_dangling.warnings.iter().any(|w| w.code == "W006"),
+            "expected W006 on local slice range, got: {:?}",
+            checked_dangling.warnings
+        );
+    }
+
+    #[test]
+    fn labeled_loops_validate_enclosing_labels() {
+        let valid = r#"
+nums: LIST<NUMBER> = [1, 2, 3]
+outer: each x in [nums]:
+    inner: repeat 3 times:
+        break outer if [x] == 2
+        skip inner
+"#;
+        let checked = compile_frontend(valid).expect("valid labeled loops must pass");
+        let _ = compile_to_ir(&checked);
+
+        let unknown = r#"
+nums: LIST<NUMBER> = [1, 2]
+outer: each x in [nums]:
+    break missing_lbl
+"#;
+        let errs = compile_frontend(unknown).unwrap_err();
+        assert!(errs.iter().any(|d| d.code == "E009"), "got: {errs:?}");
+    }
+
+    #[test]
+    fn defer_lowers_cleanly() {
+        let valid = r#"
+task work(flag: FLAG) -> NUMBER:
+    defer show "first"
+    defer:
+        show "second"
+    if [flag]:
+        return 1
+    return 0
+
+r: NUMBER = call work(true)
+show "[r]"
+"#;
+        let checked = compile_frontend(valid).expect("defer must pass");
+        let _ = compile_to_ir(&checked);
+    }
+
+    #[test]
+    fn if_let_and_let_else_validate_patterns_and_diverging_else() {
+        let valid = r#"
+enum Status:
+    Ok
+    Err
+
+task handle(st: Status) -> NUMBER:
+    if let Status.Ok = [st]:
+        show "ok"
+    else:
+        show "not ok"
+    let Status.Ok = [st] else:
+        return -1
+    return 0
+"#;
+        let checked = compile_frontend(valid).expect("if let and let else must pass");
+        let _ = compile_to_ir(&checked);
+
+        let non_div = r#"
+enum Status:
+    Ok
+    Err
+
+task bad(st: Status) -> NUMBER:
+    let Status.Ok = [st] else:
+        show "falls through"
+    return 0
+"#;
+        let errs = compile_frontend(non_div).unwrap_err();
+        assert!(errs.iter().any(|d| d.code == "E015"), "got: {errs:?}");
+    }
 }

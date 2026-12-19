@@ -56,6 +56,7 @@ struct Checker<'src> {
     expr_types: Vec<Type>,
     diags: Vec<Diagnostic>,
     loop_depth: usize,
+    loop_labels: Vec<Option<&'src str>>,
     current_scope_label: String,
     current_task_return: Option<(Option<Type>, Span)>,
     current_task_tainted_return: bool,
@@ -85,6 +86,7 @@ pub fn check<'src>(program: Program<'src>) -> Result<CheckedProgram<'src>, Vec<D
         expr_types: vec![Type::Text; expr_len],
         diags: Vec::new(),
         loop_depth: 0,
+        loop_labels: Vec::new(),
         current_scope_label: "main".to_string(),
         current_task_return: None,
         current_task_tainted_return: false,
@@ -495,8 +497,8 @@ impl<'src> Checker<'src> {
                 self.program.stmt(stmt_id).kind,
                 StmtKind::Stop { .. }
                     | StmtKind::Exit { .. }
-                    | StmtKind::Skip
-                    | StmtKind::Break
+                    | StmtKind::Skip { .. }
+                    | StmtKind::Break { .. }
                     | StmtKind::Return { .. }
             ) {
                 terminated = true;
@@ -1104,27 +1106,47 @@ impl<'src> Checker<'src> {
                 }
             }
 
-            StmtKind::Break => {
+            StmtKind::Break { label } => {
                 if self.loop_depth == 0 {
                     self.diags.push(Diagnostic::error(
                         "E009",
                         "Loop Control Outside `each` Loop",
-                        "Bare `stop` can only break out of an `each` loop.",
-                        "To exit the program, provide a message like `stop \"Reason\"`, or move `stop` inside an `each ... in ...:` loop.",
+                        "Bare `stop` or `break` can only break out of a loop.",
+                        "To exit the program, provide a message like `stop \"Reason\"`, or move `break` inside a loop.",
                         stmt.span,
                     ));
+                } else if let Some(lbl) = label {
+                    if !self.loop_labels.iter().any(|l| *l == Some(lbl)) {
+                        self.diags.push(Diagnostic::error(
+                            "E009",
+                            "Unknown Loop Label",
+                            format!("No enclosing loop with label `{lbl}`."),
+                            format!("Label an enclosing loop with `{lbl}: each ...:` or `{lbl}: repeat ...:`."),
+                            stmt.span,
+                        ));
+                    }
                 }
             }
 
-            StmtKind::Skip => {
+            StmtKind::Skip { label } => {
                 if self.loop_depth == 0 {
                     self.diags.push(Diagnostic::error(
                         "E009",
                         "Loop Control Outside `each` Loop",
-                        "`skip` can only skip iterations inside an `each` loop.",
-                        "Move `skip` inside an `each ... in ...:` loop, or use `or skip` on a risky operation.",
+                        "`skip` / `continue` can only skip iterations inside a loop.",
+                        "Move `skip` inside a loop, or use `or skip` on a risky operation.",
                         stmt.span,
                     ));
+                } else if let Some(lbl) = label {
+                    if !self.loop_labels.iter().any(|l| *l == Some(lbl)) {
+                        self.diags.push(Diagnostic::error(
+                            "E009",
+                            "Unknown Loop Label",
+                            format!("No enclosing loop with label `{lbl}`."),
+                            format!("Label an enclosing loop with `{lbl}: each ...:` or `{lbl}: repeat ...:`."),
+                            stmt.span,
+                        ));
+                    }
                 }
             }
 
@@ -1149,6 +1171,7 @@ impl<'src> Checker<'src> {
             }
 
             StmtKind::Each {
+                label,
                 item,
                 item_span,
                 list,
@@ -1212,12 +1235,15 @@ impl<'src> Checker<'src> {
                     span: item_span,
                 });
                 self.loop_depth += 1;
+                self.loop_labels.push(label);
                 self.check_block(&body, next_depth);
+                self.loop_labels.pop();
                 self.loop_depth -= 1;
                 self.pop_scope();
             }
 
             StmtKind::EachFileLine {
+                label,
                 item,
                 item_span,
                 path,
@@ -1252,12 +1278,14 @@ impl<'src> Checker<'src> {
                     span: item_span,
                 });
                 self.loop_depth += 1;
+                self.loop_labels.push(label);
                 self.check_block(&body, next_depth);
+                self.loop_labels.pop();
                 self.loop_depth -= 1;
                 self.pop_scope();
             }
 
-            StmtKind::Repeat { kind, body } => {
+            StmtKind::Repeat { label, kind, body } => {
                 match kind {
                     RepeatKind::Forever => {
                         if !block_has_daemon_pacing_or_exit(&self.program, &body) {
@@ -1291,7 +1319,9 @@ impl<'src> Checker<'src> {
 
                 self.push_scope();
                 self.loop_depth += 1;
+                self.loop_labels.push(label);
                 self.check_block(&body, next_depth);
+                self.loop_labels.pop();
                 self.loop_depth -= 1;
                 self.pop_scope();
             }
@@ -1496,6 +1526,7 @@ impl<'src> Checker<'src> {
                 let saved_scopes =
                     std::mem::replace(&mut self.scopes, vec![global_consts.clone(), Vec::new()]);
                 let saved_loop_depth = self.loop_depth;
+                let saved_loop_labels = std::mem::take(&mut self.loop_labels);
                 let saved_scope_label = std::mem::replace(
                     &mut self.current_scope_label,
                     format!("task {name}"),
@@ -1602,6 +1633,7 @@ impl<'src> Checker<'src> {
                 self.current_task_return = saved_task_ret;
                 self.current_scope_label = saved_scope_label;
                 self.loop_depth = saved_loop_depth;
+                self.loop_labels = saved_loop_labels;
                 self.scopes = saved_scopes;
             }
 
@@ -1866,6 +1898,63 @@ impl<'src> Checker<'src> {
                 }
             }
 
+            StmtKind::LetElse {
+                pattern,
+                expr,
+                else_body,
+            } => {
+                let next_depth = depth + 1;
+                self.check_depth(next_depth, stmt.span, "`let ... else` block");
+                let target_eval = self.check_expr(expr);
+                match (target_eval.ty, pattern) {
+                    (Some(Type::Enum(enum_id)), MatchPattern::EnumVariant { enum_name, enum_span, variant_name, variant_span }) => {
+                        let expected_name = &self.enums[enum_id as usize].name;
+                        if enum_name != expected_name {
+                            self.diags.push(Diagnostic::error(
+                                "E001",
+                                "Strict Type Lock Violation",
+                                format!("`let ... else` target has enum type `{expected_name}`, cannot match `{enum_name}`."),
+                                format!("Match against `{expected_name}.<VARIANT>`."),
+                                enum_span,
+                            ));
+                        } else if !self.enums[enum_id as usize].variants.iter().any(|v| v == variant_name) {
+                            self.diags.push(Diagnostic::error(
+                                "E007",
+                                "Undefined Enum Variant",
+                                format!("Enum `{expected_name}` has no variant `{variant_name}`."),
+                                format!("Check the variants of `{expected_name}`."),
+                                variant_span,
+                            ));
+                        }
+                    }
+                    (Some(Type::Number), MatchPattern::Num { .. })
+                    | (Some(Type::Text), MatchPattern::Text { .. })
+                    | (Some(_), MatchPattern::Wildcard(_)) => {}
+                    (Some(ty), _) => {
+                        self.diags.push(Diagnostic::error(
+                            "E001",
+                            "Strict Type Lock Violation",
+                            format!("`let ... else` pattern does not match expression type {ty}."),
+                            "Use a pattern matching the expression type (enum variant, number, or string).",
+                            stmt.span,
+                        ));
+                    }
+                    (None, _) => {}
+                }
+                self.push_scope();
+                self.check_block(&else_body, next_depth);
+                self.pop_scope();
+                if !block_diverges(&self.program, &else_body, &self.enums) {
+                    self.diags.push(Diagnostic::error(
+                        "E015",
+                        "Non-Diverging `let ... else` Fallback",
+                        "`let ... else` block must diverge and cannot fall through.",
+                        "End the `else` block with `return`, `stop`, `exit`, `break`, or `skip`.",
+                        stmt.span,
+                    ));
+                }
+            }
+
             StmtKind::Do { name, name_span } => {
                 let sig = self.tasks.iter().find(|t| t.name == name);
                 match sig {
@@ -1950,18 +2039,7 @@ impl<'src> Checker<'src> {
                         self.current_task_tainted_return |= eval.tainted;
                         if exp_ty == Type::Slice && !self.suppress_shadow_warnings {
                             let v_expr = self.program.expr(v);
-                            let local_dangling = match &v_expr.kind {
-                                ExprKind::Var(var_name) => {
-                                    !self.current_task_params.contains(var_name)
-                                        && self
-                                            .lookup(var_name)
-                                            .is_some_and(|idx| self.symbols[idx].scope == self.current_scope_label)
-                                }
-                                ExprKind::Str { parts, .. } => {
-                                    parts.iter().any(|p| matches!(p, crate::lexer::InterpPart::Var(_, _)))
-                                }
-                                _ => false,
-                            };
+                            let local_dangling = is_local_dangling_slice_expr(self, v);
                             if local_dangling {
                                 self.diags.push(Diagnostic::warning(
                                     "W006",
@@ -1988,6 +2066,10 @@ impl<'src> Checker<'src> {
                         }
                     }
                 }
+            }
+
+            StmtKind::Defer { body } => {
+                self.check_block(&body, depth);
             }
 
             StmtKind::Import { path_span, .. } => {
@@ -2392,6 +2474,7 @@ impl<'src> Checker<'src> {
                 let saved_scopes =
                     std::mem::replace(&mut self.scopes, vec![global_consts, Vec::new()]);
                 let saved_loop_depth = self.loop_depth;
+                let saved_loop_labels = std::mem::take(&mut self.loop_labels);
                 let saved_scope_label = std::mem::replace(
                     &mut self.current_scope_label,
                     format!("test \"{name}\""),
@@ -2403,6 +2486,7 @@ impl<'src> Checker<'src> {
                 self.in_test_block = saved_in_test;
                 self.current_scope_label = saved_scope_label;
                 self.loop_depth = saved_loop_depth;
+                self.loop_labels = saved_loop_labels;
                 self.scopes = saved_scopes;
             }
 
@@ -2674,6 +2758,49 @@ impl<'src> Checker<'src> {
                         ty: None,
                         tainted: false,
                     },
+                }
+            }
+            ExprKind::SliceRange { target, start, end } => {
+                let t_eval = self.check_expr(target);
+                let ok_t = match t_eval.ty {
+                    Some(Type::Text | Type::Slice) => true,
+                    Some(other) => {
+                        self.diags.push(Diagnostic::error(
+                            "E001",
+                            "Strict Type Lock Violation",
+                            format!("Slice range `[..]` requires TEXT or SLICE, found {other}."),
+                            "Slice a TEXT or SLICE expression, e.g. `s[0..5]`.",
+                            self.program.expr(target).span,
+                        ));
+                        false
+                    }
+                    None => false,
+                };
+                let mut ok_bounds = true;
+                for bound in [start, end].into_iter().flatten() {
+                    let b_eval = self.check_expr(bound);
+                    match b_eval.ty {
+                        Some(Type::Number) => {}
+                        Some(other) => {
+                            self.diags.push(Diagnostic::error(
+                                "E001",
+                                "Strict Type Lock Violation",
+                                format!("Slice range bound must be NUMBER, found {other}."),
+                                "Use a numeric index for slice bounds, e.g. `s[0..5]`.",
+                                self.program.expr(bound).span,
+                            ));
+                            ok_bounds = false;
+                        }
+                        None => ok_bounds = false,
+                    }
+                }
+                ExprEval {
+                    ty: if ok_t && ok_bounds {
+                        Some(Type::Slice)
+                    } else {
+                        None
+                    },
+                    tainted: t_eval.tainted,
                 }
             }
             ExprKind::ListAt {
@@ -3278,7 +3405,7 @@ fn block_has_daemon_pacing_or_exit<'src>(program: &Program<'src>, stmts: &[StmtI
     for &id in stmts {
         match &program.stmt(id).kind {
             StmtKind::Sleep { .. }
-            | StmtKind::Break
+            | StmtKind::Break { .. }
             | StmtKind::Stop { .. }
             | StmtKind::Exit { .. }
             | StmtKind::Return { .. } => return true,
@@ -3339,6 +3466,40 @@ fn guard_has_pacing_or_exit<'src>(program: &Program<'src>, guard: Option<&Guard>
         Some(Guard::Block { body, .. }) => block_has_daemon_pacing_or_exit(program, body),
         _ => false,
     }
+}
+
+fn block_diverges<'src>(program: &Program<'src>, stmts: &[StmtId], enums: &[EnumDef]) -> bool {
+    for &id in stmts {
+        match &program.stmt(id).kind {
+            StmtKind::Return { .. }
+            | StmtKind::Stop { .. }
+            | StmtKind::Exit { .. }
+            | StmtKind::Break { .. }
+            | StmtKind::Skip { .. } => return true,
+            StmtKind::If {
+                then_body,
+                else_body: Some(eb),
+                ..
+            } => {
+                if block_diverges(program, then_body, enums) && block_diverges(program, eb, enums) {
+                    return true;
+                }
+            }
+            StmtKind::LetElse { else_body, .. } => {
+                if block_diverges(program, else_body, enums) {
+                    return true;
+                }
+            }
+            StmtKind::Match { arms, .. } => {
+                if !arms.is_empty() && arms.iter().all(|a| block_diverges(program, &a.body, enums))
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 fn block_definitely_returns<'src>(
@@ -3415,6 +3576,22 @@ fn block_definitely_returns<'src>(
     false
 }
 
+fn is_local_dangling_slice_expr(checker: &Checker<'_>, expr_id: ExprId) -> bool {
+    match &checker.program.expr(expr_id).kind {
+        ExprKind::Var(var_name) => {
+            !checker.current_task_params.contains(var_name)
+                && checker
+                    .lookup(var_name)
+                    .is_some_and(|idx| checker.symbols[idx].scope == checker.current_scope_label)
+        }
+        ExprKind::Str { parts, .. } => parts
+            .iter()
+            .any(|p| matches!(p, crate::lexer::InterpPart::Var(_, _))),
+        ExprKind::SliceRange { target, .. } => is_local_dangling_slice_expr(checker, *target),
+        _ => false,
+    }
+}
+
 fn expr_is_precheckable<'src>(checker: &Checker<'src>, id: ExprId) -> bool {
     match &checker.program.expr(id).kind {
         ExprKind::Call { .. }
@@ -3425,6 +3602,11 @@ fn expr_is_precheckable<'src>(checker: &Checker<'src>, id: ExprId) -> bool {
         ExprKind::Os | ExprKind::Arch => true,
         ExprKind::Split { text, sep } | ExprKind::Join { list: text, sep } => {
             expr_is_precheckable(checker, *text) && expr_is_precheckable(checker, *sep)
+        }
+        ExprKind::SliceRange { target, start, end } => {
+            expr_is_precheckable(checker, *target)
+                && start.is_none_or(|s| expr_is_precheckable(checker, s))
+                && end.is_none_or(|e| expr_is_precheckable(checker, e))
         }
         ExprKind::ListAt {
             list,

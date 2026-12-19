@@ -298,6 +298,11 @@ pub enum ExprKind<'src> {
         index: ExprId,
         default: Option<ExprId>,
     },
+    SliceRange {
+        target: ExprId,
+        start: Option<ExprId>,
+        end: Option<ExprId>,
+    },
     EnumVariant {
         enum_name: &'src str,
         enum_span: Span,
@@ -450,8 +455,12 @@ pub enum StmtKind<'src> {
         duration: ExprId,
         unit: SleepUnit,
     },
-    Break,
-    Skip,
+    Break {
+        label: Option<&'src str>,
+    },
+    Skip {
+        label: Option<&'src str>,
+    },
     Add {
         value: ExprId,
         list: &'src str,
@@ -463,6 +472,7 @@ pub enum StmtKind<'src> {
         list_span: Span,
     },
     Each {
+        label: Option<&'src str>,
         item: &'src str,
         item_span: Span,
         list: &'src str,
@@ -470,6 +480,7 @@ pub enum StmtKind<'src> {
         body: Vec<StmtId>,
     },
     EachFileLine {
+        label: Option<&'src str>,
         item: &'src str,
         item_span: Span,
         path: ExprId,
@@ -477,6 +488,7 @@ pub enum StmtKind<'src> {
         body: Vec<StmtId>,
     },
     Repeat {
+        label: Option<&'src str>,
         kind: RepeatKind,
         body: Vec<StmtId>,
     },
@@ -546,6 +558,11 @@ pub enum StmtKind<'src> {
         target: ExprId,
         arms: Vec<MatchArm<'src>>,
     },
+    LetElse {
+        pattern: MatchPattern<'src>,
+        expr: ExprId,
+        else_body: Vec<StmtId>,
+    },
     Do {
         name: &'src str,
         name_span: Span,
@@ -557,6 +574,9 @@ pub enum StmtKind<'src> {
     },
     Return {
         value: Option<ExprId>,
+    },
+    Defer {
+        body: Vec<StmtId>,
     },
     Import {
         path: &'src str,

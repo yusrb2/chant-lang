@@ -43,6 +43,7 @@ pub enum TokenKind<'src> {
     Colon,
     Comma,
     Dot,
+    DotDot,
     LBracket,
     RBracket,
     LParen,
@@ -400,6 +401,7 @@ pub fn tokenize<'src>(source: &'src str) -> Result<Vec<Token<'src>>, Vec<Diagnos
             let next_b = if pos + 1 < len { Some(bytes[pos + 1]) } else { None };
             let two_char = match (b, next_b) {
                 (b'-', Some(b'>')) => Some(TokenKind::Arrow),
+                (b'.', Some(b'.')) => Some(TokenKind::DotDot),
                 (b'|', Some(b'>')) => Some(TokenKind::Pipe),
                 (b'+', Some(b'=')) => Some(TokenKind::PlusEq),
                 (b'+', Some(b'+')) => Some(TokenKind::PlusPlus),

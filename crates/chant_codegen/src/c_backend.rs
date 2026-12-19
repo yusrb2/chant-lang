@@ -310,6 +310,20 @@ fn collect_temp_uses_op(
                 collect_temp_uses_val(d, counts, exec_only, false);
             }
         }
+        IrOp::SliceRange {
+            target,
+            start,
+            end,
+            ..
+        } => {
+            collect_temp_uses_val(target, counts, exec_only, false);
+            if let Some(s) = start {
+                collect_temp_uses_val(s, counts, exec_only, false);
+            }
+            if let Some(e) = end {
+                collect_temp_uses_val(e, counts, exec_only, false);
+            }
+        }
         IrOp::Interpolate { parts } => {
             for p in parts {
                 if let IrInterpPart::Val { val, .. } = p {
@@ -385,7 +399,7 @@ fn collect_temp_uses_block(
                 collect_temp_uses_guard(guard, counts, exec_only);
                 collect_temp_uses_block(body, counts, exec_only);
             }
-            IrInstr::Repeat { kind, body } => {
+            IrInstr::Repeat { kind, body, .. } => {
                 if let IrRepeatKind::Times(c) = kind {
                     collect_temp_uses_val(c, counts, exec_only, false);
                 }
@@ -433,7 +447,7 @@ fn collect_temp_uses_block(
                 collect_temp_uses_val(sep, counts, exec_only, false);
                 collect_temp_uses_guard(guard, counts, exec_only);
             }
-            IrInstr::EachMap { body, .. } => {
+            IrInstr::EachMap { body, .. } | IrInstr::Defer(body) => {
                 collect_temp_uses_block(body, counts, exec_only);
             }
             IrInstr::Extract { source, guard, .. } => {
@@ -512,7 +526,7 @@ fn collect_temp_uses_block(
             IrInstr::Assert { cond, .. } => {
                 collect_temp_uses_val(cond, counts, exec_only, false);
             }
-            IrInstr::Break | IrInstr::Continue | IrInstr::Return { val: None, .. } => {}
+            IrInstr::Break(_) | IrInstr::Continue(_) | IrInstr::Return { val: None, .. } => {}
         }
     }
 }
@@ -855,7 +869,8 @@ fn find_stack_interp_temps(
                 IrInstr::Each { body, .. }
                 | IrInstr::EachFileLine { body, .. }
                 | IrInstr::EachMap { body, .. }
-                | IrInstr::Repeat { body, .. } => {
+                | IrInstr::Repeat { body, .. }
+                | IrInstr::Defer(body) => {
                     scan_stack_block(
                         body,
                         inline_show_interp,
@@ -979,7 +994,8 @@ fn collect_regex_in_block(
             }
             IrInstr::Each { body, .. }
             | IrInstr::EachMap { body, .. }
-            | IrInstr::Repeat { body, .. } => {
+            | IrInstr::Repeat { body, .. }
+            | IrInstr::Defer(body) => {
                 collect_regex_in_block(body, patterns, indices);
             }
             IrInstr::EachFileLine { guard, body, .. } => {
@@ -1167,6 +1183,21 @@ fn analyze_block_usage(
                         u.uses_text_list = true;
                         check_ir_val_args(dir, u);
                     }
+                    IrOp::SliceRange {
+                        target,
+                        start,
+                        end,
+                        ..
+                    } => {
+                        u.uses_slice = true;
+                        check_ir_val_args(target, u);
+                        if let Some(s) = start {
+                            check_ir_val_args(s, u);
+                        }
+                        if let Some(e) = end {
+                            check_ir_val_args(e, u);
+                        }
+                    }
                     IrOp::ListAt {
                         list,
                         elem_ty,
@@ -1295,7 +1326,7 @@ fn analyze_block_usage(
                     u,
                 );
             }
-            IrInstr::Repeat { kind, body } => {
+            IrInstr::Repeat { kind, body, .. } => {
                 if let IrRepeatKind::Times(c) = kind {
                     check_ir_val_args(c, u);
                 }
@@ -1709,7 +1740,17 @@ fn analyze_block_usage(
             IrInstr::Assert { cond, .. } => {
                 check_ir_val_args(cond, u);
             }
-            IrInstr::Break | IrInstr::Continue | IrInstr::Return { val: None, .. } => {}
+            IrInstr::Defer(body) => {
+                analyze_block_usage(
+                    body,
+                    inline_exec_lists,
+                    inline_show_interp,
+                    stack_interp_temps,
+                    loop_depth,
+                    u,
+                );
+            }
+            IrInstr::Break(_) | IrInstr::Continue(_) | IrInstr::Return { val: None, .. } => {}
         }
     }
 }
@@ -2047,6 +2088,15 @@ fn mutates_enclosing_loop_state(
     false
 }
 
+struct LoopTarget {
+    user_label: Option<String>,
+    brk_c: Option<String>,
+    cont_c: Option<String>,
+    brk_stream_len: usize,
+    cont_stream_len: usize,
+    loop_marks_len: usize,
+}
+
 struct CEmitter {
     enums: Vec<EnumDef>,
     task_param_types: HashMap<String, Vec<Type>>,
@@ -2074,6 +2124,8 @@ struct CEmitter {
     active_stream_cleanups: Vec<String>,
     active_loop_marks: Vec<String>,
     active_loop_breaks: Vec<(Option<String>, usize)>,
+    active_loop_targets: Vec<LoopTarget>,
+    active_defers: Vec<Vec<IrInstr>>,
     switch_depth: usize,
     current_test_name: Option<String>,
 }
@@ -2117,6 +2169,20 @@ fn collect_vars_in_block(instrs: &[IrInstr], out: &mut HashSet<String>) {
                     collect_vars_in_val(index, out);
                     if let Some(d) = default {
                         collect_vars_in_val(d, out);
+                    }
+                }
+                IrOp::SliceRange {
+                    target,
+                    start,
+                    end,
+                    ..
+                } => {
+                    collect_vars_in_val(target, out);
+                    if let Some(s) = start {
+                        collect_vars_in_val(s, out);
+                    }
+                    if let Some(e) = end {
+                        collect_vars_in_val(e, out);
                     }
                 }
                 IrOp::Interpolate { parts } => {
@@ -2166,7 +2232,7 @@ fn collect_vars_in_block(instrs: &[IrInstr], out: &mut HashSet<String>) {
                 collect_vars_in_val(path, out);
                 collect_vars_in_block(body, out);
             }
-            IrInstr::Repeat { kind, body } => {
+            IrInstr::Repeat { kind, body, .. } => {
                 if let IrRepeatKind::Times(c) = kind {
                     collect_vars_in_val(c, out);
                 }
@@ -2516,6 +2582,8 @@ fn emit_c_internal(ir: &IrProgram, test_mode: bool) -> String {
         active_stream_cleanups: Vec::new(),
         active_loop_marks: Vec::new(),
         active_loop_breaks: Vec::new(),
+        active_loop_targets: Vec::new(),
+        active_defers: Vec::new(),
         switch_depth: 0,
         current_test_name: None,
     };
@@ -2683,6 +2751,7 @@ fn emit_c_internal(ir: &IrProgram, test_mode: bool) -> String {
     }
 
     emitter.emit_block(&ir.main, 1);
+    emitter.emit_defers(1);
     emitter.out.push_str("    return 0;\n}\n");
     emitter.out
 }
@@ -2693,6 +2762,8 @@ impl CEmitter {
         self.active_stream_cleanups.clear();
         self.active_loop_marks.clear();
         self.active_loop_breaks.clear();
+        self.active_loop_targets.clear();
+        self.active_defers.clear();
         self.switch_depth = 0;
         let saved_loop_depth = self.loop_depth;
         self.loop_depth = 0;
@@ -2716,6 +2787,10 @@ impl CEmitter {
             let _ = writeln!(self.out, "(void){c_name};");
         }
         self.emit_block(&task.body, 1);
+        if !matches!(task.body.last(), Some(IrInstr::Return { .. })) {
+            self.emit_defers(1);
+        }
+        self.active_defers.clear();
         if let Some(ret_ty) = task.return_ty {
             if !matches!(task.body.last(), Some(IrInstr::Return { .. })) {
                 self.indent(1);
@@ -2747,12 +2822,15 @@ impl CEmitter {
         self.dyn_text_vars.clear();
         self.active_stream_cleanups.clear();
         self.active_loop_marks.clear();
+        self.active_defers.clear();
         let saved_loop_depth = self.loop_depth;
         self.loop_depth = 0;
         self.current_test_name = Some(test.name.clone());
         let _ = writeln!(self.out, "static bool chant_test_{idx}(void) {{");
         self.push_scope();
         self.emit_block(&test.body, 1);
+        self.emit_defers(1);
+        self.active_defers.clear();
         self.pop_scope();
         self.indent(1);
         let _ = writeln!(
@@ -3362,6 +3440,17 @@ CHANT_UNUSED static inline char *chant_arena_persist_cstr(const char * restrict 
 
 CHANT_UNUSED static inline bool chant_slice_eq(ChantSlice a, ChantSlice b) {
     return a.len == b.len && (a.len == 0 || memcmp(a.ptr, b.ptr, a.len) == 0);
+}
+
+CHANT_UNUSED static inline ChantSlice chant_slice_range(
+    ChantSlice s, double start, bool has_start, double end, bool has_end
+) {
+    size_t lo = (!has_start || start <= 0.0) ? 0u : (size_t)start;
+    size_t hi = !has_end ? s.len : (end <= 0.0 ? 0u : (size_t)end);
+    if (lo > s.len) lo = s.len;
+    if (hi > s.len) hi = s.len;
+    if (hi < lo) hi = lo;
+    return (ChantSlice){ s.ptr + lo, hi - lo };
 }
 
 "#,
@@ -5672,6 +5761,7 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
             }
 
             IrInstr::Each {
+                label,
                 item,
                 item_ty,
                 list,
@@ -5679,7 +5769,9 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
             } => {
                 let list_c = self.val_to_c(list);
                 let idx_var = self.next_tmp("i");
-                let brk_lbl = block_has_break_in_match(body).then(|| self.next_tmp("brk"));
+                let brk_lbl = (label.is_some() || block_has_break_in_match(body))
+                    .then(|| self.next_tmp("brk"));
+                let cont_lbl = label.as_ref().map(|_| self.next_tmp("cont"));
                 let reset_arena = block_allocates_in_arena(
                     body,
                     &self.inline_exec_lists,
@@ -5708,6 +5800,14 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
                 if let Some(ref m) = mark_var {
                     self.active_loop_marks.push(m.clone());
                 }
+                self.active_loop_targets.push(LoopTarget {
+                    user_label: label.clone(),
+                    brk_c: brk_lbl.clone(),
+                    cont_c: cont_lbl.clone(),
+                    brk_stream_len: self.active_stream_cleanups.len(),
+                    cont_stream_len: self.active_stream_cleanups.len(),
+                    loop_marks_len: self.active_loop_marks.len(),
+                });
                 self.push_scope();
                 let item_c = self.declare_c_var(item, item_ty.to_type());
                 if let Some(imm) = self.immutable_vars.last_mut() {
@@ -5727,7 +5827,14 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
                     "CHANT_UNUSED {c_ty}{item_c} = {list_c}->items[{idx_var}];"
                 );
                 self.emit_block(body, level + 1);
+                if let Some(ref cl) = cont_lbl {
+                    self.indent(level + 1);
+                    let _ = writeln!(self.out, "if (0) goto {cl};");
+                    self.indent(level + 1);
+                    let _ = writeln!(self.out, "{cl}: ;");
+                }
                 self.pop_scope();
+                self.active_loop_targets.pop();
                 if mark_var.is_some() {
                     self.active_loop_marks.pop();
                 }
@@ -5736,6 +5843,8 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
                 self.indent(level);
                 self.out.push_str("}\n");
                 if let Some(lbl) = brk_lbl {
+                    self.indent(level);
+                    let _ = writeln!(self.out, "if (0) goto {lbl};");
                     self.indent(level);
                     let _ = writeln!(self.out, "{lbl}: ;");
                 }
@@ -5746,6 +5855,7 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
             }
 
             IrInstr::EachFileLine {
+                label,
                 item,
                 path,
                 guard,
@@ -5896,7 +6006,10 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
                     self.indent(level + 2);
                     let _ = writeln!(self.out, "chant_arena_reset({m});");
                 }
-                let brk_lbl = block_has_break_in_match(body).then(|| self.next_tmp("brk"));
+                let brk_lbl = (label.is_some() || block_has_break_in_match(body))
+                    .then(|| self.next_tmp("brk"));
+                let cont_lbl = label.as_ref().map(|_| self.next_tmp("cont"));
+                let brk_stream_len = self.active_stream_cleanups.len();
                 self.loop_depth += 1;
                 self.active_loop_breaks.push((brk_lbl.clone(), self.switch_depth));
                 self.push_scope();
@@ -5919,7 +6032,22 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
                 if let Some(ref m) = mark_var {
                     self.active_loop_marks.push(m.clone());
                 }
+                self.active_loop_targets.push(LoopTarget {
+                    user_label: label.clone(),
+                    brk_c: brk_lbl.clone(),
+                    cont_c: cont_lbl.clone(),
+                    brk_stream_len,
+                    cont_stream_len: self.active_stream_cleanups.len(),
+                    loop_marks_len: self.active_loop_marks.len(),
+                });
                 self.emit_block(body, level + 2);
+                if let Some(ref cl) = cont_lbl {
+                    self.indent(level + 2);
+                    let _ = writeln!(self.out, "if (0) goto {cl};");
+                    self.indent(level + 2);
+                    let _ = writeln!(self.out, "{cl}: ;");
+                }
+                self.active_loop_targets.pop();
                 if mark_var.is_some() {
                     self.active_loop_marks.pop();
                 }
@@ -5930,6 +6058,8 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
                 self.indent(level + 1);
                 self.out.push_str("}\n");
                 if let Some(lbl) = brk_lbl {
+                    self.indent(level + 1);
+                    let _ = writeln!(self.out, "if (0) goto {lbl};");
                     self.indent(level + 1);
                     let _ = writeln!(self.out, "{lbl}: ;");
                 }
@@ -5943,8 +6073,10 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
                 self.out.push_str("}\n");
             }
 
-            IrInstr::Repeat { kind, body } => {
-                let brk_lbl = block_has_break_in_match(body).then(|| self.next_tmp("brk"));
+            IrInstr::Repeat { label, kind, body } => {
+                let brk_lbl = (label.is_some() || block_has_break_in_match(body))
+                    .then(|| self.next_tmp("brk"));
+                let cont_lbl = label.as_ref().map(|_| self.next_tmp("cont"));
                 let reset_arena = block_allocates_in_arena(
                     body,
                     &self.inline_exec_lists,
@@ -5989,7 +6121,22 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
                 if let Some(ref m) = mark_var {
                     self.active_loop_marks.push(m.clone());
                 }
+                self.active_loop_targets.push(LoopTarget {
+                    user_label: label.clone(),
+                    brk_c: brk_lbl.clone(),
+                    cont_c: cont_lbl.clone(),
+                    brk_stream_len: self.active_stream_cleanups.len(),
+                    cont_stream_len: self.active_stream_cleanups.len(),
+                    loop_marks_len: self.active_loop_marks.len(),
+                });
                 self.emit_block(body, level + 1);
+                if let Some(ref cl) = cont_lbl {
+                    self.indent(level + 1);
+                    let _ = writeln!(self.out, "if (0) goto {cl};");
+                    self.indent(level + 1);
+                    let _ = writeln!(self.out, "{cl}: ;");
+                }
+                self.active_loop_targets.pop();
                 if mark_var.is_some() {
                     self.active_loop_marks.pop();
                 }
@@ -5999,6 +6146,8 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
                 self.indent(level);
                 self.out.push_str("}\n");
                 if let Some(lbl) = brk_lbl {
+                    self.indent(level);
+                    let _ = writeln!(self.out, "if (0) goto {lbl};");
                     self.indent(level);
                     let _ = writeln!(self.out, "{lbl}: ;");
                 }
@@ -6048,13 +6197,21 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
                 let _ = writeln!(self.out, "chant_sleep({dur_c}, {is_ms});");
             }
 
-            IrInstr::Break => {
-                self.emit_loop_break(level);
+            IrInstr::Break(label) => {
+                if let Some(lbl) = label {
+                    self.emit_labeled_jump(lbl, true, level);
+                } else {
+                    self.emit_loop_break(level);
+                }
             }
 
-            IrInstr::Continue => {
-                self.indent(level);
-                self.out.push_str("continue;\n");
+            IrInstr::Continue(label) => {
+                if let Some(lbl) = label {
+                    self.emit_labeled_jump(lbl, false, level);
+                } else {
+                    self.indent(level);
+                    self.out.push_str("continue;\n");
+                }
             }
 
             IrInstr::CallTask { name, args } => {
@@ -6064,8 +6221,9 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
             }
 
             IrInstr::Return { val, ty } => {
-                let needs_cleanup =
-                    !self.active_stream_cleanups.is_empty() || !self.active_loop_marks.is_empty();
+                let needs_cleanup = !self.active_stream_cleanups.is_empty()
+                    || !self.active_loop_marks.is_empty()
+                    || !self.active_defers.is_empty();
                 if !needs_cleanup {
                     self.indent(level);
                     if let Some(v) = val {
@@ -6096,6 +6254,7 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
                         let v_c = self.val_to_c(v);
                         let _ = writeln!(self.out, "{c_ty} {ret_var} = {v_c};");
                     }
+                    self.emit_defers(level);
                     self.emit_stream_cleanups(level);
                     let marks = self.active_loop_marks.clone();
                     for m in marks.iter().rev() {
@@ -6105,6 +6264,7 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
                     self.indent(level);
                     let _ = writeln!(self.out, "return {ret_var};");
                 } else {
+                    self.emit_defers(level);
                     self.emit_stream_cleanups(level);
                     let marks = self.active_loop_marks.clone();
                     for m in marks.iter().rev() {
@@ -6114,6 +6274,10 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
                     self.indent(level);
                     self.out.push_str("return;\n");
                 }
+            }
+
+            IrInstr::Defer(body) => {
+                self.active_defers.push(body.clone());
             }
 
             IrInstr::ListAdd { list, elem_ty, val } => {
@@ -6705,7 +6869,7 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
                 }
             }
 
-            IrInstr::EachMap { item, map, body, .. } => {
+            IrInstr::EachMap { label, item, map, body, .. } => {
                 let map_c = self.lookup_c_var(map);
                 let idx_var = self.next_tmp("mi");
                 let reset_arena = block_allocates_in_arena(
@@ -6736,10 +6900,20 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
                     self.out,
                     "if (!CHANT_KEY_VALID({map_c}->keys[{idx_var}])) continue;"
                 );
+                let brk_lbl = label.as_ref().map(|_| self.next_tmp("brk"));
+                let cont_lbl = label.as_ref().map(|_| self.next_tmp("cont"));
                 self.loop_depth += 1;
                 if let Some(ref m) = mark_var {
                     self.active_loop_marks.push(m.clone());
                 }
+                self.active_loop_targets.push(LoopTarget {
+                    user_label: label.clone(),
+                    brk_c: brk_lbl.clone(),
+                    cont_c: cont_lbl.clone(),
+                    brk_stream_len: self.active_stream_cleanups.len(),
+                    cont_stream_len: self.active_stream_cleanups.len(),
+                    loop_marks_len: self.active_loop_marks.len(),
+                });
                 self.push_scope();
                 let item_c = self.declare_c_var(item, Type::Text);
                 self.dyn_text_vars.insert(item_c.clone());
@@ -6755,13 +6929,26 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
                     "CHANT_UNUSED const char *{item_c} = {map_c}->keys[{idx_var}];"
                 );
                 self.emit_block(body, level + 1);
+                if let Some(ref cl) = cont_lbl {
+                    self.indent(level + 1);
+                    let _ = writeln!(self.out, "if (0) goto {cl};");
+                    self.indent(level + 1);
+                    let _ = writeln!(self.out, "{cl}: ;");
+                }
                 self.pop_scope();
+                self.active_loop_targets.pop();
                 if mark_var.is_some() {
                     self.active_loop_marks.pop();
                 }
                 self.loop_depth -= 1;
                 self.indent(level);
                 self.out.push_str("}\n");
+                if let Some(lbl) = brk_lbl {
+                    self.indent(level);
+                    let _ = writeln!(self.out, "if (0) goto {lbl};");
+                    self.indent(level);
+                    let _ = writeln!(self.out, "{lbl}: ;");
+                }
                 if let Some(m) = mark_var {
                     self.indent(level);
                     let _ = writeln!(self.out, "chant_arena_reset({m});");
@@ -7022,7 +7209,10 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
             Type::MapText => Cow::Borrowed("ChantTextMap "),
             Type::MapNumber => Cow::Borrowed("ChantNumMap "),
             Type::Enum(eid) => Cow::Owned(format!("chant_enum_{} ", self.enums[eid as usize].name)),
-            Type::Slice => Cow::Borrowed("ChantSlice "),
+            Type::Slice => {
+                self.slice_temps.insert(dst);
+                Cow::Borrowed("ChantSlice ")
+            }
         };
         self.indent(level);
         let _ = writeln!(self.out, "CHANT_UNUSED {c_ty}_t{dst} = {expr_c};");
@@ -7153,6 +7343,23 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
                 let d_c = self.val_to_c(dir);
                 let persist = if self.loop_depth == 0 { "true" } else { "false" };
                 format!("chant_files_in({d_c}, {persist})")
+            }
+            IrOp::SliceRange {
+                target,
+                start,
+                end,
+                ..
+            } => {
+                let sl_c = self.val_as_slice_expr(target);
+                let (s_c, has_s) = match start {
+                    Some(s) => (self.val_to_c(s), "true"),
+                    None => ("0.0".to_string(), "false"),
+                };
+                let (e_c, has_e) = match end {
+                    Some(e) => (self.val_to_c(e), "true"),
+                    None => ("0.0".to_string(), "false"),
+                };
+                format!("chant_slice_range({sl_c}, {s_c}, {has_s}, {e_c}, {has_e})")
             }
             IrOp::ListAt {
                 list,
@@ -7564,6 +7771,47 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
         }
     }
 
+    fn emit_defers(&mut self, level: usize) {
+        if self.active_defers.is_empty() {
+            return;
+        }
+        let saved = std::mem::take(&mut self.active_defers);
+        for body in saved.iter().rev() {
+            self.emit_block(body, level);
+        }
+        self.active_defers = saved;
+    }
+
+    fn emit_labeled_jump(&mut self, label: &str, is_break: bool, level: usize) {
+        if let Some(t) = self
+            .active_loop_targets
+            .iter()
+            .rev()
+            .find(|t| t.user_label.as_deref() == Some(label))
+        {
+            let stream_from = if is_break { t.brk_stream_len } else { t.cont_stream_len };
+            let marks_from = t.loop_marks_len;
+            let c_lbl = if is_break { t.brk_c.clone() } else { t.cont_c.clone() };
+            let cleanups: Vec<String> = self.active_stream_cleanups[stream_from..].to_vec();
+            let marks: Vec<String> = self.active_loop_marks[marks_from..].to_vec();
+            for stmt in cleanups.iter().rev() {
+                self.indent(level);
+                let _ = writeln!(self.out, "{stmt}");
+            }
+            for m in marks.iter().rev() {
+                self.indent(level);
+                let _ = writeln!(self.out, "chant_arena_reset({m});");
+            }
+            if let Some(lbl) = c_lbl {
+                self.indent(level);
+                let _ = writeln!(self.out, "goto {lbl};");
+                return;
+            }
+        }
+        self.indent(level);
+        self.out.push_str(if is_break { "break;\n" } else { "continue;\n" });
+    }
+
     fn emit_loop_break(&mut self, level: usize) {
         self.indent(level);
         if let Some((Some(lbl), entry_sw)) = self.active_loop_breaks.last() {
@@ -7821,7 +8069,7 @@ fn block_has_break_in_match(instrs: &[IrInstr]) -> bool {
     fn walk_block(instrs: &[IrInstr], in_match: bool) -> bool {
         for instr in instrs {
             match instr {
-                IrInstr::Break if in_match => return true,
+                IrInstr::Break(_) if in_match => return true,
                 IrInstr::Match { arms, .. } => {
                     if arms.iter().any(|arm| walk_block(&arm.body, true)) {
                         return true;
@@ -8057,6 +8305,16 @@ fn op_uses_temp(op: &IrOp, dst: u32) -> bool {
             val_is_temp(list, dst)
                 || val_is_temp(index, dst)
                 || default.as_ref().is_some_and(|d| val_is_temp(d, dst))
+        }
+        IrOp::SliceRange {
+            target,
+            start,
+            end,
+            ..
+        } => {
+            val_is_temp(target, dst)
+                || start.as_ref().is_some_and(|s| val_is_temp(s, dst))
+                || end.as_ref().is_some_and(|e| val_is_temp(e, dst))
         }
         IrOp::Interpolate { parts } => parts
             .iter()

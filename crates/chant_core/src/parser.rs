@@ -398,6 +398,26 @@ impl<'a, 'src> Parser<'a, 'src> {
             {
                 self.parse_return()
             }
+            TokenKind::Ident("let")
+                if !matches!(
+                    self.peek(1).kind,
+                    TokenKind::Colon
+                        | TokenKind::Eq
+                        | TokenKind::PlusEq
+                        | TokenKind::PlusPlus
+                        | TokenKind::LParen
+                ) =>
+            {
+                self.parse_let_else()
+            }
+            TokenKind::Ident("defer")
+                if !matches!(
+                    self.peek(1).kind,
+                    TokenKind::Eq | TokenKind::PlusEq | TokenKind::PlusPlus | TokenKind::LParen
+                ) =>
+            {
+                self.parse_defer()
+            }
             TokenKind::Ident("import")
                 if !matches!(
                     self.peek(1).kind,
@@ -461,6 +481,12 @@ impl<'a, 'src> Parser<'a, 'src> {
                 ) =>
             {
                 let b_tok = self.advance();
+                let label = if let TokenKind::Ident(lbl) = self.current().kind {
+                    self.advance();
+                    Some(lbl)
+                } else {
+                    None
+                };
                 if self.at(TokenKind::If) {
                     self.advance();
                     let cond = self.parse_expr(true)?;
@@ -469,7 +495,7 @@ impl<'a, 'src> Parser<'a, 'src> {
                         return None;
                     }
                     let brk = self.program.alloc_stmt(Stmt {
-                        kind: StmtKind::Break,
+                        kind: StmtKind::Break { label },
                         span: b_tok.span,
                     });
                     return Some(self.program.alloc_stmt(Stmt {
@@ -486,7 +512,7 @@ impl<'a, 'src> Parser<'a, 'src> {
                     return None;
                 }
                 Some(self.program.alloc_stmt(Stmt {
-                    kind: StmtKind::Break,
+                    kind: StmtKind::Break { label },
                     span: b_tok.span,
                 }))
             }
@@ -514,6 +540,21 @@ impl<'a, 'src> Parser<'a, 'src> {
             {
                 self.parse_sleep()
             }
+            TokenKind::Ident(lbl)
+                if self.peek(1).kind == TokenKind::Colon
+                    && matches!(
+                        self.peek(2).kind,
+                        TokenKind::Each | TokenKind::Ident("repeat")
+                    ) =>
+            {
+                self.advance(); // label
+                self.advance(); // `:`
+                if self.at(TokenKind::Each) {
+                    self.parse_each(Some(lbl))
+                } else {
+                    self.parse_repeat(Some(lbl))
+                }
+            }
             TokenKind::Ident("repeat")
                 if !matches!(
                     self.peek(1).kind,
@@ -524,7 +565,53 @@ impl<'a, 'src> Parser<'a, 'src> {
                         | TokenKind::LParen
                 ) =>
             {
-                self.parse_repeat()
+                self.parse_repeat(None)
+            }
+            TokenKind::Ident("continue")
+                if !matches!(
+                    self.peek(1).kind,
+                    TokenKind::Colon
+                        | TokenKind::Eq
+                        | TokenKind::PlusEq
+                        | TokenKind::PlusPlus
+                        | TokenKind::LParen
+                ) =>
+            {
+                let t = self.advance();
+                let label = if let TokenKind::Ident(lbl) = self.current().kind {
+                    self.advance();
+                    Some(lbl)
+                } else {
+                    None
+                };
+                if self.at(TokenKind::If) {
+                    self.advance();
+                    let cond = self.parse_expr(true)?;
+                    let cond_span = self.program.expr(cond).span;
+                    if !self.expect_line_end("`continue if` guard") {
+                        return None;
+                    }
+                    let skip_stmt = self.program.alloc_stmt(Stmt {
+                        kind: StmtKind::Skip { label },
+                        span: t.span,
+                    });
+                    return Some(self.program.alloc_stmt(Stmt {
+                        kind: StmtKind::If {
+                            cond,
+                            then_body: vec![skip_stmt],
+                            else_body: None,
+                            inline: true,
+                        },
+                        span: t.span.merge(cond_span),
+                    }));
+                }
+                if !self.expect_line_end("`continue`") {
+                    return None;
+                }
+                Some(self.program.alloc_stmt(Stmt {
+                    kind: StmtKind::Skip { label },
+                    span: t.span,
+                }))
             }
             TokenKind::Ident(_) => self.parse_ident_stmt(),
             TokenKind::Ask => self.parse_ask(),
@@ -535,9 +622,15 @@ impl<'a, 'src> Parser<'a, 'src> {
             TokenKind::Stop => self.parse_stop(),
             TokenKind::Add => self.parse_add(),
             TokenKind::Remove => self.parse_remove(),
-            TokenKind::Each => self.parse_each(),
+            TokenKind::Each => self.parse_each(None),
             TokenKind::Skip => {
                 let t = self.advance();
+                let label = if let TokenKind::Ident(lbl) = self.current().kind {
+                    self.advance();
+                    Some(lbl)
+                } else {
+                    None
+                };
                 if self.at(TokenKind::If) {
                     self.advance();
                     let cond = self.parse_expr(true)?;
@@ -546,7 +639,7 @@ impl<'a, 'src> Parser<'a, 'src> {
                         return None;
                     }
                     let skip_stmt = self.program.alloc_stmt(Stmt {
-                        kind: StmtKind::Skip,
+                        kind: StmtKind::Skip { label },
                         span: t.span,
                     });
                     return Some(self.program.alloc_stmt(Stmt {
@@ -563,7 +656,7 @@ impl<'a, 'src> Parser<'a, 'src> {
                     return None;
                 }
                 Some(self.program.alloc_stmt(Stmt {
-                    kind: StmtKind::Skip,
+                    kind: StmtKind::Skip { label },
                     span: t.span,
                 }))
             }
@@ -945,7 +1038,7 @@ impl<'a, 'src> Parser<'a, 'src> {
                 return None;
             }
             return Some(self.program.alloc_stmt(Stmt {
-                kind: StmtKind::Break,
+                kind: StmtKind::Break { label: None },
                 span: stop_tok.span,
             }));
         }
@@ -1121,7 +1214,25 @@ impl<'a, 'src> Parser<'a, 'src> {
         }))
     }
 
-    fn parse_each(&mut self) -> Option<StmtId> {
+    fn parse_defer(&mut self) -> Option<StmtId> {
+        let defer_tok = self.advance();
+        let body = if self.at(TokenKind::Colon) {
+            self.parse_block("`defer` block")?
+        } else {
+            let inner = self.parse_stmt()?;
+            vec![inner]
+        };
+        let end_span = body
+            .last()
+            .map(|id| self.program.stmt(*id).span)
+            .unwrap_or(defer_tok.span);
+        Some(self.program.alloc_stmt(Stmt {
+            kind: StmtKind::Defer { body },
+            span: defer_tok.span.merge(end_span),
+        }))
+    }
+
+    fn parse_each(&mut self, label: Option<&'src str>) -> Option<StmtId> {
         let each_tok = self.advance();
         let item_tok = self.current();
         let item = match item_tok.kind {
@@ -1179,6 +1290,7 @@ impl<'a, 'src> Parser<'a, 'src> {
                 .unwrap_or_else(|| self.program.expr(path).span);
             return Some(self.program.alloc_stmt(Stmt {
                 kind: StmtKind::EachFileLine {
+                    label,
                     item,
                     item_span: item_tok.span,
                     path,
@@ -1198,6 +1310,7 @@ impl<'a, 'src> Parser<'a, 'src> {
 
         Some(self.program.alloc_stmt(Stmt {
             kind: StmtKind::Each {
+                label,
                 item,
                 item_span: item_tok.span,
                 list,
@@ -1208,7 +1321,7 @@ impl<'a, 'src> Parser<'a, 'src> {
         }))
     }
 
-    fn parse_repeat(&mut self) -> Option<StmtId> {
+    fn parse_repeat(&mut self, label: Option<&'src str>) -> Option<StmtId> {
         let rep_tok = self.advance();
         let (kind, header_end) = if matches!(self.current().kind, TokenKind::Ident("forever")) {
             let f_tok = self.advance();
@@ -1239,7 +1352,7 @@ impl<'a, 'src> Parser<'a, 'src> {
             .unwrap_or(header_end);
 
         Some(self.program.alloc_stmt(Stmt {
-            kind: StmtKind::Repeat { kind, body },
+            kind: StmtKind::Repeat { label, kind, body },
             span: rep_tok.span.merge(end_span),
         }))
     }
@@ -2803,6 +2916,203 @@ impl<'a, 'src> Parser<'a, 'src> {
         }))
     }
 
+    fn parse_match_pattern(&mut self) -> Option<MatchPattern<'src>> {
+        let pat_tok = self.current();
+        match pat_tok.kind {
+            TokenKind::Ident("_") => {
+                self.advance();
+                Some(MatchPattern::Wildcard(pat_tok.span))
+            }
+            TokenKind::Ident(enum_name)
+                if self.peek(1).kind == TokenKind::Dot
+                    && self.peek(3).kind != TokenKind::LParen =>
+            {
+                self.advance(); // enum_name
+                self.advance(); // `.`
+                let v_tok = self.current();
+                let TokenKind::Ident(variant_name) = v_tok.kind else {
+                    self.diags.push(Diagnostic::error(
+                        "P051",
+                        "Expected Variant Name After `.`",
+                        format!("Expected variant name after `{enum_name}.` in pattern."),
+                        format!("Write `{enum_name}.VARIANT`."),
+                        v_tok.span,
+                    ));
+                    return None;
+                };
+                self.advance();
+                Some(MatchPattern::EnumVariant {
+                    enum_name,
+                    enum_span: pat_tok.span,
+                    variant_name,
+                    variant_span: v_tok.span,
+                })
+            }
+            TokenKind::Number(raw) => {
+                self.advance();
+                let Ok(value) = raw.parse::<f64>() else {
+                    self.diags.push(Diagnostic::error(
+                        "P051",
+                        "Invalid Numeric Pattern",
+                        format!("Could not parse `{raw}` as a number pattern."),
+                        "Use a numeric literal like `0`.",
+                        pat_tok.span,
+                    ));
+                    return None;
+                };
+                Some(MatchPattern::Num {
+                    value,
+                    span: pat_tok.span,
+                })
+            }
+            TokenKind::Minus if matches!(self.peek(1).kind, TokenKind::Number(_)) => {
+                self.advance();
+                let n_tok = self.current();
+                let TokenKind::Number(raw) = n_tok.kind else {
+                    unreachable!();
+                };
+                self.advance();
+                let Ok(value) = raw.parse::<f64>() else {
+                    self.diags.push(Diagnostic::error(
+                        "P051",
+                        "Invalid Numeric Pattern",
+                        format!("Could not parse `-{raw}` as a number pattern."),
+                        "Use a numeric literal like `-1`.",
+                        pat_tok.span.merge(n_tok.span),
+                    ));
+                    return None;
+                };
+                Some(MatchPattern::Num {
+                    value: -value,
+                    span: pat_tok.span.merge(n_tok.span),
+                })
+            }
+            TokenKind::Str(value) => {
+                self.advance();
+                Some(MatchPattern::Text {
+                    value,
+                    span: pat_tok.span,
+                })
+            }
+            _ => {
+                self.diags.push(Diagnostic::error(
+                    "P051",
+                    "Invalid Pattern",
+                    "Expected an enum variant (`Enum.Variant`), number literal, or string literal.",
+                    "Use e.g. `Status.Ok`, `200`, or `\"ok\"`.",
+                    pat_tok.span,
+                ));
+                None
+            }
+        }
+    }
+
+    fn parse_if_let(&mut self, if_span: Span) -> Option<StmtId> {
+        self.advance(); // `let`
+        let pattern = self.parse_match_pattern()?;
+        if !self.at(TokenKind::Eq) {
+            let t = self.current();
+            self.diags.push(Diagnostic::error(
+                "P056",
+                "Expected `=` in `if let` Pattern",
+                "Expected `=` between the pattern and expression in `if let`.",
+                "Write `if let Status.Ok = [res]:`.",
+                t.span,
+            ));
+            return None;
+        }
+        self.advance(); // `=`
+        let target = self.parse_expr(true)?;
+        let then_body = self.parse_block("`if let` block")?;
+        let mut end_span = then_body
+            .last()
+            .map(|id| self.program.stmt(*id).span)
+            .unwrap_or_else(|| self.program.expr(target).span);
+
+        self.skip_newlines();
+        let else_body = if self.at(TokenKind::Else) {
+            self.advance();
+            let eb = self.parse_block("`else` block")?;
+            if let Some(last) = eb.last() {
+                end_span = self.program.stmt(*last).span;
+            }
+            eb
+        } else {
+            Vec::new()
+        };
+
+        let pat_span = match &pattern {
+            MatchPattern::EnumVariant { enum_span, variant_span, .. } => enum_span.merge(*variant_span),
+            MatchPattern::Num { span, .. }
+            | MatchPattern::Text { span, .. }
+            | MatchPattern::Wildcard(span) => *span,
+        };
+        let arms = vec![
+            MatchArm {
+                pattern,
+                body: then_body,
+                span: pat_span,
+            },
+            MatchArm {
+                pattern: MatchPattern::Wildcard(end_span),
+                body: else_body,
+                span: end_span,
+            },
+        ];
+        Some(self.program.alloc_stmt(Stmt {
+            kind: StmtKind::Match { target, arms },
+            span: if_span.merge(end_span),
+        }))
+    }
+
+    fn parse_let_else(&mut self) -> Option<StmtId> {
+        let let_tok = self.advance();
+        let pattern = self.parse_match_pattern()?;
+        if !self.at(TokenKind::Eq) {
+            let t = self.current();
+            self.diags.push(Diagnostic::error(
+                "P057",
+                "Expected `=` in `let ... else`",
+                "Expected `=` between the pattern and expression in `let ... else`.",
+                "Write `let Status.Ok = [res] else:` followed by a diverging block.",
+                t.span,
+            ));
+            return None;
+        }
+        self.advance(); // `=`
+        let expr = self.parse_expr(true)?;
+        if !self.at(TokenKind::Else) {
+            let t = self.current();
+            self.diags.push(Diagnostic::error(
+                "P057",
+                "Expected `else` in `let ... else`",
+                "`let <Pattern> = <expr>` requires an `else:` diverging fallback.",
+                "Write `let Status.Ok = [res] else:` or `let Status.Ok = [res] else return`.",
+                t.span,
+            ));
+            return None;
+        }
+        self.advance(); // `else`
+        let else_body = if self.at(TokenKind::Colon) {
+            self.parse_block("`let ... else` block")?
+        } else {
+            let inner = self.parse_stmt()?;
+            vec![inner]
+        };
+        let end_span = else_body
+            .last()
+            .map(|id| self.program.stmt(*id).span)
+            .unwrap_or_else(|| self.program.expr(expr).span);
+        Some(self.program.alloc_stmt(Stmt {
+            kind: StmtKind::LetElse {
+                pattern,
+                expr,
+                else_body,
+            },
+            span: let_tok.span.merge(end_span),
+        }))
+    }
+
     fn parse_return(&mut self) -> Option<StmtId> {
         let ret_tok = self.advance();
         if self.at(TokenKind::Newline) || self.at(TokenKind::Dedent) || self.at(TokenKind::Eof) {
@@ -2868,6 +3178,9 @@ impl<'a, 'src> Parser<'a, 'src> {
 
     fn parse_if(&mut self) -> Option<StmtId> {
         let if_tok = self.advance();
+        if matches!(self.current().kind, TokenKind::Ident("let")) {
+            return self.parse_if_let(if_tok.span);
+        }
         let cond = self.parse_expr(true)?;
 
         // Inline guard shortcut: `if <cond> -> stop "..."` or `if <cond> -> skip`
@@ -2882,7 +3195,7 @@ impl<'a, 'src> Parser<'a, 'src> {
                         || self.at(TokenKind::Eof)
                     {
                         self.program.alloc_stmt(Stmt {
-                            kind: StmtKind::Break,
+                            kind: StmtKind::Break { label: None },
                             span: action_tok.span,
                         })
                     } else {
@@ -2897,7 +3210,7 @@ impl<'a, 'src> Parser<'a, 'src> {
                 TokenKind::Skip => {
                     self.advance();
                     self.program.alloc_stmt(Stmt {
-                        kind: StmtKind::Skip,
+                        kind: StmtKind::Skip { label: None },
                         span: action_tok.span,
                     })
                 }
@@ -3756,8 +4069,9 @@ impl<'a, 'src> Parser<'a, 'src> {
     }
 
     fn parse_postfix_methods(&mut self, mut expr_id: ExprId) -> Option<ExprId> {
-        while self.at(TokenKind::Dot) {
-            if token_as_task_name(self.peek(1).kind).is_some()
+        loop {
+            if self.at(TokenKind::Dot)
+                && token_as_task_name(self.peek(1).kind).is_some()
                 && self.peek(2).kind == TokenKind::LParen
             {
                 self.advance(); // `.`
@@ -3776,6 +4090,47 @@ impl<'a, 'src> Parser<'a, 'src> {
                         args: all_args,
                     },
                     span: recv_span.merge(close_span),
+                });
+            } else if self.at(TokenKind::LBracket) {
+                self.advance(); // `[`
+                let start = if self.at(TokenKind::DotDot) {
+                    None
+                } else {
+                    Some(self.parse_expr(true)?)
+                };
+                if !self.at(TokenKind::DotDot) {
+                    let tok = self.current();
+                    self.diags.push(Diagnostic::error(
+                        "P054",
+                        "Expected `..` in Slice Range",
+                        "Slice indexing requires a `..` range (`[start..end]`, `[start..]`, `[..end]`, or `[..]`).",
+                        "Use `s[0..5]` for a zero-copy slice or `get [list][idx]` for list indexing.",
+                        tok.span,
+                    ));
+                    return None;
+                }
+                self.advance(); // `..`
+                let end = if self.at(TokenKind::RBracket) {
+                    None
+                } else {
+                    Some(self.parse_expr(true)?)
+                };
+                if !self.at(TokenKind::RBracket) {
+                    let tok = self.current();
+                    self.diags.push(Diagnostic::error(
+                        "P055",
+                        "Expected `]` After Slice Range",
+                        "Slice range expression must end with `]`.",
+                        "Close the slice range with `]`, e.g. `s[start..end]`.",
+                        tok.span,
+                    ));
+                    return None;
+                }
+                let close_tok = self.advance();
+                let recv_span = self.program.expr(expr_id).span;
+                expr_id = self.program.alloc_expr(Expr {
+                    kind: ExprKind::SliceRange { target: expr_id, start, end },
+                    span: recv_span.merge(close_tok.span),
                 });
             } else {
                 break;

@@ -133,6 +133,12 @@ pub enum IrOp {
         index: IrValue,
         default: Option<IrValue>,
     },
+    SliceRange {
+        target: IrValue,
+        target_is_slice: bool,
+        start: Option<IrValue>,
+        end: Option<IrValue>,
+    },
 }
 
 /// Lowered loop bound for `repeat forever:` or `repeat <N> times:`.
@@ -182,23 +188,26 @@ pub enum IrInstr {
         arms: Vec<IrMatchArm>,
     },
     Each {
+        label: Option<String>,
         item: String,
         item_ty: ElemType,
         list: IrValue,
         body: Vec<IrInstr>,
     },
     EachFileLine {
+        label: Option<String>,
         item: String,
         path: IrValue,
         guard: IrGuard,
         body: Vec<IrInstr>,
     },
     Repeat {
+        label: Option<String>,
         kind: IrRepeatKind,
         body: Vec<IrInstr>,
     },
-    Break,
-    Continue,
+    Break(Option<String>),
+    Continue(Option<String>),
     Stop {
         message: IrValue,
     },
@@ -217,6 +226,7 @@ pub enum IrInstr {
         val: Option<IrValue>,
         ty: Option<Type>,
     },
+    Defer(Vec<IrInstr>),
     Show {
         val: IrValue,
         ty: Type,
@@ -328,6 +338,7 @@ pub enum IrInstr {
         guard: IrGuard,
     },
     EachMap {
+        label: Option<String>,
         item: String,
         map: String,
         val_ty: MapValType,
@@ -643,6 +654,62 @@ impl<'a, 'src> Lowerer<'a, 'src> {
                 });
             }
 
+            StmtKind::LetElse {
+                pattern,
+                expr,
+                else_body,
+            } => {
+                let target_ty = self.expr_type(expr);
+                let target_val = self.lower_expr(expr, out);
+                let ir_pat = match pattern {
+                    MatchPattern::Wildcard(_) => IrMatchPattern::Wildcard,
+                    MatchPattern::Num { value, .. } => IrMatchPattern::Num(normalize_zero(value)),
+                    MatchPattern::Text { value, .. } => {
+                        IrMatchPattern::Text(unescape_chant_str(value))
+                    }
+                    MatchPattern::EnumVariant {
+                        enum_name,
+                        variant_name,
+                        ..
+                    } => {
+                        let enum_id = self
+                            .checked
+                            .enums
+                            .iter()
+                            .position(|e| e.name == enum_name)
+                            .unwrap_or(0);
+                        let variant_id = self
+                            .checked
+                            .enums
+                            .get(enum_id)
+                            .and_then(|e| e.variants.iter().position(|v| v == variant_name))
+                            .unwrap_or(0);
+                        IrMatchPattern::Enum {
+                            enum_id: enum_id as u16,
+                            variant_id: variant_id as u16,
+                        }
+                    }
+                };
+                self.push_scope();
+                let mut ir_else = Vec::with_capacity(else_body.len());
+                self.lower_block(&else_body, &mut ir_else);
+                self.pop_scope();
+                out.push(IrInstr::Match {
+                    target: target_val,
+                    target_ty,
+                    arms: vec![
+                        IrMatchArm {
+                            pattern: ir_pat,
+                            body: Vec::new(),
+                        },
+                        IrMatchArm {
+                            pattern: IrMatchPattern::Wildcard,
+                            body: ir_else,
+                        },
+                    ],
+                });
+            }
+
             StmtKind::Match { target, arms } => {
                 let target_ty = self.expr_type(target);
                 let target_val = self.lower_expr(target, out);
@@ -711,8 +778,8 @@ impl<'a, 'src> Lowerer<'a, 'src> {
                 });
             }
 
-            StmtKind::Break => out.push(IrInstr::Break),
-            StmtKind::Skip => out.push(IrInstr::Continue),
+            StmtKind::Break { label } => out.push(IrInstr::Break(label.map(|s| s.to_string()))),
+            StmtKind::Skip { label } => out.push(IrInstr::Continue(label.map(|s| s.to_string()))),
 
             StmtKind::Add { value, list, .. } => {
                 let elem_ty = match self.lookup_var(list).map(|v| v.ty) {
@@ -740,7 +807,7 @@ impl<'a, 'src> Lowerer<'a, 'src> {
                 });
             }
 
-            StmtKind::Repeat { kind, body } => {
+            StmtKind::Repeat { label, kind, body } => {
                 let ir_kind = match kind {
                     RepeatKind::Forever => IrRepeatKind::Forever,
                     RepeatKind::Times(count) => IrRepeatKind::Times(self.lower_expr(count, out)),
@@ -752,14 +819,20 @@ impl<'a, 'src> Lowerer<'a, 'src> {
                 self.loop_depth -= 1;
                 self.pop_scope();
                 out.push(IrInstr::Repeat {
+                    label: label.map(|s| s.to_string()),
                     kind: ir_kind,
                     body: ir_body,
                 });
             }
 
             StmtKind::Each {
-                item, list, body, ..
+                label,
+                item,
+                list,
+                body,
+                ..
             } => {
+                let ir_label = label.map(|s| s.to_string());
                 match self.lookup_var(list).map(|v| v.ty) {
                     Some(Type::MapText) => {
                         self.push_scope();
@@ -770,6 +843,7 @@ impl<'a, 'src> Lowerer<'a, 'src> {
                         self.loop_depth -= 1;
                         self.pop_scope();
                         out.push(IrInstr::EachMap {
+                            label: ir_label,
                             item: item.to_string(),
                             map: list.to_string(),
                             val_ty: MapValType::Text,
@@ -785,6 +859,7 @@ impl<'a, 'src> Lowerer<'a, 'src> {
                         self.loop_depth -= 1;
                         self.pop_scope();
                         out.push(IrInstr::EachMap {
+                            label: ir_label,
                             item: item.to_string(),
                             map: list.to_string(),
                             val_ty: MapValType::Number,
@@ -810,6 +885,7 @@ impl<'a, 'src> Lowerer<'a, 'src> {
                         self.loop_depth -= 1;
                         self.pop_scope();
                         out.push(IrInstr::Each {
+                            label: ir_label,
                             item: item.to_string(),
                             item_ty,
                             list: list_val,
@@ -820,6 +896,7 @@ impl<'a, 'src> Lowerer<'a, 'src> {
             }
 
             StmtKind::EachFileLine {
+                label,
                 item,
                 path,
                 guard,
@@ -836,6 +913,7 @@ impl<'a, 'src> Lowerer<'a, 'src> {
                 self.loop_depth -= 1;
                 self.pop_scope();
                 out.push(IrInstr::EachFileLine {
+                    label: label.map(|s| s.to_string()),
                     item: item.to_string(),
                     path: path_val,
                     guard: ir_guard,
@@ -1025,6 +1103,12 @@ impl<'a, 'src> Lowerer<'a, 'src> {
                     None => (None, None),
                 };
                 out.push(IrInstr::Return { val, ty });
+            }
+
+            StmtKind::Defer { body } => {
+                let mut ir_body = Vec::with_capacity(body.len());
+                self.lower_block(&body, &mut ir_body);
+                out.push(IrInstr::Defer(ir_body));
             }
 
             StmtKind::Import { .. } => {}
@@ -1567,6 +1651,24 @@ impl<'a, 'src> Lowerer<'a, 'src> {
                 });
                 IrValue::Temp(dst)
             }
+            ExprKind::SliceRange { target, start, end } => {
+                let target_is_slice = self.expr_type(target) == Type::Slice;
+                let t_val = self.lower_expr(target, out);
+                let s_val = start.map(|s| self.lower_expr(s, out));
+                let e_val = end.map(|e| self.lower_expr(e, out));
+                let dst = self.alloc_temp();
+                out.push(IrInstr::AssignTemp {
+                    dst,
+                    ty: Type::Slice,
+                    op: IrOp::SliceRange {
+                        target: t_val,
+                        target_is_slice,
+                        start: s_val,
+                        end: e_val,
+                    },
+                });
+                IrValue::Temp(dst)
+            }
             ExprKind::ListAt {
                 list,
                 index,
@@ -1861,6 +1963,11 @@ fn format_op(op: &IrOp) -> String {
             Some(d) => format!("at {index} in {list} or {d}"),
             None => format!("at {index} in {list}"),
         },
+        IrOp::SliceRange { target, start, end, .. } => {
+            let s = start.as_ref().map_or(String::new(), |v| format!("{v}"));
+            let e = end.as_ref().map_or(String::new(), |v| format!("{v}"));
+            format!("{target}[{s}..{e}]")
+        }
     }
 }
 
@@ -1952,36 +2059,56 @@ fn format_instr(instr: &IrInstr, level: usize, out: &mut String) {
             }
         }
         IrInstr::Each {
+            label,
             item,
             item_ty,
             list,
             body,
         } => {
+            if let Some(l) = label {
+                let _ = write!(out, "{l}: ");
+            }
             let _ = writeln!(out, "each {item}: {} in {list}:", item_ty.to_type());
             format_block(body, level + 1, out);
         }
         IrInstr::EachFileLine {
+            label,
             item,
             path,
             guard,
             body,
         } => {
+            if let Some(l) = label {
+                let _ = write!(out, "{l}: ");
+            }
             let _ = write!(out, "each {item}: TEXT in file {path}");
             format_guard(guard, level, out);
             format_block(body, level + 1, out);
         }
-        IrInstr::Repeat { kind, body } => {
+        IrInstr::Repeat { label, kind, body } => {
+            if let Some(l) = label {
+                let _ = write!(out, "{l}: ");
+            }
             match kind {
-                IrRepeatKind::Forever => out.push_str("repeat forever:
-"),
+                IrRepeatKind::Forever => out.push_str("repeat forever:\n"),
                 IrRepeatKind::Times(count) => {
                     let _ = writeln!(out, "repeat {count} times:");
                 }
             }
             format_block(body, level + 1, out);
         }
-        IrInstr::Break => out.push_str("break\n"),
-        IrInstr::Continue => out.push_str("continue\n"),
+        IrInstr::Break(label) => match label {
+            Some(l) => {
+                let _ = writeln!(out, "break {l}");
+            }
+            None => out.push_str("break\n"),
+        },
+        IrInstr::Continue(label) => match label {
+            Some(l) => {
+                let _ = writeln!(out, "continue {l}");
+            }
+            None => out.push_str("continue\n"),
+        },
         IrInstr::Stop { message } => {
             let _ = writeln!(out, "stop {message}");
         }
@@ -2009,6 +2136,10 @@ fn format_instr(instr: &IrInstr, level: usize, out: &mut String) {
             }
             None => out.push_str("return\n"),
         },
+        IrInstr::Defer(body) => {
+            out.push_str("defer:\n");
+            format_block(body, level + 1, out);
+        }
         IrInstr::Show { val, ty } => {
             let _ = writeln!(out, "show [{ty}] {val}");
         }
@@ -2194,11 +2325,15 @@ fn format_instr(instr: &IrInstr, level: usize, out: &mut String) {
             format_guard(guard, level, out);
         }
         IrInstr::EachMap {
+            label,
             item,
             map,
             val_ty,
             body,
         } => {
+            if let Some(l) = label {
+                let _ = write!(out, "{l}: ");
+            }
             let _ = writeln!(out, "each_key {item} in {map}<{}>:", val_ty.to_type());
             format_block(body, level + 1, out);
         }

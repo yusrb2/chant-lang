@@ -465,6 +465,9 @@ fn collect_audit_stmt(
                     collect_audit_stmt(prog, &arm.body, report);
                 }
             }
+            StmtKind::LetElse { else_body, .. } => {
+                collect_audit_stmt(prog, else_body, report);
+            }
             StmtKind::Each { body, .. }
             | StmtKind::Repeat { body, .. }
             | StmtKind::Task { body, .. } => {
@@ -1188,6 +1191,9 @@ fn collect_block_locals<'a>(program: &Program<'a>, stmts: &[StmtId], locals: &mu
                     collect_block_locals(program, &arm.body, locals);
                 }
             }
+            StmtKind::LetElse { else_body, .. } => {
+                collect_block_locals(program, else_body, locals);
+            }
             _ => {}
         }
     }
@@ -1240,6 +1246,11 @@ fn block_is_pure<'a>(
                     if !expr_is_pure(program, *v, visiting) {
                         return false;
                     }
+                }
+            }
+            StmtKind::Defer { body } => {
+                if !block_is_pure(program, body, locals, visiting) {
+                    return false;
                 }
             }
             StmtKind::ToNumber { target, .. } => {
@@ -1330,6 +1341,15 @@ fn block_is_pure<'a>(
                     return false;
                 }
             }
+            StmtKind::LetElse {
+                expr, else_body, ..
+            } => {
+                if !expr_is_pure(program, *expr, visiting)
+                    || !block_is_pure(program, else_body, locals, visiting)
+                {
+                    return false;
+                }
+            }
             StmtKind::Do { name, .. } => {
                 if !task_is_pure(program, name, visiting) {
                     return false;
@@ -1342,7 +1362,7 @@ fn block_is_pure<'a>(
                     return false;
                 }
             }
-            StmtKind::Break | StmtKind::Skip => {}
+            StmtKind::Break { .. } | StmtKind::Skip { .. } => {}
             StmtKind::Task { .. }
             | StmtKind::Enum { .. }
             | StmtKind::Import { .. }
@@ -1388,6 +1408,11 @@ fn expr_is_pure<'a>(
                 && default
                     .map(|d| expr_is_pure(program, d, visiting))
                     .unwrap_or(true)
+        }
+        ExprKind::SliceRange { target, start, end } => {
+            expr_is_pure(program, *target, visiting)
+                && start.is_none_or(|s| expr_is_pure(program, s, visiting))
+                && end.is_none_or(|e| expr_is_pure(program, e, visiting))
         }
         ExprKind::List(items) => items.iter().all(|&i| expr_is_pure(program, i, visiting)),
         ExprKind::Str { .. }
@@ -1548,6 +1573,11 @@ fn block_purity_violation<'a>(
                     }
                 }
             }
+            StmtKind::Defer { body } => {
+                if let Some(err) = block_purity_violation(program, body, locals, visiting) {
+                    return Some(err);
+                }
+            }
             StmtKind::If {
                 cond,
                 then_body,
@@ -1576,6 +1606,16 @@ fn block_purity_violation<'a>(
                     if let Some(err) = block_purity_violation(program, &arm.body, locals, visiting) {
                         return Some(err);
                     }
+                }
+            }
+            StmtKind::LetElse {
+                expr, else_body, ..
+            } => {
+                if let Some(err) = expr_purity_violation(program, *expr, visiting) {
+                    return Some(err);
+                }
+                if let Some(err) = block_purity_violation(program, else_body, locals, visiting) {
+                    return Some(err);
                 }
             }
             StmtKind::Do { name, .. } => {
@@ -1644,6 +1684,9 @@ fn expr_purity_violation<'a>(
                 default
                     .and_then(|d| expr_purity_violation(program, d, visiting))
             }),
+        ExprKind::SliceRange { target, start, end } => expr_purity_violation(program, *target, visiting)
+            .or_else(|| start.and_then(|s| expr_purity_violation(program, s, visiting)))
+            .or_else(|| end.and_then(|e| expr_purity_violation(program, e, visiting))),
         ExprKind::List(items) => {
             for &it in items {
                 if let Some(err) = expr_purity_violation(program, it, visiting) {
@@ -3466,8 +3509,8 @@ impl<'a, 'src> DryRunner<'a, 'src> {
                 };
                 println!("[DRY-RUN] skipped sleep {d} {label}");
             }
-            StmtKind::Break => return SimFlow::Break,
-            StmtKind::Skip => return SimFlow::Continue,
+            StmtKind::Break { .. } => return SimFlow::Break,
+            StmtKind::Skip { .. } => return SimFlow::Continue,
             StmtKind::Add { value, list, .. } => {
                 let v = self.eval_expr(value);
                 println!("[DRY-RUN] add {} to [{list}]", v.display());
@@ -3673,6 +3716,9 @@ impl<'a, 'src> DryRunner<'a, 'src> {
                 }
                 return SimFlow::Return(ret);
             }
+            StmtKind::Defer { .. } => {
+                println!("[DRY-RUN] registered defer cleanup");
+            }
             StmtKind::RunExec { args, .. } => {
                 let argv = match self.eval_expr(args) {
                     SimVal::List(items) => {
@@ -3861,7 +3907,7 @@ impl<'a, 'src> DryRunner<'a, 'src> {
                     return self.exec_guard(guard.as_ref());
                 }
             }
-            StmtKind::Repeat { kind, body } => match kind {
+            StmtKind::Repeat { kind, body, .. } => match kind {
                 chant_core::ast::RepeatKind::Forever => {
                     self.loop_depth += 1;
                     for _ in 0..1000 {
@@ -3923,6 +3969,9 @@ impl<'a, 'src> DryRunner<'a, 'src> {
                         break;
                     }
                 }
+            }
+            StmtKind::LetElse { .. } => {
+                println!("[DRY-RUN] evaluated let-else guard");
             }
             StmtKind::Assert { cond, line } => {
                 if !matches!(self.eval_expr(cond), SimVal::Flag(true)) {
@@ -4076,6 +4125,26 @@ impl<'a, 'src> DryRunner<'a, 'src> {
                     t.split(&s).map(|p| SimVal::Text(p.to_string())).collect()
                 };
                 SimVal::List(items)
+            }
+            ExprKind::SliceRange { target, start, end } => {
+                let s = self.eval_expr(*target).display();
+                let len = s.len();
+                let lo = start
+                    .map(|id| match self.eval_expr(id) {
+                        SimVal::Number(n) => n.max(0.0) as usize,
+                        _ => 0,
+                    })
+                    .unwrap_or(0)
+                    .min(len);
+                let hi = end
+                    .map(|id| match self.eval_expr(id) {
+                        SimVal::Number(n) => n.max(0.0) as usize,
+                        _ => len,
+                    })
+                    .unwrap_or(len)
+                    .min(len)
+                    .max(lo);
+                SimVal::Text(s[lo..hi].to_string())
             }
             ExprKind::ListAt {
                 list,
