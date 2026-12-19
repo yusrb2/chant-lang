@@ -167,11 +167,12 @@ mut meta: map of TEXT
 set [meta]["author"] = [user]
 set [meta]["started_at"] = now
 
-calc format_badge([app], [total]) -> [badge]
-get [meta]["started_at"] -> [ts] or "unknown"
+badge: format_badge([app], [total])
+get [meta]["started_at"] -> [ts] or:
+    ts: "unknown"
 
 show "Welcome [user] to [badge] v[version] (started: [ts])"
-each [item] in [tasks]:
+each item in [tasks]:
     show " - [item]"
 
 exit 0
