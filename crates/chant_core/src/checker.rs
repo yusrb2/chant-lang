@@ -4489,6 +4489,22 @@ impl<'src> Checker<'src> {
             ));
         }
 
+        if name == "arena_trim" {
+            if !arg_evals.is_empty() {
+                self.diags.push(Diagnostic::error(
+                    "E001",
+                    "Wrong Argument Count",
+                    format!("`arena_trim` expects 0 arguments, got {}.", arg_evals.len()),
+                    "Call `call arena_trim()` with no arguments.",
+                    name_span,
+                ));
+            }
+            return ExprEval {
+                ty: None,
+                tainted: false,
+            };
+        }
+
         if name == "byte_at" {
             if arg_evals.len() != 2 {
                 self.diags.push(Diagnostic::error(

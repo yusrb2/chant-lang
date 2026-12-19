@@ -87,7 +87,7 @@ fn print_usage() {
          \tfix [--dry-run] <file.chs>             Auto-fix mechanical mutability/lint issues via diff\n\
          \tbench <file.chs> [--filter <substr>]   Run embedded bench \"...\" blocks\n\
          \tlearn [status|verify <id>|hint <id>]   Interactive Chant guardrail exercises\n\
-         \tbuild <file.chs> [--release|--size|--debug] [--native] [--musl] [--static] [--no-cache] [--stats] [-o <out>]\n\
+         \tbuild <file.chs> [--release|--size|--debug] [--native] [--musl|--libc=musl|glibc] [--static] [--no-cache] [--stats] [-o <out>]\n\
          \t                                       Compile to native ELF binary (optimized by default, cached)\n\
          \trun <file.chs> [--dry-run|--no-cache|--sanitize] [-- args...]\n\
          \t                                       Compile/run script (fast temp binary in /tmp)\n\
@@ -2531,9 +2531,20 @@ fn cmd_build(args: &[String]) -> i32 {
                 static_build = true;
                 i += 1;
             }
-            "--musl" => {
+            "--musl" | "--libc=musl" => {
                 musl_build = true;
                 i += 1;
+            }
+            "--libc=glibc" => {
+                musl_build = false;
+                i += 1;
+            }
+            a if a.starts_with("--libc=") => {
+                let val = &a["--libc=".len()..];
+                eprintln!(
+                    "[E012] Unknown `--libc` Value `{val}`\n    Reason: Supported libc targets are `glibc` and `musl`.\n    How to fix: Pass `--libc=glibc` or `--libc=musl`."
+                );
+                return 1;
             }
             "--release" => {
                 release_build = true;
@@ -2901,9 +2912,11 @@ fn compile_musl_static(
     size_opt: bool,
     native_arch: bool,
 ) -> Result<&'static str, String> {
-    if !tool_exists("musl-gcc", "--version") {
+    let has_musl_gcc = tool_exists("musl-gcc", "--version");
+    let has_clang = !has_musl_gcc && tool_exists("clang", "--version");
+    if !has_musl_gcc && !has_clang {
         return Err(
-            "`musl-gcc` was not found in PATH. Install `musl` toolchain or use standard glibc build (`chant build <file.chs>`)."
+            "[E012] Missing `musl` Toolchain\n    Reason: Neither `musl-gcc` nor `clang` was found in PATH for `--libc=musl` static linking.\n    How to fix: Install `musl-tools` (Debian/Ubuntu) or `musl` (Arch/Alpine), or build with `--libc=glibc`."
                 .to_string(),
         );
     }
@@ -2932,23 +2945,46 @@ fn compile_musl_static(
         "-Wl,--build-id=none",
         "-s",
     ]);
-    let res = Command::new("musl-gcc")
-        .args(&args)
-        .arg(&tmp_c)
-        .arg("-o")
-        .arg(out)
-        .output();
+    let (compiler, res) = if has_musl_gcc {
+        (
+            "musl-gcc",
+            Command::new("musl-gcc")
+                .args(&args)
+                .arg(&tmp_c)
+                .arg("-o")
+                .arg(out)
+                .arg("-lm")
+                .output(),
+        )
+    } else {
+        let target_triple = if cfg!(target_arch = "aarch64") {
+            "--target=aarch64-linux-musl"
+        } else {
+            "--target=x86_64-linux-musl"
+        };
+        (
+            "clang (musl)",
+            Command::new("clang")
+                .arg(target_triple)
+                .args(&args)
+                .arg(&tmp_c)
+                .arg("-o")
+                .arg(out)
+                .arg("-lm")
+                .output(),
+        )
+    };
     let _ = fs::remove_file(&tmp_c);
     match res {
         Ok(o) if o.status.success() => {
             run_strip_on_elf(out, size_opt);
-            Ok("musl-gcc")
+            Ok(compiler)
         }
         Ok(o) => Err(format!(
-            "`musl-gcc` failed: {}",
+            "[E012] `{compiler}` Static Link Failed\n    Reason: {}\n    How to fix: Ensure `musl-tools` / musl C runtime headers are installed, or build with `--libc=glibc`.",
             String::from_utf8_lossy(&o.stderr).trim()
         )),
-        Err(e) => Err(format!("Failed to invoke `musl-gcc`: {e}")),
+        Err(e) => Err(format!("Failed to invoke `{compiler}`: {e}")),
     }
 }
 
@@ -3559,6 +3595,7 @@ fn cmd_run_with_exec_mode(args: &[String], replace_process: bool) -> i32 {
     let mut sanitize = false;
     let mut trace_mem = false;
     let mut verbose = false;
+    let mut use_musl = false;
     let mut script_args: Vec<&str> = Vec::new();
     let mut passthrough = false;
 
@@ -3580,6 +3617,18 @@ fn cmd_run_with_exec_mode(args: &[String], replace_process: bool) -> i32 {
                 no_cache = true;
             }
             "--verbose" | "-v" => verbose = true,
+            "--musl" | "--libc=musl" => {
+                use_musl = true;
+                no_cache = true;
+            }
+            "--libc=glibc" => use_musl = false,
+            a if a.starts_with("--libc=") => {
+                let val = &a["--libc=".len()..];
+                eprintln!(
+                    "[E012] Unknown `--libc` Value `{val}`\n    Reason: Supported libc targets are `glibc` and `musl`.\n    How to fix: Pass `--libc=glibc` or `--libc=musl`."
+                );
+                return 1;
+            }
             a if a.starts_with('-') => {
                 eprintln!("Unknown flag `{a}` for `run`.");
                 return 1;
@@ -3608,6 +3657,27 @@ fn cmd_run_with_exec_mode(args: &[String], replace_process: bool) -> i32 {
             return 1;
         }
     };
+
+    if use_musl {
+        let Ok((_, checked)) = load_and_check(source, path, Some(Path::new(path))) else {
+            return 1;
+        };
+        let pid = process::id();
+        let tmp_bin = std::env::temp_dir().join(format!("chant_musl_run_{pid}"));
+        if let Err(msg) = compile_musl_static(&checked, &tmp_bin, false, false) {
+            eprintln!("{msg}");
+            return 1;
+        }
+        let st = Command::new(&tmp_bin).args(&script_args).status();
+        let _ = fs::remove_file(&tmp_bin);
+        return match st {
+            Ok(s) => s.code().unwrap_or(1),
+            Err(e) => {
+                eprintln!("Failed to run musl binary: {e}");
+                1
+            }
+        };
+    }
 
     execute_chant_source(
         &source,

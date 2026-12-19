@@ -203,7 +203,9 @@ fn e2e_incremental_module_build_cache() {
     .unwrap();
     fs::write(
         dir.join("main.chs"),
-        "import \"mod_a.chs\"\nimport \"mod_b.chs\"\nenv \"CHANT_INC_X\" or \"1\" -> raw\nto number [raw] -> [n] or:\n    n: 1\na: call fn_a([n])\nb: call fn_b([n])\ncalc sum = [a] + [b]\nshow \"sum=[sum]\"\n",
+        format!(
+            "import \"mod_a.chs\"\nimport \"mod_b.chs\"\nenv \"CHANT_INC_X\" or \"1\" -> raw\nto number [raw] -> [n] or:\n    n: 1\na: call fn_a([n])\nb: call fn_b([n])\ncalc sum = [a] + [b]\nshow \"sum=[sum] ({salt})\"\n"
+        ),
     )
     .unwrap();
 
@@ -383,4 +385,135 @@ fn e2e_utf8_and_heterogeneous_dispatch() {
         .expect("run heterogeneous_dispatch");
     assert!(run.status.success());
     assert!(String::from_utf8_lossy(&run.stdout).contains("req#1:auth_ok:rate_ok:logged"));
+}
+
+#[test]
+fn e2e_demand_paged_arena_trim_and_unbuffered_io() {
+    let dir = temp_dir("arena_trim");
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+
+    // 1. Test C runtime ChantBumpArena (4 MB demand-paged mmap, 1 KB write, trim, ASan/UBSan).
+    let c_test = dir.join("test_arena.c");
+    let c_bin = dir.join("test_arena");
+    fs::write(
+        &c_test,
+        r#"#define _DEFAULT_SOURCE
+#include <assert.h>
+#include <string.h>
+#include "runtime/chant_runtime.h"
+
+int main(void) {
+    ChantBumpArena a = chant_bump_create(4u * 1024u * 1024u);
+    assert(a.buf != NULL);
+    assert(a.cap >= 4u * 1024u * 1024u);
+
+    char *p1 = (char *)chant_bump_alloc(&a, 1024u, 8u);
+    assert(p1 != NULL);
+    memset(p1, 'A', 1024u);
+
+    /* Touch >64 KB so high_water exceeds trim threshold, then reset & trim */
+    char *p2 = (char *)chant_bump_alloc(&a, 128u * 1024u, 8u);
+    assert(p2 != NULL);
+    p2[0] = 'Z';
+
+    a.offset = 1024u;
+    chant_bump_trim(&a);
+    assert(p1[0] == 'A' && p1[1023] == 'A');
+
+    chant_bump_reset(&a);
+    assert(a.offset == 0u);
+    chant_bump_destroy(&a);
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+
+    let cc = Command::new("gcc")
+        .args([
+            "-std=c99",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-fsanitize=address,undefined",
+            "-I",
+            repo_root.to_str().unwrap(),
+            "-I",
+            repo_root.join("runtime").to_str().unwrap(),
+            c_test.to_str().unwrap(),
+            "-o",
+            c_bin.to_str().unwrap(),
+        ])
+        .output()
+        .expect("compile test_arena.c");
+    assert!(
+        cc.status.success(),
+        "test_arena.c failed: {}",
+        String::from_utf8_lossy(&cc.stderr)
+    );
+    let run_c = Command::new(&c_bin).output().expect("run test_arena");
+    assert!(run_c.status.success());
+
+    // 2. Test Chant unbuffered fd I/O (short + >1024 byte string) and call arena_trim().
+    let chs = dir.join("io_trim.chs");
+    let long_s = "x".repeat(1500);
+    fs::write(
+        &chs,
+        format!(
+            "short_s: \"hello-fd\"\nlong_s: \"{long_s}\"\nshow \"[short_s]\"\nshow \"[long_s]\"\ncall arena_trim()\n"
+        ),
+    )
+    .unwrap();
+    let run_chs = Command::new(chant_bin())
+        .args(["run", "--sanitize", chs.to_str().unwrap()])
+        .output()
+        .expect("run io_trim.chs");
+    assert!(
+        run_chs.status.success(),
+        "io_trim.chs failed: {}",
+        String::from_utf8_lossy(&run_chs.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&run_chs.stdout);
+    assert!(stdout.contains("hello-fd"));
+    assert!(stdout.contains(&long_s));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn e2e_libc_musl_and_invalid_libc_flag() {
+    let dir = temp_dir("musl_flag");
+    let src = dir.join("hello.chs");
+    let out = dir.join("hello_musl");
+    fs::write(&src, "show \"musl-ok\"\n").unwrap();
+
+    // Invalid --libc= value should always fail with [E012].
+    let bad = Command::new(chant_bin())
+        .args(["build", src.to_str().unwrap(), "--libc=dietlibc"])
+        .output()
+        .expect("run bad libc");
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("E012"));
+
+    // --libc=musl should succeed if musl-gcc is installed, or emit clean [E012] diagnostic.
+    let res = Command::new(chant_bin())
+        .args([
+            "build",
+            src.to_str().unwrap(),
+            "--libc=musl",
+            "--release",
+            "-o",
+            out.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run musl build");
+    if res.status.success() {
+        let run = Command::new(&out).output().expect("run musl binary");
+        assert!(run.status.success());
+        assert!(String::from_utf8_lossy(&run.stdout).contains("musl-ok"));
+    } else {
+        assert!(String::from_utf8_lossy(&res.stderr).contains("E012"));
+    }
+
+    let _ = fs::remove_dir_all(&dir);
 }

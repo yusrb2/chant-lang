@@ -85,6 +85,9 @@ struct UsageFlags {
     uses_perm_dup: bool,
     uses_perm_intern: bool,
     uses_loop_show: bool,
+    uses_arena_trim: bool,
+    uses_tests: bool,
+    uses_stdio: bool,
     used_enums: HashSet<u16>,
     used_enum_names: HashSet<u16>,
     used_results: Vec<(chant_core::ast::ScalarType, chant_core::ast::ScalarType)>,
@@ -131,7 +134,8 @@ impl UsageFlags {
     }
 
     fn needs_arena(&self) -> bool {
-        self.needs_list_alloc()
+        self.uses_arena_trim
+            || self.needs_list_alloc()
             || self.needs_stream_lines()
             || self.uses_exec_list
             || self.uses_capture_exec
@@ -1415,6 +1419,14 @@ fn analyze_block_usage(
             }
             IrInstr::Show { val, ty } => {
                 check_ir_val_args(val, u);
+                if matches!(val, IrValue::Temp(tid) if inline_show_interp.contains(tid))
+                    || matches!(
+                        ty,
+                        Type::List(_) | Type::MapText | Type::MapNumber | Type::Result { .. }
+                    )
+                {
+                    u.uses_stdio = true;
+                }
                 if loop_depth > 0 {
                     u.uses_loop_show = true;
                 }
@@ -1800,7 +1812,10 @@ fn analyze_block_usage(
                     u,
                 );
             }
-            IrInstr::CallTask { args, .. } => {
+            IrInstr::CallTask { name, args } => {
+                if name == "arena_trim" {
+                    u.uses_arena_trim = true;
+                }
                 for a in args {
                     check_ir_val_args(a, u);
                 }
@@ -2854,6 +2869,9 @@ pub fn emit_c_modules_from_ir(
             } else {
                 emitter.out.push_str("int main(void) {\n");
             }
+            if emitter.usage.uses_stdio {
+                emitter.out.push_str("    setvbuf(stdout, NULL, _IONBF, 0);\n");
+            }
             if emitter.usage.uses_loop_show {
                 emitter.out.push_str(
                     "    if (!isatty(STDOUT_FILENO)) setvbuf(stdout, NULL, _IOFBF, 16384);\n",
@@ -2986,6 +3004,9 @@ fn emit_c_internal(ir: &IrProgram, test_mode: bool, bench_mode: bool, opts: &Emi
     );
     if bench_mode {
         usage.uses_timestamp = true;
+    }
+    if test_mode || bench_mode {
+        usage.uses_tests = true;
     }
     let mut regex_patterns = Vec::new();
     let mut regex_indices = HashMap::new();
@@ -3331,9 +3352,10 @@ fn emit_c_internal(ir: &IrProgram, test_mode: bool, bench_mode: bool, opts: &Emi
     }
 
     if emitter.usage.uses_loop_show {
-        emitter.out.push_str(
-            "    if (!isatty(STDOUT_FILENO)) setvbuf(stdout, NULL, _IOFBF, 16384);\n",
-        );
+        // Unbuffered fd I/O via chant_write_fd bypasses stdio locking directly.
+    }
+    if emitter.usage.uses_stdio {
+        emitter.out.push_str("    setvbuf(stdout, NULL, _IONBF, 0);\n");
     }
 
     emitter.emit_block(&ir.main, 1);
@@ -3710,6 +3732,7 @@ impl CEmitter {
     }
 
     fn emit_prelude(&mut self) {
+        self.out.push_str("#ifndef _DEFAULT_SOURCE\n#define _DEFAULT_SOURCE\n#endif\n");
         if self.usage.needs_posix() {
             self.out.push_str("#define _POSIX_C_SOURCE 200809L\n");
         }
@@ -3734,8 +3757,27 @@ impl CEmitter {
         if self.usage.uses_interp {
             self.out.push_str("#include <stdarg.h>\n");
         }
-        self.out
-            .push_str("#include <stdbool.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n");
+        let needs_stdio = self.usage.uses_stdio
+            || self.usage.uses_interp
+            || self.usage.uses_fmt_double
+            || self.usage.uses_ask
+            || self.usage.uses_to_number
+            || self.usage.uses_text_list
+            || self.usage.uses_num_list
+            || self.usage.uses_flag_list
+            || self.usage.uses_text_map
+            || self.usage.uses_num_map
+            || self.usage.needs_stream_lines()
+            || self.usage.uses_each_file_line
+            || self.usage.uses_read_text
+            || self.usage.uses_write
+            || self.usage.uses_files_in
+            || self.usage.uses_tests;
+        self.out.push_str("#include <stdbool.h>\n#include <stdint.h>\n");
+        if needs_stdio {
+            self.out.push_str("#include <stdio.h>\n");
+        }
+        self.out.push_str("#include <stdlib.h>\n#include <string.h>\n");
         if self.usage.uses_exec || self.usage.uses_capture_exec {
             self.out.push_str("#include <sys/wait.h>\n");
         }
@@ -3853,7 +3895,7 @@ CHANT_UNUSED static void chant_trace_mem_report(void) {
 
         if self.usage.uses_stop {
             self.out.push_str(
-                "CHANT_UNUSED static void chant_stop(const char *msg) {\n    fprintf(stderr, \"Error: %s\\n\", msg);\n    exit(1);\n}\n\n",
+                "CHANT_UNUSED CHANT_COLD static void chant_stop(const char *msg) {\n    chant_write_fd(2, \"Error: \", 7u);\n    if (msg) chant_write_fd(2, msg, strlen(msg));\n    chant_write_fd(2, \"\\n\", 1u);\n    exit(1);\n}\n\n",
             );
         }
 
@@ -3863,6 +3905,8 @@ CHANT_UNUSED static void chant_trace_mem_report(void) {
     struct ChantArenaChunk *next;
     size_t used;
     size_t cap;
+    size_t total_cap;
+    size_t high_water;
     unsigned char data[];
 } ChantArenaChunk;
 
@@ -3899,7 +3943,7 @@ static void chant_arena_free_chain(ChantArena *a) {
     ChantArenaChunk *c = a->head;
     while (c) {
         ChantArenaChunk *next = c->next;
-        free(c);
+        chant_page_free(c, c->total_cap);
         c = next;
     }
     a->head = NULL;
@@ -3922,12 +3966,15 @@ static void *chant_arena_alloc_in(ChantArena *a, size_t sz) {
     size_t aligned = (sz == 0u ? 8u : (sz + 7u) & ~(size_t)7u);
     ChantArenaChunk *c = a->head;
     if (CHANT_UNLIKELY(!c || c->used + aligned > c->cap)) {
-        size_t cap = aligned > 4096u ? aligned : 4096u;
-        ChantArenaChunk *nc = (ChantArenaChunk *)malloc(sizeof(ChantArenaChunk) + cap);
+        size_t min_cap = aligned > 4096u ? aligned : 4096u;
+        size_t total_cap = chant_align_page(sizeof(ChantArenaChunk) + min_cap);
+        ChantArenaChunk *nc = (ChantArenaChunk *)chant_page_alloc(total_cap);
         if (CHANT_UNLIKELY(!nc)) chant_stop("Out of memory");
         nc->next = c;
         nc->used = 0;
-        nc->cap = cap;
+        nc->cap = total_cap - sizeof(ChantArenaChunk);
+        nc->total_cap = total_cap;
+        nc->high_water = 0;
         a->head = nc;
         if (!chant_atexit_registered) {
             atexit(chant_arena_destroy);
@@ -3937,6 +3984,7 @@ static void *chant_arena_alloc_in(ChantArena *a, size_t sz) {
     }
     void *ptr = c->data + c->used;
     c->used += aligned;
+    if (c->used > c->high_water) c->high_water = c->used;
 #ifdef CHANT_TRACE_MEM
     chant_trace_allocs++;
     chant_trace_bytes += aligned;
@@ -3965,6 +4013,20 @@ CHANT_UNUSED static inline ChantArenaMark chant_arena_mark(void) {
     return m;
 }
 
+CHANT_UNUSED static void chant_arena_trim(void) {
+    ChantArenaChunk *c = chant_arena.head;
+    if (!c) return;
+    uintptr_t base = (uintptr_t)c;
+    uintptr_t used_end = chant_align_page((uintptr_t)(c->data + c->used));
+    uintptr_t hw_end = chant_align_page((uintptr_t)(c->data + c->high_water));
+    uintptr_t max_end = base + c->total_cap;
+    if (hw_end > max_end) hw_end = max_end;
+    if (hw_end > used_end) {
+        chant_page_trim((void *)used_end, (size_t)(hw_end - used_end));
+    }
+    c->high_water = c->used;
+}
+
 CHANT_UNUSED static void chant_arena_reset(ChantArenaMark m) {
 #ifdef CHANT_TRACE_MEM
     chant_trace_resets++;
@@ -3972,9 +4034,14 @@ CHANT_UNUSED static void chant_arena_reset(ChantArenaMark m) {
     while (chant_arena.head && chant_arena.head != m.chunk) {
         ChantArenaChunk *old = chant_arena.head;
         chant_arena.head = old->next;
-        free(old);
+        chant_page_free(old, old->total_cap);
     }
-    if (chant_arena.head) chant_arena.head->used = m.used;
+    if (chant_arena.head) {
+        chant_arena.head->used = m.used;
+        if (chant_arena.head->high_water >= 65536u) {
+            chant_arena_trim();
+        }
+    }
 }
 
 "#,
@@ -6163,7 +6230,7 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
                     let byte_len = combined.len();
                     let esc = escape_c_str(&combined);
                     self.indent(level);
-                    let _ = writeln!(self.out, "fwrite(\"{esc}\", 1, {byte_len}u, stdout);");
+                    let _ = writeln!(self.out, "chant_write_fd(1, \"{esc}\", {byte_len}u);");
                     i = end;
                     continue;
                 }
@@ -6436,7 +6503,7 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
                                 self.indent(level);
                                 let _ = writeln!(
                                     self.out,
-                                    "fwrite(\"{esc}\\n\", 1, {byte_len}u, stdout);"
+                                    "chant_write_fd(1, \"{esc}\\n\", {byte_len}u);"
                                 );
                                 return;
                             }
@@ -6463,7 +6530,7 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
                             self.indent(level);
                             let _ = writeln!(
                                 self.out,
-                                "fwrite(\"{esc}\\n\", 1, {byte_len}u, stdout);"
+                                "chant_write_fd(1, \"{esc}\\n\", {byte_len}u);"
                             );
                             return;
                         }
@@ -6474,7 +6541,7 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
                     self.indent(level);
                     let _ = writeln!(
                         self.out,
-                        "printf(\"%.*s\\n\", (int)({s_expr}).len, ({s_expr}).ptr);"
+                        "{{ ChantSlice _sv = {s_expr}; char _sb[1024]; if (_sv.len + 1u <= sizeof(_sb)) {{ if (_sv.len > 0) memcpy(_sb, _sv.ptr, _sv.len); _sb[_sv.len] = '\\n'; chant_write_fd(1, _sb, _sv.len + 1u); }} else {{ chant_write_fd(1, _sv.ptr, _sv.len); chant_write_fd(1, \"\\n\", 1u); }} }}"
                     );
                     return;
                 }
@@ -6482,7 +6549,10 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
                 match ty {
                     Type::Text => {
                         let val_c = self.val_to_c(val);
-                        let _ = writeln!(self.out, "printf(\"%s\\n\", {val_c});");
+                        let _ = writeln!(
+                            self.out,
+                            "{{ const char *_s = {val_c}; size_t _l = strlen(_s); char _sb[1024]; if (_l + 1u <= sizeof(_sb)) {{ if (_l > 0) memcpy(_sb, _s, _l); _sb[_l] = '\\n'; chant_write_fd(1, _sb, _l + 1u); }} else {{ chant_write_fd(1, _s, _l); chant_write_fd(1, \"\\n\", 1u); }} }}"
+                        );
                     }
                     Type::Number => {
                         if let IrValue::ConstNum(n) = val {
@@ -6491,7 +6561,7 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
                             let esc = escape_c_str(&s);
                             let _ = writeln!(
                                 self.out,
-                                "fwrite(\"{esc}\\n\", 1, {byte_len}u, stdout);"
+                                "chant_write_fd(1, \"{esc}\\n\", {byte_len}u);"
                             );
                         } else {
                             let val_c = self.val_to_c(val);
@@ -6499,22 +6569,22 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
                             let nlen = self.next_tmp("nl");
                             let _ = writeln!(
                                 self.out,
-                                "{{ char {nbuf}[32]; size_t {nlen} = chant_format_double({val_c}, {nbuf}); {nbuf}[{nlen}] = '\\n'; fwrite({nbuf}, 1, {nlen} + 1u, stdout); }}"
+                                "{{ char {nbuf}[32]; size_t {nlen} = chant_format_double({val_c}, {nbuf}); {nbuf}[{nlen}] = '\\n'; chant_write_fd(1, {nbuf}, {nlen} + 1u); }}"
                             );
                         }
                     }
                     Type::Flag => {
                         if let IrValue::ConstFlag(b) = val {
                             if *b {
-                                let _ = writeln!(self.out, "fwrite(\"true\\n\", 1, 5u, stdout);");
+                                let _ = writeln!(self.out, "chant_write_fd(1, \"true\\n\", 5u);");
                             } else {
-                                let _ = writeln!(self.out, "fwrite(\"false\\n\", 1, 6u, stdout);");
+                                let _ = writeln!(self.out, "chant_write_fd(1, \"false\\n\", 6u);");
                             }
                         } else {
                             let val_c = self.val_to_c(val);
                             let _ = writeln!(
                                 self.out,
-                                "fwrite(({val_c}) ? \"true\\n\" : \"false\\n\", 1, ({val_c}) ? 5u : 6u, stdout);"
+                                "chant_write_fd(1, ({val_c}) ? \"true\\n\" : \"false\\n\", ({val_c}) ? 5u : 6u);"
                             );
                         }
                     }
@@ -6551,7 +6621,7 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
                             let escaped = escape_c_str(vname);
                             let _ = writeln!(
                                 self.out,
-                                "fwrite(\"{escaped}\\n\", 1, {}u, stdout);",
+                                "chant_write_fd(1, \"{escaped}\\n\", {}u);",
                                 vname.len() + 1
                             );
                         } else {
@@ -6559,7 +6629,7 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
                             let val_c = self.val_to_c(val);
                             let _ = writeln!(
                                 self.out,
-                                "puts(chant_enum_names_{ename}[(size_t)({val_c})]);"
+                                "{{ const char *_es = chant_enum_names_{ename}[(size_t)({val_c})]; chant_write_fd(1, _es, strlen(_es)); chant_write_fd(1, \"\\n\", 1u); }}"
                             );
                         }
                     }
@@ -6567,11 +6637,11 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
                         let s_c = self.val_as_slice_expr(val);
                         let _ = writeln!(
                             self.out,
-                            "{{ ChantSlice _sv = {s_c}; if (_sv.len > 0) fwrite(_sv.ptr, 1, _sv.len, stdout); putchar('\\n'); }}"
+                            "{{ ChantSlice _sv = {s_c}; if (_sv.len > 0) chant_write_fd(1, _sv.ptr, _sv.len); chant_write_fd(1, \"\\n\", 1u); }}"
                         );
                     }
                     Type::Unit => {
-                        self.out.push_str("puts(\"()\");\n");
+                        self.out.push_str("chant_write_fd(1, \"()\\n\", 3u);\n");
                     }
                     Type::Result { .. } => {
                         let val_c = self.val_to_c(val);
@@ -7068,6 +7138,11 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
             }
 
             IrInstr::CallTask { name, args } => {
+                if name == "arena_trim" {
+                    self.indent(level);
+                    self.out.push_str("chant_arena_trim();\n");
+                    return;
+                }
                 let zst_mask = self.task_param_zst.get(name).cloned();
                 let args_c: Vec<String> = args
                     .iter()

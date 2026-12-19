@@ -17,14 +17,17 @@ typedef struct {
     unsigned char *buf;
     size_t cap;
     size_t offset;
+    size_t high_water;
     bool owns_buf;
 } ChantBumpArena;
 
 static inline ChantBumpArena chant_bump_create(size_t capacity_bytes) {
     ChantBumpArena a;
-    a.buf = capacity_bytes > 0 ? (unsigned char *)malloc(capacity_bytes) : NULL;
-    a.cap = (a.buf != NULL) ? capacity_bytes : 0u;
+    size_t cap_aligned = capacity_bytes > 0 ? chant_align_page(capacity_bytes) : 0u;
+    a.buf = cap_aligned > 0 ? (unsigned char *)chant_page_alloc(cap_aligned) : NULL;
+    a.cap = (a.buf != NULL) ? cap_aligned : 0u;
     a.offset = 0u;
+    a.high_water = 0u;
     a.owns_buf = (a.buf != NULL);
     return a;
 }
@@ -34,6 +37,7 @@ static inline void chant_bump_init_stack(ChantBumpArena *arena, void *buf, size_
     arena->buf = (unsigned char *)buf;
     arena->cap = buf ? capacity_bytes : 0u;
     arena->offset = 0u;
+    arena->high_water = 0u;
     arena->owns_buf = false;
 }
 
@@ -48,23 +52,43 @@ static inline void *chant_bump_alloc(ChantBumpArena *arena, size_t size, size_t 
         return NULL;
     }
     arena->offset += pad + size;
+    if (arena->offset > arena->high_water) {
+        arena->high_water = arena->offset;
+    }
     return (void *)aligned;
+}
+
+static inline void chant_bump_trim(ChantBumpArena *arena) {
+    if (CHANT_UNLIKELY(!arena || !arena->owns_buf || !arena->buf)) return;
+    size_t used_end = chant_align_page(arena->offset);
+    if (arena->high_water > used_end && used_end < arena->cap) {
+        size_t trim_end = chant_align_page(arena->high_water);
+        if (trim_end > arena->cap) trim_end = arena->cap;
+        if (trim_end > used_end) {
+            chant_page_trim(arena->buf + used_end, trim_end - used_end);
+        }
+    }
+    arena->high_water = arena->offset;
 }
 
 static inline void chant_bump_reset(ChantBumpArena *arena) {
     if (CHANT_LIKELY(arena != NULL)) {
         arena->offset = 0u;
+        if (arena->high_water >= 65536u) {
+            chant_bump_trim(arena);
+        }
     }
 }
 
 static inline void chant_bump_destroy(ChantBumpArena *arena) {
     if (CHANT_UNLIKELY(!arena)) return;
     if (arena->owns_buf && arena->buf) {
-        free(arena->buf);
+        chant_page_free(arena->buf, arena->cap);
     }
     arena->buf = NULL;
     arena->cap = 0u;
     arena->offset = 0u;
+    arena->high_water = 0u;
     arena->owns_buf = false;
 }
 

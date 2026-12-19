@@ -4,6 +4,12 @@
 
 ### Build System & Tooling
 - Added per-module separate C compilation (`chant_shared.h` + module `.c` -> `.o` in `.chant-cache/obj/`) with deterministic content/signature hashing and `--timings` reporting (`modules: X compiled, Y cached`).
+- Added `--libc=glibc | --libc=musl` flag on `chant build` and `chant run` with `musl-gcc` / `clang` target detection and 3-part `[E012]` diagnostics.
+
+### Runtime & Memory Efficiency
+- Bypassed `stdio` (`printf`/`fwrite`/`puts`) for standard `show` and `chant_stop` using `chant_write_fd` (`write()`/`WriteFile`) with a 1024-byte stack buffer.
+- Switched `ChantArena` and `ChantBumpArena` from `malloc`/`free` to demand-paged `mmap`/`VirtualAlloc` without initial `memset`, and added `call arena_trim()` / `chant_bump_trim()` (`madvise(MADV_DONTNEED)` / `VirtualAlloc(..., MEM_RESET)`).
+- Hardened `CHANT_COLD` to `__attribute__((cold, noinline))` on panic/stop handlers alongside `-ffunction-sections -fdata-sections -Wl,--gc-sections` on `--release`.
 
 ### Language & Compiler
 - Added `Result<T, E>`, `Ok(...)`, `Err(...)`, `.is_ok()`, `.map_err(Enum.Variant | task)`, and `?` propagation with zero-heap C tagged-union lowering and `defer`/`#[must_close]` cleanup integration.

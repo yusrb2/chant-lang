@@ -38,3 +38,7 @@ chant inspect script.chs "Option<bool>"
 - Explicit heterogeneous collections (`examples/heterogeneous_dispatch.chs`):
   1. Closed `enum` tagged dispatch (`match` over variants) for full exhaustiveness checking and static C `switch` inlining.
   2. Explicit function-pointer structs (`typedef struct { void (*call)(void *); }`) at the C FFI boundary when dynamic registration is required.
+- Demand-paged `Arena` & `stdio` bypass (`runtime/chant_compat.h`, `runtime/chant_runtime.h`):
+  - Basic `show` and `stop` emit directly via `write()`/`WriteFile` with a 1024-byte stack buffer, avoiding `stdio` locking on simple binaries.
+  - `ChantArena` / `ChantBumpArena` allocate 4 KB-aligned pages via `mmap` / `VirtualAlloc` with zero initial `memset` (demand paging), and `call arena_trim()` / `chant_bump_trim()` return idle pages to the OS (`madvise(MADV_DONTNEED)` / `VirtualAlloc(..., MEM_RESET)`).
+- Static musl linking: pass `--libc=musl` (or `--musl`) to `chant build` / `chant run` for static musl binaries with `-ffunction-sections -fdata-sections -Wl,--gc-sections`.
