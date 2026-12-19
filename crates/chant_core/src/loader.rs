@@ -511,6 +511,19 @@ fn rebase_expr<'src>(expr: &Expr<'src>, expr_offset: u32, dir_idx: u32) -> Expr<
             variant_name,
             variant_span: *variant_span,
         },
+        ExprKind::ResultOk(inner) => ExprKind::ResultOk(reb(*inner)),
+        ExprKind::ResultErr(inner) => ExprKind::ResultErr(reb(*inner)),
+        ExprKind::ResultIsOk(inner) => ExprKind::ResultIsOk(reb(*inner)),
+        ExprKind::Try(inner) => ExprKind::Try(reb(*inner)),
+        ExprKind::MapErr {
+            expr,
+            mapper,
+            mapper_span,
+        } => ExprKind::MapErr {
+            expr: reb(*expr),
+            mapper: *mapper,
+            mapper_span: *mapper_span,
+        },
     };
     Expr {
         kind,
@@ -924,10 +937,12 @@ fn rebase_stmt<'src>(stmt: &Stmt<'src>, expr_offset: u32, stmt_offset: u32) -> S
             name,
             name_span,
             variants,
+            derive,
         } => StmtKind::Enum {
             name,
             name_span: *name_span,
             variants: variants.clone(),
+            derive: *derive,
         },
         StmtKind::Match { target, arms } => StmtKind::Match {
             target: re(*target),

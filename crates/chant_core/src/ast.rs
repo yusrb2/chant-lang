@@ -43,7 +43,8 @@ impl ElemType {
             | Type::MapNumber
             | Type::Enum(_)
             | Type::Slice
-            | Type::Unit => None,
+            | Type::Unit
+            | Type::Result { .. } => None,
         }
     }
 }
@@ -78,6 +79,61 @@ pub enum Type {
     Enum(u16),
     Slice,
     Unit,
+    Result { ok: ScalarType, err: ScalarType },
+}
+
+/// Compact scalar/enum/slice/unit type usable inside `Result<T, E>` while keeping `Type: Copy`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScalarType {
+    Text,
+    Number,
+    Flag,
+    Slice,
+    Enum(u16),
+    Unit,
+}
+
+impl ScalarType {
+    #[inline]
+    pub const fn to_type(self) -> Type {
+        match self {
+            ScalarType::Text => Type::Text,
+            ScalarType::Number => Type::Number,
+            ScalarType::Flag => Type::Flag,
+            ScalarType::Slice => Type::Slice,
+            ScalarType::Enum(id) => Type::Enum(id),
+            ScalarType::Unit => Type::Unit,
+        }
+    }
+
+    #[inline]
+    pub const fn from_type(ty: Type) -> Option<Self> {
+        match ty {
+            Type::Text => Some(ScalarType::Text),
+            Type::Number => Some(ScalarType::Number),
+            Type::Flag => Some(ScalarType::Flag),
+            Type::Slice => Some(ScalarType::Slice),
+            Type::Enum(id) => Some(ScalarType::Enum(id)),
+            Type::Unit => Some(ScalarType::Unit),
+            Type::List(_) | Type::MapText | Type::MapNumber | Type::Result { .. } => None,
+        }
+    }
+}
+
+/// Scalar type annotation inside `Result<T, E>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScalarTypeSpec<'src> {
+    Known(Type),
+    Named(&'src str),
+}
+
+impl<'src> fmt::Display for ScalarTypeSpec<'src> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ScalarTypeSpec::Known(ty) => fmt::Display::fmt(ty, f),
+            ScalarTypeSpec::Named(name) => f.write_str(name),
+        }
+    }
 }
 
 /// Source-level type annotation before enum name resolution.
@@ -85,6 +141,7 @@ pub enum Type {
 pub enum TypeSpec<'src> {
     Known(Type),
     Named(&'src str),
+    Result(ScalarTypeSpec<'src>, ScalarTypeSpec<'src>),
 }
 
 impl<'src> fmt::Display for TypeSpec<'src> {
@@ -92,6 +149,7 @@ impl<'src> fmt::Display for TypeSpec<'src> {
         match self {
             TypeSpec::Known(ty) => fmt::Display::fmt(ty, f),
             TypeSpec::Named(name) => f.write_str(name),
+            TypeSpec::Result(ok, err) => write!(f, "Result<{ok}, {err}>"),
         }
     }
 }
@@ -101,6 +159,7 @@ impl<'src> fmt::Display for TypeSpec<'src> {
 pub struct EnumDef {
     pub name: String,
     pub variants: Vec<String>,
+    pub derive: DeriveFlags,
 }
 
 impl Type {
@@ -116,6 +175,7 @@ impl Type {
             Type::Enum(_) => "[ENUM]",
             Type::Slice => "[SLICE]",
             Type::Unit => "[UNIT]",
+            Type::Result { .. } => "[RESULT]",
         }
     }
 
@@ -132,6 +192,11 @@ impl Type {
                 .get(id as usize)
                 .map(|e| e.name.clone())
                 .unwrap_or_else(|| format!("ENUM#{id}")),
+            Type::Result { ok, err } => format!(
+                "Result<{}, {}>",
+                ok.to_type().display_name(enums),
+                err.to_type().display_name(enums)
+            ),
             other => other.to_string(),
         }
     }
@@ -152,6 +217,9 @@ impl fmt::Display for Type {
             Type::Enum(_) => f.write_str("ENUM"),
             Type::Slice => f.write_str("SLICE"),
             Type::Unit => f.write_str("()"),
+            Type::Result { ok, err } => {
+                write!(f, "Result<{}, {}>", ok.to_type(), err.to_type())
+            }
         }
     }
 }
@@ -344,6 +412,33 @@ pub enum ExprKind<'src> {
         variant_name: &'src str,
         variant_span: Span,
     },
+    ResultOk(ExprId),
+    ResultErr(ExprId),
+    ResultIsOk(ExprId),
+    Try(ExprId),
+    MapErr {
+        expr: ExprId,
+        mapper: MapErrTarget<'src>,
+        mapper_span: Span,
+    },
+}
+
+/// Target for `Result.map_err(...)`: either an enum variant (`AppErr.Fs`) or a task name (`wrap_err`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MapErrTarget<'src> {
+    EnumVariant {
+        enum_name: &'src str,
+        variant_name: &'src str,
+    },
+    TaskName(&'src str),
+}
+
+/// Closed built-in derive flags for `#[derive(Debug, Eq, Clone)]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DeriveFlags {
+    pub debug: bool,
+    pub eq: bool,
+    pub clone: bool,
 }
 
 /// Function optimization/layout attributes attached to a `task`.
@@ -746,6 +841,7 @@ pub enum StmtKind<'src> {
         name: &'src str,
         name_span: Span,
         variants: Vec<(&'src str, Span)>,
+        derive: DeriveFlags,
     },
     Match {
         target: ExprId,

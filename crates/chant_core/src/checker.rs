@@ -313,7 +313,12 @@ impl<'src> Checker<'src> {
             | ExprKind::EnumVariant { .. }
             | ExprKind::EmbedAsset { .. }
             | ExprKind::Os
-            | ExprKind::Arch => {}
+            | ExprKind::Arch
+            | ExprKind::ResultOk(_)
+            | ExprKind::ResultErr(_)
+            | ExprKind::ResultIsOk(_)
+            | ExprKind::Try(_)
+            | ExprKind::MapErr { .. } => {}
             ExprKind::Str { parts, .. } => {
                 for p in parts {
                     if let InterpPart::Var(v, sp) = p {
@@ -444,12 +449,65 @@ impl<'src> Checker<'src> {
                     None
                 }
             }
+            TypeSpec::Result(ok_spec, err_spec) => {
+                let ok_ty = self.resolve_scalar_type_spec(ok_spec, span)?;
+                let err_ty = self.resolve_scalar_type_spec(err_spec, span)?;
+                Some(Type::Result {
+                    ok: ok_ty,
+                    err: err_ty,
+                })
+            }
         }
+    }
+
+    fn resolve_scalar_type_spec(
+        &mut self,
+        spec: crate::ast::ScalarTypeSpec<'src>,
+        span: Span,
+    ) -> Option<crate::ast::ScalarType> {
+        let ty = match spec {
+            crate::ast::ScalarTypeSpec::Known(ty) => ty,
+            crate::ast::ScalarTypeSpec::Named(name) => {
+                self.resolve_type_spec(TypeSpec::Named(name), span)?
+            }
+        };
+        crate::ast::ScalarType::from_type(ty).or_else(|| {
+            let s = self.fmt_ty(ty);
+            self.diags.push(Diagnostic::error(
+                "E001",
+                "Unsupported `Result` Type Argument",
+                format!("`Result<T, E>` does not support `{s}`."),
+                "Use `TEXT`, `NUMBER`, `FLAG`, `SLICE`, `()`, or an `enum` inside `Result<T, E>`.",
+                span,
+            ));
+            None
+        })
+    }
+
+    fn resolve_scalar_type_spec_silent(
+        &self,
+        spec: crate::ast::ScalarTypeSpec<'src>,
+    ) -> Option<crate::ast::ScalarType> {
+        let ty = match spec {
+            crate::ast::ScalarTypeSpec::Known(ty) => ty,
+            crate::ast::ScalarTypeSpec::Named(name) => {
+                self.resolve_type_spec_silent(TypeSpec::Named(name))?
+            }
+        };
+        crate::ast::ScalarType::from_type(ty)
     }
 
     fn resolve_type_spec_silent(&self, spec: TypeSpec<'src>) -> Option<Type> {
         match spec {
             TypeSpec::Known(ty) => Some(ty),
+            TypeSpec::Result(ok_spec, err_spec) => {
+                let ok_ty = self.resolve_scalar_type_spec_silent(ok_spec)?;
+                let err_ty = self.resolve_scalar_type_spec_silent(err_spec)?;
+                Some(Type::Result {
+                    ok: ok_ty,
+                    err: err_ty,
+                })
+            }
             TypeSpec::Named(name) => {
                 if let Some((_, ty)) = self
                     .active_type_params
@@ -503,6 +561,7 @@ impl<'src> Checker<'src> {
                 name,
                 name_span,
                 variants,
+                derive,
             } = self.program.stmt(id).kind.clone()
             {
                 if let Some(prev_idx) = self.enums.iter().position(|e| e.name == name) {
@@ -538,6 +597,7 @@ impl<'src> Checker<'src> {
                 self.enums.push(EnumDef {
                     name: name.to_string(),
                     variants: unique_variants,
+                    derive,
                 });
                 self.enum_spans.push(name_span);
             }
@@ -3447,6 +3507,248 @@ impl<'src> Checker<'src> {
                     }
                 }
             }
+            ExprKind::ResultOk(inner_id) => {
+                let inner = self.check_expr(inner_id);
+                let ok_scalar = inner.ty.and_then(crate::ast::ScalarType::from_type);
+                let err_scalar = match self.current_task_return {
+                    Some((Some(Type::Result { err, .. }), _)) => err,
+                    _ => crate::ast::ScalarType::Text,
+                };
+                if let (Some(ty), None) = (inner.ty, ok_scalar) {
+                    let s = self.fmt_ty(ty);
+                    self.diags.push(Diagnostic::error(
+                        "E001",
+                        "Unsupported `Ok(...)` Inner Type",
+                        format!("`Result<T, E>` does not support `{s}` as `Ok` value."),
+                        "Use `TEXT`, `NUMBER`, `FLAG`, `SLICE`, `()`, or an `enum` inside `Ok(...)`.",
+                        expr.span,
+                    ));
+                    ExprEval {
+                        ty: None,
+                        tainted: inner.tainted,
+                    }
+                } else {
+                    ExprEval {
+                        ty: ok_scalar.map(|ok| Type::Result { ok, err: err_scalar }),
+                        tainted: inner.tainted,
+                    }
+                }
+            }
+            ExprKind::ResultErr(inner_id) => {
+                let inner = self.check_expr(inner_id);
+                let err_scalar = inner.ty.and_then(crate::ast::ScalarType::from_type);
+                let ok_scalar = match self.current_task_return {
+                    Some((Some(Type::Result { ok, .. }), _)) => ok,
+                    _ => crate::ast::ScalarType::Unit,
+                };
+                if let (Some(ty), None) = (inner.ty, err_scalar) {
+                    let s = self.fmt_ty(ty);
+                    self.diags.push(Diagnostic::error(
+                        "E001",
+                        "Unsupported `Err(...)` Inner Type",
+                        format!("`Result<T, E>` does not support `{s}` as `Err` value."),
+                        "Use `TEXT`, `NUMBER`, `FLAG`, `SLICE`, `()`, or an `enum` inside `Err(...)`.",
+                        expr.span,
+                    ));
+                    ExprEval {
+                        ty: None,
+                        tainted: inner.tainted,
+                    }
+                } else {
+                    ExprEval {
+                        ty: err_scalar.map(|err| Type::Result { ok: ok_scalar, err }),
+                        tainted: inner.tainted,
+                    }
+                }
+            }
+            ExprKind::ResultIsOk(inner_id) => {
+                let inner = self.check_expr(inner_id);
+                if let Some(ty) = inner.ty {
+                    if !matches!(ty, Type::Result { .. }) {
+                        let s = self.fmt_ty(ty);
+                        self.diags.push(Diagnostic::error(
+                            "E001",
+                            "`.is_ok()` Requires `Result<T, E>`",
+                            format!("Cannot call `.is_ok()` on `{s}`."),
+                            "Call `.is_ok()` only on a `Result<T, E>` value.",
+                            expr.span,
+                        ));
+                    }
+                }
+                ExprEval {
+                    ty: Some(Type::Flag),
+                    tainted: inner.tainted,
+                }
+            }
+            ExprKind::MapErr {
+                expr: inner_id,
+                mapper,
+                mapper_span,
+            } => {
+                let inner = self.check_expr(inner_id);
+                let Some(Type::Result { ok, err }) = inner.ty else {
+                    if let Some(ty) = inner.ty {
+                        let s = self.fmt_ty(ty);
+                        self.diags.push(Diagnostic::error(
+                            "E001",
+                            "`.map_err(...)` Requires `Result<T, E>`",
+                            format!("Cannot call `.map_err(...)` on `{s}`."),
+                            "Call `.map_err(...)` on a `Result<T, E>` expression.",
+                            expr.span,
+                        ));
+                    }
+                    return ExprEval {
+                        ty: None,
+                        tainted: inner.tainted,
+                    };
+                };
+                match mapper {
+                    crate::ast::MapErrTarget::EnumVariant {
+                        enum_name,
+                        variant_name,
+                    } => {
+                        if let Some((eid, def)) = self
+                            .enums
+                            .iter()
+                            .enumerate()
+                            .find(|(_, e)| e.name == enum_name)
+                        {
+                            if def.variants.iter().any(|v| v == variant_name) {
+                                ExprEval {
+                                    ty: Some(Type::Result {
+                                        ok,
+                                        err: crate::ast::ScalarType::Enum(eid as u16),
+                                    }),
+                                    tainted: inner.tainted,
+                                }
+                            } else {
+                                self.diags.push(Diagnostic::error(
+                                    "E007",
+                                    "Undefined Enum Variant",
+                                    format!(
+                                        "Enum `{enum_name}` has no variant `{variant_name}`."
+                                    ),
+                                    format!("Available variants: {}.", def.variants.join(", ")),
+                                    mapper_span,
+                                ));
+                                ExprEval {
+                                    ty: None,
+                                    tainted: inner.tainted,
+                                }
+                            }
+                        } else {
+                            self.diags.push(Diagnostic::error(
+                                "E007",
+                                "Undefined Enum",
+                                format!("Enum `{enum_name}` is not defined."),
+                                format!("Define `enum {enum_name}:` at top level."),
+                                mapper_span,
+                            ));
+                            ExprEval {
+                                ty: None,
+                                tainted: inner.tainted,
+                            }
+                        }
+                    }
+                    crate::ast::MapErrTarget::TaskName(tname) => {
+                        if let Some(sig) = self.tasks.iter().find(|t| t.name == tname) {
+                            let expected_in = err.to_type();
+                            let ok_sig = sig.params.len() == 1
+                                && sig.params[0].1 == expected_in
+                                && sig
+                                    .return_ty
+                                    .and_then(crate::ast::ScalarType::from_type)
+                                    .is_some();
+                            if !ok_sig {
+                                let in_s = self.fmt_ty(expected_in);
+                                self.diags.push(Diagnostic::error(
+                                    "E001",
+                                    "Incompatible `map_err` Task Signature",
+                                    format!(
+                                        "Task `{tname}` must accept `({in_s})` and return a scalar/enum error type."
+                                    ),
+                                    format!("Define `task {tname}(err: {in_s}) -> NewErr:`."),
+                                    mapper_span,
+                                ));
+                                ExprEval {
+                                    ty: None,
+                                    tainted: inner.tainted,
+                                }
+                            } else {
+                                let new_err = sig
+                                    .return_ty
+                                    .and_then(crate::ast::ScalarType::from_type)
+                                    .unwrap();
+                                ExprEval {
+                                    ty: Some(Type::Result { ok, err: new_err }),
+                                    tainted: inner.tainted || sig.returns_tainted_from_body,
+                                }
+                            }
+                        } else {
+                            self.diags.push(Diagnostic::error(
+                                "E007",
+                                "Undefined `map_err` Task",
+                                format!("Task `{tname}` is not defined."),
+                                format!("Define `task {tname}(...)` or pass `Enum.Variant`."),
+                                mapper_span,
+                            ));
+                            ExprEval {
+                                ty: None,
+                                tainted: inner.tainted,
+                            }
+                        }
+                    }
+                }
+            }
+            ExprKind::Try(inner_id) => {
+                let inner = self.check_expr(inner_id);
+                let Some(Type::Result { ok, err }) = inner.ty else {
+                    if let Some(ty) = inner.ty {
+                        let s = self.fmt_ty(ty);
+                        self.diags.push(Diagnostic::error(
+                            "E001",
+                            "Operator `?` Requires `Result<T, E>`",
+                            format!("Cannot apply `?` to `{s}`."),
+                            "Use `?` only on a `Result<T, E>` expression.",
+                            expr.span,
+                        ));
+                    }
+                    return ExprEval {
+                        ty: None,
+                        tainted: inner.tainted,
+                    };
+                };
+                match self.current_task_return {
+                    Some((Some(Type::Result { err: fn_err, .. }), _)) => {
+                        if err != fn_err {
+                            let got_e = self.fmt_ty(err.to_type());
+                            let exp_e = self.fmt_ty(fn_err.to_type());
+                            self.diags.push(Diagnostic::error(
+                                "E001",
+                                "Incompatible `?` Error Type",
+                                format!(
+                                    "Cannot propagate error of type `{got_e}` into task returning `{exp_e}`."
+                                ),
+                                "Convert the error first with `.map_err(...)` before `?`.",
+                                expr.span,
+                            ));
+                        }
+                    }
+                    _ => {
+                        self.diags.push(Diagnostic::error(
+                            "E001",
+                            "Operator `?` Requires `Result` Return Type",
+                            "The `?` operator can only be used inside a `task` returning `Result<T, E>`.",
+                            "Update the enclosing `task` signature to `-> Result<T, E>`.",
+                            expr.span,
+                        ));
+                    }
+                }
+                ExprEval {
+                    ty: Some(ok.to_type()),
+                    tainted: inner.tainted,
+                }
+            }
             ExprKind::Args => ExprEval {
                 ty: Some(Type::List(Some(ElemType::Text))),
                 tainted: true,
@@ -4187,6 +4489,47 @@ impl<'src> Checker<'src> {
             ));
         }
 
+        if name == "byte_at" {
+            if arg_evals.len() != 2 {
+                self.diags.push(Diagnostic::error(
+                    "E001",
+                    "Wrong Argument Count",
+                    format!("`byte_at` expects 2 arguments (SLICE, NUMBER), got {}.", arg_evals.len()),
+                    "Call `byte_at(slice, index)`.",
+                    name_span,
+                ));
+            } else {
+                if let Some(ty0) = arg_evals[0].1.ty {
+                    if ty0 != Type::Slice && ty0 != Type::Text {
+                        let s = self.fmt_ty(ty0);
+                        self.diags.push(Diagnostic::error(
+                            "E001",
+                            "Strict Type Lock Violation",
+                            format!("`byte_at` expects SLICE or TEXT as first argument, found {s}."),
+                            "Pass a SLICE or TEXT.",
+                            self.program.expr(args[0]).span,
+                        ));
+                    }
+                }
+                if let Some(ty1) = arg_evals[1].1.ty {
+                    if ty1 != Type::Number {
+                        let s = self.fmt_ty(ty1);
+                        self.diags.push(Diagnostic::error(
+                            "E001",
+                            "Strict Type Lock Violation",
+                            format!("`byte_at` expects NUMBER index, found {s}."),
+                            "Pass a NUMBER index.",
+                            self.program.expr(args[1]).span,
+                        ));
+                    }
+                }
+            }
+            return ExprEval {
+                ty: Some(Type::Number),
+                tainted: any_tainted,
+            };
+        }
+
         if name == "black_box" {
             if arg_evals.len() != 1 {
                 self.diags.push(Diagnostic::error(
@@ -4218,7 +4561,82 @@ impl<'src> Checker<'src> {
                     tainted: any_tainted,
                 };
             }
+            if let Some(Type::Enum(eid)) = arg_evals[0].1.ty {
+                let def = &self.enums[eid as usize];
+                if !def.derive.clone {
+                    self.diags.push(Diagnostic::error(
+                        "E001",
+                        "Missing `#[derive(Clone)]`",
+                        format!("Enum `{}` does not derive `Clone`.", def.name),
+                        format!("Add `#[derive(Clone)]` above `enum {}:`.", def.name),
+                        name_span,
+                    ));
+                    return ExprEval {
+                        ty: None,
+                        tainted: any_tainted,
+                    };
+                }
+            }
             return arg_evals.into_iter().next().unwrap().1;
+        }
+
+        if name == "debug" && arg_evals.len() == 1 {
+            if let Some(Type::Enum(eid)) = arg_evals[0].1.ty {
+                let def = &self.enums[eid as usize];
+                if !def.derive.debug {
+                    self.diags.push(Diagnostic::error(
+                        "E001",
+                        "Missing `#[derive(Debug)]`",
+                        format!("Enum `{}` does not derive `Debug`.", def.name),
+                        format!("Add `#[derive(Debug)]` above `enum {}:`.", def.name),
+                        name_span,
+                    ));
+                    return ExprEval {
+                        ty: None,
+                        tainted: any_tainted,
+                    };
+                }
+                return ExprEval {
+                    ty: Some(Type::Text),
+                    tainted: arg_evals[0].1.tainted,
+                };
+            }
+        }
+
+        if name == "eq" && arg_evals.len() == 2 {
+            if let Some(Type::Enum(eid)) = arg_evals[0].1.ty {
+                let def = &self.enums[eid as usize];
+                if !def.derive.eq {
+                    self.diags.push(Diagnostic::error(
+                        "E001",
+                        "Missing `#[derive(Eq)]`",
+                        format!("Enum `{}` does not derive `Eq`.", def.name),
+                        format!("Add `#[derive(Eq)]` above `enum {}:`.", def.name),
+                        name_span,
+                    ));
+                    return ExprEval {
+                        ty: None,
+                        tainted: any_tainted,
+                    };
+                }
+                if arg_evals[1].1.ty != Some(Type::Enum(eid)) {
+                    self.diags.push(Diagnostic::error(
+                        "E001",
+                        "Strict Type Lock Violation",
+                        format!("`eq` expects another `{}` value.", def.name),
+                        "Pass two values of the same enum type.",
+                        name_span,
+                    ));
+                    return ExprEval {
+                        ty: None,
+                        tainted: any_tainted,
+                    };
+                }
+                return ExprEval {
+                    ty: Some(Type::Flag),
+                    tainted: any_tainted,
+                };
+            }
         }
 
         if is_handle_closer_name(name) {
@@ -4249,6 +4667,7 @@ impl<'src> Checker<'src> {
         if matches!(
             name,
             "wrapping_add"
+            | "byte_at"
                 | "wrapping_sub"
                 | "wrapping_mul"
                 | "checked_add"
@@ -4726,6 +5145,7 @@ pub fn task_body_is_pure<'src>(
     if matches!(
         task_name,
         "wrapping_add"
+            | "byte_at"
             | "wrapping_sub"
             | "wrapping_mul"
             | "checked_add"
@@ -4835,6 +5255,11 @@ fn ast_expr_is_pure<'src>(
         }),
         ExprKind::List(items) => items.iter().all(|&i| ast_expr_is_pure(program, i, visiting)),
         ExprKind::Unary { expr, .. }
+        | ExprKind::ResultOk(expr)
+        | ExprKind::ResultErr(expr)
+        | ExprKind::ResultIsOk(expr)
+        | ExprKind::Try(expr)
+        | ExprKind::MapErr { expr, .. }
         | ExprKind::IsEmpty(expr)
         | ExprKind::IsNotEmpty(expr)
         | ExprKind::CountOf(expr) => ast_expr_is_pure(program, *expr, visiting),
@@ -5038,6 +5463,11 @@ fn expr_is_precheckable<'src>(checker: &Checker<'src>, id: ExprId) -> bool {
         ExprKind::List(items) => items.iter().all(|&e| expr_is_precheckable(checker, e)),
         ExprKind::Unary { expr, .. }
         | ExprKind::IsEmpty(expr)
+        | ExprKind::ResultOk(expr)
+        | ExprKind::ResultErr(expr)
+        | ExprKind::ResultIsOk(expr)
+        | ExprKind::Try(expr)
+        | ExprKind::MapErr { expr, .. }
         | ExprKind::IsNotEmpty(expr)
         | ExprKind::CountOf(expr)
         | ExprKind::Exists(expr)
@@ -5315,5 +5745,10 @@ fn mangle_type_part(ty: Type, enums: &[EnumDef]) -> String {
             .get(id as usize)
             .map(|e| format!("ENUM_{}", e.name))
             .unwrap_or_else(|| format!("ENUM_{id}")),
+        Type::Result { ok, err } => format!(
+            "RES_{}_{}",
+            mangle_type_part(ok.to_type(), enums),
+            mangle_type_part(err.to_type(), enums)
+        ),
     }
 }

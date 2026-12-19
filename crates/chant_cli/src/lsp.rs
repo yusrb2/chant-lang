@@ -925,6 +925,7 @@ fn resolve_type_spec(spec: chant_core::ast::TypeSpec<'_>, enums: &[chant_core::a
             .iter()
             .position(|e| e.name == name)
             .map(|idx| chant_core::ast::Type::Enum(idx as u16)),
+        chant_core::ast::TypeSpec::Result(_, _) => None,
     }
 }
 

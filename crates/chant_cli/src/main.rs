@@ -1720,6 +1720,7 @@ pub(crate) fn task_is_pure<'a>(program: &Program<'a>, name: &'a str, visiting: &
     if matches!(
         name,
         "wrapping_add"
+        | "byte_at"
             | "wrapping_sub"
             | "wrapping_mul"
             | "checked_add"
@@ -2049,6 +2050,11 @@ fn expr_is_pure<'a>(
         | ExprKind::EmbedAsset { .. }
         | ExprKind::EnumVariant { .. }
         | ExprKind::Unit => true,
+        ExprKind::ResultOk(inner)
+        | ExprKind::ResultErr(inner)
+        | ExprKind::ResultIsOk(inner)
+        | ExprKind::Try(inner)
+        | ExprKind::MapErr { expr: inner, .. } => expr_is_pure(program, *inner, visiting),
     }
 }
 
@@ -2696,7 +2702,13 @@ fn cmd_build(args: &[String]) -> i32 {
     let t_ir_ms = t_ir_start.elapsed().as_secs_f64() * 1000.0;
 
     let t_cg_start = Instant::now();
-    let generated_c = c_backend::emit_c_from_ir_with_options(&ir, &emit_opts);
+    let use_incremental_modules =
+        loaded.files.len() > 1 && !emit_c_flag && !static_build && !musl_build && !no_cache;
+    let generated_c = if use_incremental_modules {
+        String::new()
+    } else {
+        c_backend::emit_c_from_ir_with_options(&ir, &emit_opts)
+    };
     let t_cg_ms = t_cg_start.elapsed().as_secs_f64() * 1000.0;
 
     if emit_c_flag {
@@ -2709,6 +2721,7 @@ fn cmd_build(args: &[String]) -> i32 {
     }
 
     let mut cache_hit = false;
+    let mut mod_counts: Option<(usize, usize)> = None;
     let t_cc_start = Instant::now();
     let toolchain_label = if !no_cache && !show_timings && cached_bin.is_file() && fs::copy(&cached_bin, &out).is_ok() {
         set_executable_perms(&out);
@@ -2725,6 +2738,28 @@ fn cmd_build(args: &[String]) -> i32 {
     } else if static_build {
         match compile_to_native_static(&checked, &out, release_build) {
             Ok(tc) => Some(tc),
+            Err(msg) => {
+                eprintln!("{msg}");
+                return 1;
+            }
+        }
+    } else if use_incremental_modules {
+        match compile_modules_incremental(
+            &ir,
+            &emit_opts,
+            loaded,
+            &checked,
+            &out,
+            opts,
+            &cache_dir,
+        ) {
+            Ok((compiled, cached)) => {
+                mod_counts = Some((compiled, cached));
+                if compiled == 0 && cached > 0 {
+                    cache_hit = true;
+                }
+                None
+            }
             Err(msg) => {
                 eprintln!("{msg}");
                 return 1;
@@ -2788,6 +2823,9 @@ fn cmd_build(args: &[String]) -> i32 {
                 println!("  Staged Lowering / IR:   {t_ir_ms:.2} ms");
                 println!("  C Codegen:              {t_cg_ms:.2} ms");
                 println!("  C Compiler (gcc):       {t_cc_ms:.2} ms");
+                if let Some((compiled, cached)) = mod_counts {
+                    println!("  modules: {compiled} compiled, {cached} cached");
+                }
                 println!("  Total:                  {total_ms:.2} ms");
             }
             0
@@ -2955,6 +2993,157 @@ fn compile_to_native(
             ..BuildOptions::default()
         },
     )
+}
+
+fn compile_modules_incremental(
+    ir: &chant_core::ir::IrProgram,
+    emit_opts: &c_backend::EmitCOptions,
+    loaded: &chant_core::LoadedSources,
+    checked: &chant_core::checker::CheckedProgram<'_>,
+    out: &Path,
+    opts: BuildOptions,
+    cache_dir: &Path,
+) -> Result<(usize, usize), String> {
+    let mut task_modules = std::collections::HashMap::new();
+    let mut base_modules = std::collections::HashMap::new();
+    for &sid in &checked.program.root {
+        if let chant_core::ast::StmtKind::Task { name, .. } = &checked.program.stmt(sid).kind {
+            let sig_pat1 = format!("task {name}(");
+            let sig_pat2 = format!("task {name}<");
+            let m_idx = loaded
+                .files
+                .iter()
+                .position(|f| f.source.contains(&sig_pat1) || f.source.contains(&sig_pat2))
+                .unwrap_or(loaded.files.len().saturating_sub(1));
+            task_modules.insert((*name).to_string(), m_idx);
+            base_modules.insert(*name, m_idx);
+        }
+    }
+    for (base_name, tys) in &checked.mono_instantiations {
+        if let Some(&m_idx) = base_modules.get(base_name.as_str()) {
+            let mangled =
+                chant_core::checker::mangle_generic_name(base_name, tys, &checked.enums);
+            task_modules.insert(mangled, m_idx);
+        }
+    }
+
+    let units = c_backend::emit_c_modules_from_ir(ir, emit_opts, loaded.files.len(), &task_modules);
+    let obj_dir = cache_dir.join("obj");
+    fs::create_dir_all(&obj_dir)
+        .map_err(|e| format!("Failed to create object cache `{}`: {e}", obj_dir.display()))?;
+    let pid = process::id();
+    let tmp_dir = obj_dir.join(format!("tmp_{pid}"));
+    fs::create_dir_all(&tmp_dir)
+        .map_err(|e| format!("Failed to create temp dir `{}`: {e}", tmp_dir.display()))?;
+
+    let header_path = tmp_dir.join("chant_shared.h");
+    fs::write(&header_path, &units.header)
+        .map_err(|e| format!("Failed to write `{}`: {e}", header_path.display()))?;
+
+    let mut flags_sig = format!(
+        "v{}|r={}|s={}|n={}|d={}|cm={}",
+        env!("CARGO_PKG_VERSION"),
+        opts.release,
+        opts.size,
+        opts.native,
+        opts.debug,
+        opts.checked_math
+    );
+    flags_sig.push('|');
+    let shared_hash = fnv1a_64_chant(&format!("{flags_sig}{}", units.header));
+
+    let mut compile_flags: Vec<&str> = if opts.debug {
+        vec!["-O0", "-std=c99", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function"]
+    } else {
+        let mut v = if opts.size {
+            vec!["-Os", "-fomit-frame-pointer"]
+        } else if opts.release {
+            vec!["-O3", "-fomit-frame-pointer"]
+        } else {
+            vec!["-Os"]
+        };
+        if opts.native {
+            v.push("-march=native");
+        }
+        if opts.checked_math || !opts.release {
+            v.push("-DCHANT_CHECKED_MATH");
+        } else {
+            v.push("-DCHANT_FAST_MATH");
+        }
+        v.extend_from_slice(&[
+            "-std=c99",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wno-unused-function",
+            "-ffunction-sections",
+            "-fdata-sections",
+        ]);
+        v
+    };
+    let _ = &mut compile_flags;
+
+    let mut obj_paths = Vec::with_capacity(units.units.len());
+    let mut compiled = 0usize;
+    let mut cached = 0usize;
+
+    for (m_idx, c_src) in &units.units {
+        let mod_hash = shared_hash ^ fnv1a_64_chant(c_src).rotate_left(17);
+        let obj_path = obj_dir.join(format!("mod_{m_idx}_{mod_hash:016x}.o"));
+        if obj_path.is_file() {
+            cached += 1;
+            obj_paths.push(obj_path);
+            continue;
+        }
+        let c_path = tmp_dir.join(format!("mod_{m_idx}.c"));
+        fs::write(&c_path, c_src)
+            .map_err(|e| format!("Failed to write `{}`: {e}", c_path.display()))?;
+        let tmp_obj = tmp_dir.join(format!("mod_{m_idx}.o"));
+        let status = Command::new("gcc")
+            .args(&compile_flags)
+            .arg("-I")
+            .arg(&tmp_dir)
+            .arg("-c")
+            .arg(&c_path)
+            .arg("-o")
+            .arg(&tmp_obj)
+            .status()
+            .map_err(|e| format!("Failed to invoke `gcc` for module {m_idx}: {e}"))?;
+        if !status.success() {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return Err(format!("`gcc` failed compiling module {m_idx}"));
+        }
+        if fs::rename(&tmp_obj, &obj_path).is_err() {
+            let _ = fs::copy(&tmp_obj, &obj_path);
+        }
+        compiled += 1;
+        obj_paths.push(obj_path);
+    }
+
+    let mut link_cmd = Command::new("gcc");
+    for obj in &obj_paths {
+        link_cmd.arg(obj);
+    }
+    if !opts.debug {
+        link_cmd.args(["-Wl,--gc-sections", "-Wl,-O1", "-Wl,--as-needed"]);
+        if opts.release {
+            link_cmd.arg("-Wl,--build-id=none");
+        }
+    }
+    let link_status = link_cmd
+        .arg("-o")
+        .arg(out)
+        .arg("-lm")
+        .status()
+        .map_err(|e| format!("Failed to link modules with `gcc`: {e}"))?;
+    let _ = fs::remove_dir_all(&tmp_dir);
+    if !link_status.success() {
+        return Err("`gcc` failed linking cached module objects".to_string());
+    }
+    if opts.release && !opts.sanitize {
+        run_strip_on_elf(out, opts.size);
+    }
+    Ok((compiled, cached))
 }
 
 fn compile_c_with_opts(c_code: String, out: &Path, opts: BuildOptions) -> Result<(), String> {
@@ -3193,7 +3382,6 @@ fn compile_to_native_static(
     ))
 }
 
-#[cfg(test)]
 fn fnv1a_64_chant(source: &str) -> u64 {
     let loaded = LoadedSources {
         files: vec![chant_core::LoadedFile {
@@ -5183,6 +5371,11 @@ impl<'a, 'src> DryRunner<'a, 'src> {
                     _ => SimVal::Flag(false),
                 }
             }
+            ExprKind::ResultOk(_)
+            | ExprKind::ResultErr(_)
+            | ExprKind::ResultIsOk(_)
+            | ExprKind::Try(_)
+            | ExprKind::MapErr { .. } => SimVal::Flag(false),
         }
     }
 }

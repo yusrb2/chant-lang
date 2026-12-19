@@ -32,3 +32,9 @@ chant inspect script.chs "Option<bool>"
 - `chant test script.chs [--filter <substr>]`: runs inline `test "desc":` blocks with `assert` and `assert_eq(actual, expected)` (excluded from `chant build --release`).
 - Generic `task<T>` and static `contract`: compile-time monomorphization to concrete C functions (`<task>__<Type>`) with zero vtables, zero boxing, and zero runtime dispatch overhead.
 - Packages (`chant.toml`, `chant.lock`, `chant vendor`): deterministic Git/path dependency management with SHA-256 tree checksums.
+- Incremental per-module object cache (`.chant-cache/obj/`): multi-module `chant build` compiles each module to a content/signature-hashed `.o` and reports `modules: X compiled, Y cached` under `--timings`.
+- Error composition (`Result<T, E>`, `Ok`, `Err`, `.map_err(...)`, `?`): explicit, zero-heap tagged-union propagation integrated with `defer` and `#[must_close]`.
+- Closed built-in derives (`#[derive(Debug, Eq, Clone)]`): static `.debug()`, `.eq()`, and `.clone()` on `enum` without general macros.
+- Explicit heterogeneous collections (`examples/heterogeneous_dispatch.chs`):
+  1. Closed `enum` tagged dispatch (`match` over variants) for full exhaustiveness checking and static C `switch` inlining.
+  2. Explicit function-pointer structs (`typedef struct { void (*call)(void *); }`) at the C FFI boundary when dynamic registration is required.

@@ -1,7 +1,8 @@
 # std/net.chs — Lightweight TCP endpoint helpers and #[must_close] handle pattern.
-# Note: Raw C `extern` POSIX socket FFI is not yet part of `ast::Type`;
-# `net_open` / `net_close` establish the #[must_close] + `defer` lifecycle contract
-# for socket/connection wrappers until native `extern` FFI lands.
+# Note: Cross-platform socket primitives (`chant_socket_t`, `chant_net_init`,
+# `chant_net_cleanup`, `chant_socket_close` for POSIX `close` / Win32 `closesocket`)
+# live in `runtime/chant_compat.h`. Raw C `extern` FFI is not yet in `ast::Type`,
+# so `net_open` / `net_close` establish the #[must_close] + `defer` lifecycle contract.
 
 # Opens a logical TCP endpoint descriptor (`host:port`) marked #[must_close].
 #[must_close]

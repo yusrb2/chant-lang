@@ -1099,6 +1099,39 @@ fn fold_op(
             IrOp::Value(resolve_val(&v, const_temps, const_vars, stats)),
             false,
         ),
+        IrOp::ResultOk { val, res_ty } => (
+            IrOp::ResultOk {
+                val: resolve_val(&val, const_temps, const_vars, stats),
+                res_ty,
+            },
+            false,
+        ),
+        IrOp::ResultErr { val, res_ty } => (
+            IrOp::ResultErr {
+                val: resolve_val(&val, const_temps, const_vars, stats),
+                res_ty,
+            },
+            false,
+        ),
+        IrOp::ResultIsOk(v) => (
+            IrOp::ResultIsOk(resolve_val(&v, const_temps, const_vars, stats)),
+            false,
+        ),
+        IrOp::ResultUnwrap(v) => (
+            IrOp::ResultUnwrap(resolve_val(&v, const_temps, const_vars, stats)),
+            false,
+        ),
+        IrOp::ResultUnwrapErr(v) => (
+            IrOp::ResultUnwrapErr(resolve_val(&v, const_temps, const_vars, stats)),
+            false,
+        ),
+        IrOp::EnumDebug { val, enum_id } => (
+            IrOp::EnumDebug {
+                val: resolve_val(&val, const_temps, const_vars, stats),
+                enum_id,
+            },
+            false,
+        ),
 
         IrOp::Unary { op, val } => {
             let v = resolve_val(&val, const_temps, const_vars, stats);
@@ -1819,7 +1852,13 @@ fn mark_op_live(op: &IrOp, live_temps: &mut HashSet<u32>, live_vars: &mut HashSe
         | IrOp::IsNotEmpty { val: v, .. }
         | IrOp::CountOf { val: v, .. }
         | IrOp::Exists(v)
-        | IrOp::NotExists(v) => mark_val_live(v, live_temps, live_vars),
+        | IrOp::NotExists(v)
+        | IrOp::ResultOk { val: v, .. }
+        | IrOp::ResultErr { val: v, .. }
+        | IrOp::ResultIsOk(v)
+        | IrOp::ResultUnwrap(v)
+        | IrOp::ResultUnwrapErr(v)
+        | IrOp::EnumDebug { val: v, .. } => mark_val_live(v, live_temps, live_vars),
         IrOp::Binary { lhs, rhs, .. } => {
             mark_val_live(lhs, live_temps, live_vars);
             mark_val_live(rhs, live_temps, live_vars);

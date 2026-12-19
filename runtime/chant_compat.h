@@ -13,6 +13,15 @@
 #define CHANT_NOINLINE __attribute__((noinline))
 #define CHANT_ALIGNED(n) __attribute__((aligned(n)))
 #define CHANT_PACKED __attribute__((packed))
+#elif defined(_MSC_VER)
+#define CHANT_UNUSED
+#define CHANT_LIKELY(x) (x)
+#define CHANT_UNLIKELY(x) (x)
+#define CHANT_COLD
+#define CHANT_ALWAYS_INLINE __forceinline
+#define CHANT_NOINLINE __declspec(noinline)
+#define CHANT_ALIGNED(n) __declspec(align(n))
+#define CHANT_PACKED
 #else
 #define CHANT_UNUSED
 #define CHANT_LIKELY(x) (x)
@@ -32,8 +41,39 @@
 #define CHANT_RESTRICT restrict
 #elif defined(__GNUC__) || defined(__clang__)
 #define CHANT_RESTRICT __restrict__
+#elif defined(_MSC_VER)
+#define CHANT_RESTRICT __restrict
 #else
 #define CHANT_RESTRICT
+#endif
+
+/* Cross-platform socket & POSIX/Win32 portability layer */
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+typedef SOCKET chant_socket_t;
+#define CHANT_INVALID_SOCKET INVALID_SOCKET
+#define chant_socket_close(s) closesocket(s)
+static CHANT_ALWAYS_INLINE int chant_net_init(void) {
+    WSADATA wsa;
+    return WSAStartup(MAKEWORD(2, 2), &wsa);
+}
+static CHANT_ALWAYS_INLINE void chant_net_cleanup(void) {
+    WSACleanup();
+}
+#else
+#include <unistd.h>
+typedef int chant_socket_t;
+#define CHANT_INVALID_SOCKET (-1)
+#define chant_socket_close(s) close(s)
+static CHANT_ALWAYS_INLINE int chant_net_init(void) {
+    return 0;
+}
+static CHANT_ALWAYS_INLINE void chant_net_cleanup(void) {
+}
 #endif
 
 #if defined(__GNUC__) || defined(__clang__)

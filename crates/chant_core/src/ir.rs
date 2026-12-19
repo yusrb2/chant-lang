@@ -155,6 +155,21 @@ pub enum IrOp {
         start: Option<IrValue>,
         end: Option<IrValue>,
     },
+    ResultOk {
+        val: IrValue,
+        res_ty: Type,
+    },
+    ResultErr {
+        val: IrValue,
+        res_ty: Type,
+    },
+    ResultIsOk(IrValue),
+    ResultUnwrap(IrValue),
+    ResultUnwrapErr(IrValue),
+    EnumDebug {
+        val: IrValue,
+        enum_id: u16,
+    },
 }
 
 /// Lowered loop bound for `repeat forever:` or `repeat <N> times:`.
@@ -562,6 +577,26 @@ impl<'a, 'src> Lowerer<'a, 'src> {
     fn resolve_type_spec(&self, spec: TypeSpec<'_>) -> Type {
         match spec {
             TypeSpec::Known(ty) => ty,
+            TypeSpec::Result(ok_spec, err_spec) => {
+                let ok_ty = match ok_spec {
+                    crate::ast::ScalarTypeSpec::Known(t) => t,
+                    crate::ast::ScalarTypeSpec::Named(n) => {
+                        self.resolve_type_spec(TypeSpec::Named(n))
+                    }
+                };
+                let err_ty = match err_spec {
+                    crate::ast::ScalarTypeSpec::Known(t) => t,
+                    crate::ast::ScalarTypeSpec::Named(n) => {
+                        self.resolve_type_spec(TypeSpec::Named(n))
+                    }
+                };
+                Type::Result {
+                    ok: crate::ast::ScalarType::from_type(ok_ty)
+                        .unwrap_or(crate::ast::ScalarType::Unit),
+                    err: crate::ast::ScalarType::from_type(err_ty)
+                        .unwrap_or(crate::ast::ScalarType::Text),
+                }
+            }
             TypeSpec::Named(name) => {
                 if let Some((_, ty)) = self
                     .active_type_params
@@ -1769,6 +1804,35 @@ impl<'a, 'src> Lowerer<'a, 'src> {
                 if name == "clone" && args.len() == 1 {
                     return self.lower_expr(args[0], out);
                 }
+                if name == "debug" && args.len() == 1 {
+                    if let Type::Enum(enum_id) = self.expr_type(args[0]) {
+                        let val = self.lower_expr(args[0], out);
+                        let dst = self.alloc_temp();
+                        out.push(IrInstr::AssignTemp {
+                            dst,
+                            ty: Type::Text,
+                            op: IrOp::EnumDebug { val, enum_id },
+                        });
+                        return IrValue::Temp(dst);
+                    }
+                }
+                if name == "eq" && args.len() == 2 {
+                    if let Type::Enum(_) = self.expr_type(args[0]) {
+                        let lhs = self.lower_expr(args[0], out);
+                        let rhs = self.lower_expr(args[1], out);
+                        let dst = self.alloc_temp();
+                        out.push(IrInstr::AssignTemp {
+                            dst,
+                            ty: Type::Flag,
+                            op: IrOp::Binary {
+                                op: BinOp::Eq,
+                                lhs,
+                                rhs,
+                            },
+                        });
+                        return IrValue::Temp(dst);
+                    }
+                }
                 if name == "black_box" && args.len() == 1 {
                     let ty = self.expr_type(expr_id);
                     let val = self.lower_expr(args[0], out);
@@ -1972,6 +2036,229 @@ impl<'a, 'src> Lowerer<'a, 'src> {
                     variant_id: variant_id as u16,
                 }
             }
+            ExprKind::ResultOk(inner) => {
+                let res_ty = self.expr_type(expr_id);
+                let val = self.lower_expr(inner, out);
+                let dst = self.alloc_temp();
+                out.push(IrInstr::AssignTemp {
+                    dst,
+                    ty: res_ty,
+                    op: IrOp::ResultOk { val, res_ty },
+                });
+                IrValue::Temp(dst)
+            }
+            ExprKind::ResultErr(inner) => {
+                let res_ty = self.expr_type(expr_id);
+                let val = self.lower_expr(inner, out);
+                let dst = self.alloc_temp();
+                out.push(IrInstr::AssignTemp {
+                    dst,
+                    ty: res_ty,
+                    op: IrOp::ResultErr { val, res_ty },
+                });
+                IrValue::Temp(dst)
+            }
+            ExprKind::ResultIsOk(inner) => {
+                let val = self.lower_expr(inner, out);
+                let dst = self.alloc_temp();
+                out.push(IrInstr::AssignTemp {
+                    dst,
+                    ty: Type::Flag,
+                    op: IrOp::ResultIsOk(val),
+                });
+                IrValue::Temp(dst)
+            }
+            ExprKind::MapErr { expr: inner, mapper, .. } => {
+                let in_ty = self.expr_type(inner);
+                let out_ty = self.expr_type(expr_id);
+                let res_val = self.lower_expr(inner, out);
+                let (ok_scalar, err_scalar) = match in_ty {
+                    Type::Result { ok, err } => (ok, err),
+                    _ => (crate::ast::ScalarType::Unit, crate::ast::ScalarType::Text),
+                };
+                let is_ok_tmp = self.alloc_temp();
+                out.push(IrInstr::AssignTemp {
+                    dst: is_ok_tmp,
+                    ty: Type::Flag,
+                    op: IrOp::ResultIsOk(res_val.clone()),
+                });
+                let out_var = format!("__chant_map_err_{}", self.alloc_temp());
+                let dummy_ok = match ok_scalar {
+                    crate::ast::ScalarType::Number => IrValue::ConstNum(0.0),
+                    crate::ast::ScalarType::Flag => IrValue::ConstFlag(false),
+                    crate::ast::ScalarType::Unit => IrValue::ConstNum(0.0),
+                    crate::ast::ScalarType::Enum(id) => IrValue::ConstEnum {
+                        enum_id: id,
+                        variant_id: 0,
+                    },
+                    crate::ast::ScalarType::Text | crate::ast::ScalarType::Slice => {
+                        IrValue::ConstText(String::new())
+                    }
+                };
+                let init_dst = self.alloc_temp();
+                out.push(IrInstr::AssignTemp {
+                    dst: init_dst,
+                    ty: out_ty,
+                    op: IrOp::ResultOk {
+                        val: dummy_ok,
+                        res_ty: out_ty,
+                    },
+                });
+                out.push(IrInstr::DeclVar {
+                    name: out_var.clone(),
+                    ty: out_ty,
+                    mutable: true,
+                    val: IrValue::Temp(init_dst),
+                });
+
+                let mut then_body = Vec::new();
+                let ok_tmp = self.alloc_temp();
+                then_body.push(IrInstr::AssignTemp {
+                    dst: ok_tmp,
+                    ty: ok_scalar.to_type(),
+                    op: IrOp::ResultUnwrap(res_val.clone()),
+                });
+                let ok_res_tmp = self.alloc_temp();
+                then_body.push(IrInstr::AssignTemp {
+                    dst: ok_res_tmp,
+                    ty: out_ty,
+                    op: IrOp::ResultOk {
+                        val: IrValue::Temp(ok_tmp),
+                        res_ty: out_ty,
+                    },
+                });
+                then_body.push(IrInstr::AssignVar {
+                    name: out_var.clone(),
+                    ty: out_ty,
+                    op: AssignOp::Set,
+                    val: Some(IrValue::Temp(ok_res_tmp)),
+                });
+
+                let mut else_body = Vec::new();
+                let err_tmp = self.alloc_temp();
+                else_body.push(IrInstr::AssignTemp {
+                    dst: err_tmp,
+                    ty: err_scalar.to_type(),
+                    op: IrOp::ResultUnwrapErr(res_val),
+                });
+                let mapped_val = match mapper {
+                    crate::ast::MapErrTarget::EnumVariant {
+                        enum_name,
+                        variant_name,
+                    } => {
+                        let eid = self
+                            .checked
+                            .enums
+                            .iter()
+                            .position(|e| e.name == enum_name)
+                            .unwrap_or(0);
+                        let vid = self
+                            .checked
+                            .enums
+                            .get(eid)
+                            .and_then(|e| e.variants.iter().position(|v| v == variant_name))
+                            .unwrap_or(0);
+                        IrValue::ConstEnum {
+                            enum_id: eid as u16,
+                            variant_id: vid as u16,
+                        }
+                    }
+                    crate::ast::MapErrTarget::TaskName(tname) => {
+                        let call_tmp = self.alloc_temp();
+                        let new_err_ty = match out_ty {
+                            Type::Result { err, .. } => err.to_type(),
+                            _ => Type::Text,
+                        };
+                        else_body.push(IrInstr::AssignTemp {
+                            dst: call_tmp,
+                            ty: new_err_ty,
+                            op: IrOp::Call {
+                                name: tname.to_string(),
+                                args: vec![IrValue::Temp(err_tmp)],
+                            },
+                        });
+                        IrValue::Temp(call_tmp)
+                    }
+                };
+                let err_res_tmp = self.alloc_temp();
+                else_body.push(IrInstr::AssignTemp {
+                    dst: err_res_tmp,
+                    ty: out_ty,
+                    op: IrOp::ResultErr {
+                        val: mapped_val,
+                        res_ty: out_ty,
+                    },
+                });
+                else_body.push(IrInstr::AssignVar {
+                    name: out_var.clone(),
+                    ty: out_ty,
+                    op: AssignOp::Set,
+                    val: Some(IrValue::Temp(err_res_tmp)),
+                });
+
+                out.push(IrInstr::If {
+                    cond: IrValue::Temp(is_ok_tmp),
+                    then_body,
+                    else_body,
+                });
+                IrValue::Var(out_var)
+            }
+            ExprKind::Try(inner) => {
+                let in_ty = self.expr_type(inner);
+                let ok_ty = self.expr_type(expr_id);
+                let res_val = self.lower_expr(inner, out);
+                let err_scalar = match in_ty {
+                    Type::Result { err, .. } => err,
+                    _ => crate::ast::ScalarType::Text,
+                };
+                let is_ok_tmp = self.alloc_temp();
+                out.push(IrInstr::AssignTemp {
+                    dst: is_ok_tmp,
+                    ty: Type::Flag,
+                    op: IrOp::ResultIsOk(res_val.clone()),
+                });
+                let not_ok_tmp = self.alloc_temp();
+                out.push(IrInstr::AssignTemp {
+                    dst: not_ok_tmp,
+                    ty: Type::Flag,
+                    op: IrOp::Unary {
+                        op: UnaryOp::Not,
+                        val: IrValue::Temp(is_ok_tmp),
+                    },
+                });
+                let mut early_body = Vec::new();
+                let err_tmp = self.alloc_temp();
+                early_body.push(IrInstr::AssignTemp {
+                    dst: err_tmp,
+                    ty: err_scalar.to_type(),
+                    op: IrOp::ResultUnwrapErr(res_val.clone()),
+                });
+                let ret_res_tmp = self.alloc_temp();
+                early_body.push(IrInstr::AssignTemp {
+                    dst: ret_res_tmp,
+                    ty: in_ty,
+                    op: IrOp::ResultErr {
+                        val: IrValue::Temp(err_tmp),
+                        res_ty: in_ty,
+                    },
+                });
+                early_body.push(IrInstr::Return {
+                    val: Some(IrValue::Temp(ret_res_tmp)),
+                    ty: Some(in_ty),
+                });
+                out.push(IrInstr::If {
+                    cond: IrValue::Temp(not_ok_tmp),
+                    then_body: early_body,
+                    else_body: Vec::new(),
+                });
+                let ok_tmp = self.alloc_temp();
+                out.push(IrInstr::AssignTemp {
+                    dst: ok_tmp,
+                    ty: ok_ty,
+                    op: IrOp::ResultUnwrap(res_val),
+                });
+                IrValue::Temp(ok_tmp)
+            }
         }
     }
 }
@@ -2141,6 +2428,12 @@ fn escape_ir_display(s: &str) -> String {
 
 fn format_op(op: &IrOp) -> String {
     match op {
+        IrOp::ResultOk { val, res_ty } => format!("Ok({val}): {res_ty}"),
+        IrOp::ResultErr { val, res_ty } => format!("Err({val}): {res_ty}"),
+        IrOp::ResultIsOk(v) => format!("is_ok({v})"),
+        IrOp::ResultUnwrap(v) => format!("unwrap({v})"),
+        IrOp::ResultUnwrapErr(v) => format!("unwrap_err({v})"),
+        IrOp::EnumDebug { val, enum_id } => format!("debug_enum#{enum_id}({val})"),
         IrOp::Value(v) => format!("const {v}"),
         IrOp::Unary { op, val } => {
             let sym = match op {

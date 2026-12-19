@@ -1,0 +1,17 @@
+# Changelog
+
+## Unreleased
+
+### Build System & Tooling
+- Added per-module separate C compilation (`chant_shared.h` + module `.c` -> `.o` in `.chant-cache/obj/`) with deterministic content/signature hashing and `--timings` reporting (`modules: X compiled, Y cached`).
+
+### Language & Compiler
+- Added `Result<T, E>`, `Ok(...)`, `Err(...)`, `.is_ok()`, `.map_err(Enum.Variant | task)`, and `?` propagation with zero-heap C tagged-union lowering and `defer`/`#[must_close]` cleanup integration.
+- Added closed built-in `#[derive(Debug, Eq, Clone)]` for `enum` declarations (`.debug()`, `.eq()`, `.clone()`), rejecting unknown derive traits and non-cloneable handles.
+- Added zero-copy `byte_at(slice, index)` intrinsic for pure byte-level inspection.
+
+### Standard Library & Portability
+- Added `stdlib/std/utf8.chs` (`utf8_is_valid`, `utf8_is_char_boundary`, `utf8_slice_checked`, `utf8_next_codepoint`) with strict overlong/surrogate rejection and zero heap allocation.
+- Hardened `runtime/chant_compat.h` with `_MSC_VER` compiler guards and `#ifdef _WIN32` Winsock socket portability (`chant_socket_t`, `chant_net_init`, `chant_net_cleanup`, `chant_socket_close`).
+- Updated `stdlib/std/os.chs` (`os_path_sep`, `os_join_path` for `/` and `\`) and `stdlib/std/net.chs`.
+- Added `examples/heterogeneous_dispatch.chs` documenting closed `enum` dispatch without vtables.

@@ -23,17 +23,26 @@ task os_cwd() -> TEXT:
         return ""
     return trim [out]
 
-# Joins `dir` and `file` with a single `/` separator.
+# Returns the native path separator (`\` on Windows, `/` on POSIX).
+# @pure
+task os_path_sep() -> TEXT:
+    if os is "windows":
+        return "\\"
+    return "/"
+
+# Joins `dir` and `file` handling both `/` and `\` separators across POSIX and Windows.
 # @pure
 task os_join_path(dir: TEXT, file: TEXT) -> TEXT:
     if [dir] is "":
         return [file]
-    if [dir] ends with "/":
+    if [dir] ends with "/" or [dir] ends with "\\":
         return "[dir][file]"
-    return "[dir]/[file]"
+    calc sep = call os_path_sep()
+    return "[dir][sep][file]"
 
 test "os_join_path and os_exists":
     assert_eq(call os_join_path("/tmp", "app.log"), "/tmp/app.log")
     assert_eq(call os_join_path("/tmp/", "app.log"), "/tmp/app.log")
+    assert_eq(call os_join_path("C:\\logs\\", "app.log"), "C:\\logs\\app.log")
     assert_eq(call os_join_path("", "app.log"), "app.log")
     assert call os_exists("Cargo.toml") is true

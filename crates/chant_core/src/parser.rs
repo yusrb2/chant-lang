@@ -403,7 +403,7 @@ impl<'a, 'src> Parser<'a, 'src> {
                     TokenKind::Colon | TokenKind::Eq | TokenKind::PlusEq | TokenKind::PlusPlus
                 ) =>
             {
-                self.parse_enum()
+                self.parse_enum(crate::ast::DeriveFlags::default())
             }
             TokenKind::Ident("contract")
                 if !matches!(
@@ -832,7 +832,7 @@ impl<'a, 'src> Parser<'a, 'src> {
             let saved_diags = self.diags.len();
             if let Some((ty, ty_span)) = self.parse_type_annotation() {
                 let is_valid_uninit_ty = match ty {
-                    TypeSpec::Known(_) => true,
+                    TypeSpec::Known(_) | TypeSpec::Result(_, _) => true,
                     TypeSpec::Named(s) => s.chars().next().is_some_and(|c| c.is_ascii_uppercase()),
                 };
                 if is_valid_uninit_ty && (self.at(TokenKind::Newline) || self.at(TokenKind::Eof)) {
@@ -887,7 +887,7 @@ impl<'a, 'src> Parser<'a, 'src> {
                     let saved_diags = self.diags.len();
                     if let Some((ty, ty_span)) = self.parse_type_annotation() {
                         let is_valid_uninit_ty = match ty {
-                            TypeSpec::Known(_) => true,
+                            TypeSpec::Known(_) | TypeSpec::Result(_, _) => true,
                             TypeSpec::Named(s) => s.chars().next().is_some_and(|c| c.is_ascii_uppercase()),
                         };
                         if is_valid_uninit_ty && (self.at(TokenKind::Newline) || self.at(TokenKind::Eof)) {
@@ -2327,6 +2327,58 @@ impl<'a, 'src> Parser<'a, 'src> {
         None
     }
 
+    fn parse_scalar_type_spec(&mut self) -> Option<(crate::ast::ScalarTypeSpec<'src>, Span)> {
+        let tok = self.current();
+        match tok.kind {
+            TokenKind::LParen if self.peek(1).kind == TokenKind::RParen => {
+                self.advance();
+                let close = self.advance();
+                Some((
+                    crate::ast::ScalarTypeSpec::Known(Type::Unit),
+                    tok.span.merge(close.span),
+                ))
+            }
+            TokenKind::Ident(s) if s.eq_ignore_ascii_case("UNIT") => {
+                self.advance();
+                Some((crate::ast::ScalarTypeSpec::Known(Type::Unit), tok.span))
+            }
+            TokenKind::NumberKw => {
+                self.advance();
+                Some((crate::ast::ScalarTypeSpec::Known(Type::Number), tok.span))
+            }
+            TokenKind::Ident(s) if s.eq_ignore_ascii_case("NUMBER") => {
+                self.advance();
+                Some((crate::ast::ScalarTypeSpec::Known(Type::Number), tok.span))
+            }
+            TokenKind::Ident(s) if s.eq_ignore_ascii_case("TEXT") => {
+                self.advance();
+                Some((crate::ast::ScalarTypeSpec::Known(Type::Text), tok.span))
+            }
+            TokenKind::Ident(s) if s.eq_ignore_ascii_case("SLICE") => {
+                self.advance();
+                Some((crate::ast::ScalarTypeSpec::Known(Type::Slice), tok.span))
+            }
+            TokenKind::Ident(s) if s.eq_ignore_ascii_case("FLAG") => {
+                self.advance();
+                Some((crate::ast::ScalarTypeSpec::Known(Type::Flag), tok.span))
+            }
+            TokenKind::Ident(name) => {
+                self.advance();
+                Some((crate::ast::ScalarTypeSpec::Named(name), tok.span))
+            }
+            _ => {
+                self.diags.push(Diagnostic::error(
+                    "P042",
+                    "Invalid Type Inside `Result<T, E>`",
+                    "Expected `TEXT`, `NUMBER`, `FLAG`, `SLICE`, `()`, or an `enum` name.",
+                    "Use a scalar, slice, unit, or enum type inside `Result<T, E>`.",
+                    tok.span,
+                ));
+                None
+            }
+        }
+    }
+
     fn parse_type_annotation(&mut self) -> Option<(TypeSpec<'src>, Span)> {
         let tok = self.current();
         match tok.kind {
@@ -2400,6 +2452,51 @@ impl<'a, 'src> Parser<'a, 'src> {
                 } else {
                     Some((TypeSpec::Known(Type::List(None)), tok.span))
                 }
+            }
+            TokenKind::Ident(s) if s.eq_ignore_ascii_case("Result") => {
+                self.advance();
+                if !self.at(TokenKind::Lt) {
+                    let t = self.current();
+                    self.diags.push(Diagnostic::error(
+                        "P042",
+                        "Expected `<` After `Result`",
+                        "`Result` requires two type parameters: `Result<T, E>`.",
+                        "Write e.g. `Result<TEXT, AppErr>`.",
+                        t.span,
+                    ));
+                    return None;
+                }
+                self.advance();
+                let (ok_spec, _) = self.parse_scalar_type_spec()?;
+                if !self.at(TokenKind::Comma) {
+                    let t = self.current();
+                    self.diags.push(Diagnostic::error(
+                        "P042",
+                        "Expected `,` In `Result<T, E>`",
+                        "`Result<T, E>` requires a comma between the `Ok` and `Err` types.",
+                        "Write e.g. `Result<TEXT, AppErr>`.",
+                        t.span,
+                    ));
+                    return None;
+                }
+                self.advance();
+                let (err_spec, _) = self.parse_scalar_type_spec()?;
+                if !self.at(TokenKind::Gt) {
+                    let t = self.current();
+                    self.diags.push(Diagnostic::error(
+                        "P042",
+                        "Expected `>` After `Result<T, E>`",
+                        "Expected closing `>` in `Result<T, E>`.",
+                        "Close the type annotation with `>`.",
+                        t.span,
+                    ));
+                    return None;
+                }
+                let close_tok = self.advance();
+                Some((
+                    TypeSpec::Result(ok_spec, err_spec),
+                    tok.span.merge(close_tok.span),
+                ))
             }
             TokenKind::Ident(s) if s.eq_ignore_ascii_case("MAP") => {
                 self.advance();
@@ -2535,6 +2632,8 @@ impl<'a, 'src> Parser<'a, 'src> {
 
     fn parse_attributed_item(&mut self) -> Option<StmtId> {
         let mut attrs = crate::ast::TaskAttrs::default();
+        let mut derive_flags = crate::ast::DeriveFlags::default();
+        let mut has_derive = false;
         let mut has_layout_attr = false;
         let mut first_span = self.current().span;
         while self.at(TokenKind::HashBracket) {
@@ -2593,6 +2692,71 @@ impl<'a, 'src> Parser<'a, 'src> {
                 TokenKind::Ident("move_only") => {
                     self.advance();
                     attrs.move_only = true;
+                }
+                TokenKind::Ident("derive") => {
+                    self.advance();
+                    has_derive = true;
+                    if !self.at(TokenKind::LParen) {
+                        let t = self.current();
+                        self.diags.push(Diagnostic::error(
+                            "P059",
+                            "Expected `(` After `#[derive`",
+                            "Expected `#[derive(Debug, Eq, Clone)]`.",
+                            "List one or more built-in traits: `Debug`, `Eq`, `Clone`.",
+                            t.span,
+                        ));
+                        return None;
+                    }
+                    self.advance();
+                    loop {
+                        let tr_tok = self.current();
+                        let TokenKind::Ident(tr_name) = tr_tok.kind else {
+                            self.diags.push(Diagnostic::error(
+                                "P059",
+                                "Invalid `#[derive(...)]` Trait",
+                                "Expected a built-in trait name (`Debug`, `Eq`, or `Clone`).",
+                                "Use only supported built-in derives: `Debug`, `Eq`, `Clone`.",
+                                tr_tok.span,
+                            ));
+                            return None;
+                        };
+                        self.advance();
+                        match tr_name {
+                            "Debug" => derive_flags.debug = true,
+                            "Eq" => derive_flags.eq = true,
+                            "Clone" => derive_flags.clone = true,
+                            other => {
+                                self.diags.push(Diagnostic::error(
+                                    "P059",
+                                    "Unsupported `#[derive(...)]` Trait",
+                                    format!("Unknown derive trait `{other}`; Chant has no general macro system."),
+                                    "Use only the closed built-in derives: `Debug`, `Eq`, `Clone`.",
+                                    tr_tok.span,
+                                ));
+                                return None;
+                            }
+                        }
+                        if self.at(TokenKind::Comma) {
+                            self.advance();
+                            if self.at(TokenKind::RParen) {
+                                break;
+                            }
+                            continue;
+                        }
+                        break;
+                    }
+                    if !self.at(TokenKind::RParen) {
+                        let t = self.current();
+                        self.diags.push(Diagnostic::error(
+                            "P059",
+                            "Expected `)` After `#[derive(...)]`",
+                            "Expected closing `)` in `#[derive(...)]`.",
+                            "Close the derive list with `)`.",
+                            t.span,
+                        ));
+                        return None;
+                    }
+                    self.advance();
                 }
                 TokenKind::Ident("allow") => {
                     self.advance();
@@ -2758,6 +2922,20 @@ impl<'a, 'src> Parser<'a, 'src> {
                 "`#[align(N)]` and `#[packed]` are memory-layout attributes for `struct` definitions.",
                 "Remove layout attributes from `task` declarations.",
                 first_span,
+            ));
+            return None;
+        }
+        if has_derive {
+            if matches!(self.current().kind, TokenKind::Ident("enum")) {
+                return self.parse_enum(derive_flags);
+            }
+            let t = self.current();
+            self.diags.push(Diagnostic::error(
+                "P059",
+                "Expected `enum` After `#[derive(...)]`",
+                "`#[derive(Debug, Eq, Clone)]` currently applies to `enum` declarations.",
+                "Place `#[derive(...)]` immediately above `enum <Name>:`.",
+                t.span,
             ));
             return None;
         }
@@ -3157,7 +3335,7 @@ impl<'a, 'src> Parser<'a, 'src> {
         }))
     }
 
-    fn parse_enum(&mut self) -> Option<StmtId> {
+    fn parse_enum(&mut self, derive: crate::ast::DeriveFlags) -> Option<StmtId> {
         let enum_tok = self.advance();
         let name_tok = self.current();
         let TokenKind::Ident(name) = name_tok.kind else {
@@ -3243,6 +3421,7 @@ impl<'a, 'src> Parser<'a, 'src> {
                 name,
                 name_span: name_tok.span,
                 variants,
+                derive,
             },
             span: enum_tok.span.merge(end_span),
         }))
@@ -4730,6 +4909,48 @@ impl<'a, 'src> Parser<'a, 'src> {
                     span: kw_tok.span.merge(end_span),
                 }))
             }
+            TokenKind::Ident("Ok") if self.peek(1).kind == TokenKind::LParen => {
+                let tok = self.advance();
+                self.advance(); // `(`
+                let val = self.parse_expr(true)?;
+                if !self.at(TokenKind::RParen) {
+                    let t = self.current();
+                    self.diags.push(Diagnostic::error(
+                        "P020",
+                        "Expected `)` After `Ok(...)`",
+                        "Expected closing `)` in `Ok(...)`.",
+                        "Write `Ok(value)`.",
+                        t.span,
+                    ));
+                    return None;
+                }
+                let close = self.advance();
+                Some(self.program.alloc_expr(Expr {
+                    kind: ExprKind::ResultOk(val),
+                    span: tok.span.merge(close.span),
+                }))
+            }
+            TokenKind::Ident("Err") if self.peek(1).kind == TokenKind::LParen => {
+                let tok = self.advance();
+                self.advance(); // `(`
+                let val = self.parse_expr(true)?;
+                if !self.at(TokenKind::RParen) {
+                    let t = self.current();
+                    self.diags.push(Diagnostic::error(
+                        "P020",
+                        "Expected `)` After `Err(...)`",
+                        "Expected closing `)` in `Err(...)`.",
+                        "Write `Err(error)`.",
+                        t.span,
+                    ));
+                    return None;
+                }
+                let close = self.advance();
+                Some(self.program.alloc_expr(Expr {
+                    kind: ExprKind::ResultErr(val),
+                    span: tok.span.merge(close.span),
+                }))
+            }
             kind if token_as_task_name(kind).is_some()
                 && self.peek(1).kind == TokenKind::LParen =>
             {
@@ -4846,7 +5067,95 @@ impl<'a, 'src> Parser<'a, 'src> {
 
     fn parse_postfix_methods(&mut self, mut expr_id: ExprId) -> Option<ExprId> {
         loop {
-            if self.at(TokenKind::Dot)
+            if self.at(TokenKind::Question) {
+                let q_tok = self.advance();
+                let recv_span = self.program.expr(expr_id).span;
+                expr_id = self.program.alloc_expr(Expr {
+                    kind: ExprKind::Try(expr_id),
+                    span: recv_span.merge(q_tok.span),
+                });
+            } else if self.at(TokenKind::Dot)
+                && matches!(self.peek(1).kind, TokenKind::Ident("map_err"))
+                && self.peek(2).kind == TokenKind::LParen
+            {
+                self.advance(); // `.`
+                self.advance(); // `map_err`
+                self.advance(); // `(`
+                let first_tok = self.current();
+                let TokenKind::Ident(first_name) = first_tok.kind else {
+                    self.diags.push(Diagnostic::error(
+                        "P020",
+                        "Invalid `map_err` Mapper",
+                        "`map_err(...)` expects an enum variant (`AppErr.Fs`) or a task name (`wrap_err`).",
+                        "Pass `Enum.Variant` or a task name.",
+                        first_tok.span,
+                    ));
+                    return None;
+                };
+                self.advance();
+                let (mapper, mapper_span) = if self.at(TokenKind::Dot) {
+                    self.advance(); // `.`
+                    let v_tok = self.current();
+                    let TokenKind::Ident(v_name) = v_tok.kind else {
+                        self.diags.push(Diagnostic::error(
+                            "P050",
+                            "Expected Variant Name After `.`",
+                            format!("Expected variant name after `{first_name}.`."),
+                            format!("Write `{first_name}.VARIANT`."),
+                            v_tok.span,
+                        ));
+                        return None;
+                    };
+                    self.advance();
+                    (
+                        crate::ast::MapErrTarget::EnumVariant {
+                            enum_name: first_name,
+                            variant_name: v_name,
+                        },
+                        first_tok.span.merge(v_tok.span),
+                    )
+                } else {
+                    (
+                        crate::ast::MapErrTarget::TaskName(first_name),
+                        first_tok.span,
+                    )
+                };
+                if !self.at(TokenKind::RParen) {
+                    let t = self.current();
+                    self.diags.push(Diagnostic::error(
+                        "P020",
+                        "Expected `)` After `map_err(...)`",
+                        "Expected closing `)` in `.map_err(...)`.",
+                        "Close with `)`.",
+                        t.span,
+                    ));
+                    return None;
+                }
+                let close_tok = self.advance();
+                let recv_span = self.program.expr(expr_id).span;
+                expr_id = self.program.alloc_expr(Expr {
+                    kind: ExprKind::MapErr {
+                        expr: expr_id,
+                        mapper,
+                        mapper_span,
+                    },
+                    span: recv_span.merge(close_tok.span),
+                });
+            } else if self.at(TokenKind::Dot)
+                && matches!(self.peek(1).kind, TokenKind::Ident("is_ok"))
+                && self.peek(2).kind == TokenKind::LParen
+                && self.peek(3).kind == TokenKind::RParen
+            {
+                self.advance(); // `.`
+                self.advance(); // `is_ok`
+                self.advance(); // `(`
+                let close_tok = self.advance(); // `)`
+                let recv_span = self.program.expr(expr_id).span;
+                expr_id = self.program.alloc_expr(Expr {
+                    kind: ExprKind::ResultIsOk(expr_id),
+                    span: recv_span.merge(close_tok.span),
+                });
+            } else if self.at(TokenKind::Dot)
                 && token_as_task_name(self.peek(1).kind).is_some()
                 && self.peek(2).kind == TokenKind::LParen
             {

@@ -292,6 +292,12 @@ fn any_val_matches(ir: &IrProgram, pred: &dyn Fn(&IrValue) -> bool) -> bool {
                 end,
                 ..
             } => pred(target) || start.as_ref().is_some_and(pred) || end.as_ref().is_some_and(pred),
+            IrOp::ResultOk { val, .. }
+            | IrOp::ResultErr { val, .. }
+            | IrOp::ResultIsOk(val)
+            | IrOp::ResultUnwrap(val)
+            | IrOp::ResultUnwrapErr(val)
+            | IrOp::EnumDebug { val, .. } => pred(val),
         }
     }
     fn walk_guard(g: &IrGuard, pred: &dyn Fn(&IrValue) -> bool) -> bool {
@@ -486,6 +492,12 @@ fn count_uses_block(instrs: &[IrInstr], uses: &mut HashMap<u32, usize>) {
                         count_val(e, uses);
                     }
                 }
+                IrOp::ResultOk { val, .. }
+                | IrOp::ResultErr { val, .. }
+                | IrOp::ResultIsOk(val)
+                | IrOp::ResultUnwrap(val)
+                | IrOp::ResultUnwrapErr(val)
+                | IrOp::EnumDebug { val, .. } => count_val(val, uses),
             },
             IrInstr::DeclVar { val, .. }
             | IrInstr::Show { val, .. }
@@ -1577,6 +1589,12 @@ impl RustEmitter {
                 let e_rs = end.as_ref().map_or_else(String::new, |e| format!("({} as usize)", self.val_to_rust(e)));
                 format!("&{t_rs}[{s_rs}..{e_rs}]")
             }
+            IrOp::ResultOk { val, .. } => format!("Ok({})", self.val_to_rust(val)),
+            IrOp::ResultErr { val, .. } => format!("Err({})", self.val_to_rust(val)),
+            IrOp::ResultIsOk(val) => format!("{}.is_ok()", self.val_to_rust(val)),
+            IrOp::ResultUnwrap(val) => format!("{}.unwrap()", self.val_to_rust(val)),
+            IrOp::ResultUnwrapErr(val) => format!("{}.unwrap_err()", self.val_to_rust(val)),
+            IrOp::EnumDebug { val, .. } => format!("format!(\"{{:?}}\", {})", self.val_to_rust(val)),
         }
     }
 
@@ -1686,6 +1704,7 @@ fn rust_type_name(ty: Type) -> &'static str {
         Type::Enum(_) => "i32",
         Type::Slice => "&str",
         Type::Unit => "()",
+        Type::Result { .. } => "Result<_, _>",
     }
 }
 
