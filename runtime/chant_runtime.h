@@ -7,27 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if defined(__GNUC__) || defined(__clang__)
-#define CHANT_LIKELY(x) __builtin_expect(!!(x), 1)
-#define CHANT_UNLIKELY(x) __builtin_expect(!!(x), 0)
-#define CHANT_COLD __attribute__((cold))
-#define CHANT_ALIGNED(n) __attribute__((aligned(n)))
-#define CHANT_PACKED __attribute__((packed))
-#else
-#define CHANT_LIKELY(x) (x)
-#define CHANT_UNLIKELY(x) (x)
-#define CHANT_COLD
-#define CHANT_ALIGNED(n)
-#define CHANT_PACKED
-#endif
-
-#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 199901L
-#define CHANT_RESTRICT restrict
-#elif defined(__GNUC__) || defined(__clang__)
-#define CHANT_RESTRICT __restrict__
-#else
-#define CHANT_RESTRICT
-#endif
+#include "chant_compat.h"
 
 /* -------------------------------------------------------------------------
  * O(1) Bump / Arena Allocator (zero per-object free overhead)

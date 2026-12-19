@@ -2011,6 +2011,9 @@ fn cmd_build(args: &[String]) -> i32 {
     let mut native_arch = false;
     let mut checked_math = false;
     let mut show_stats = false;
+    let mut show_timings = false;
+    let mut emit_c_flag = false;
+    let mut emit_c_path: Option<PathBuf> = None;
     let mut no_cache = false;
 
     let mut i = 0;
@@ -2061,6 +2064,19 @@ fn cmd_build(args: &[String]) -> i32 {
                 show_stats = true;
                 i += 1;
             }
+            "--timings" => {
+                show_timings = true;
+                i += 1;
+            }
+            "--emit-c" => {
+                emit_c_flag = true;
+                i += 1;
+            }
+            arg if arg.starts_with("--emit-c=") => {
+                emit_c_flag = true;
+                emit_c_path = Some(PathBuf::from(&arg["--emit-c=".len()..]));
+                i += 1;
+            }
             "--no-cache" | "--clean" => {
                 no_cache = true;
                 i += 1;
@@ -2100,8 +2116,57 @@ fn cmd_build(args: &[String]) -> i32 {
         eprintln!("Failed to read `{path}`.");
         return 1;
     };
-    let Ok((loaded, checked)) = load_and_check(source, path, Some(Path::new(path))) else {
-        return 1;
+    let mut t_lex_ms = 0.0f64;
+    let mut t_parse_ms = 0.0f64;
+    let t_check_ms;
+    let (loaded, checked) = if show_timings && !source.contains("import ") {
+        let Ok(loaded_val) = chant_core::load_sources(source, Some(Path::new(path))) else {
+            return 1;
+        };
+        let loaded: &'static chant_core::LoadedSources = Box::leak(Box::new(loaded_val));
+        let t0 = Instant::now();
+        let tokens = match chant_core::lexer::tokenize(&loaded.files[0].source) {
+            Ok(tk) => tk,
+            Err(diags) => {
+                for d in diags {
+                    eprintln!("{}", d.render(&loaded.files[0].source, path));
+                }
+                return 1;
+            }
+        };
+        t_lex_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t1 = Instant::now();
+        let program = match chant_core::parser::parse(&tokens) {
+            Ok(p) => p,
+            Err(diags) => {
+                for d in diags {
+                    eprintln!("{}", d.render(&loaded.files[0].source, path));
+                }
+                return 1;
+            }
+        };
+        t_parse_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+        let t2 = Instant::now();
+        let checked = match chant_core::checker::check(program) {
+            Ok(c) => c,
+            Err(diags) => {
+                for d in diags {
+                    eprintln!("{}", d.render(&loaded.files[0].source, path));
+                }
+                return 1;
+            }
+        };
+        t_check_ms = t2.elapsed().as_secs_f64() * 1000.0;
+        (loaded, checked)
+    } else {
+        let t_fe = Instant::now();
+        let Ok((loaded, checked)) = load_and_check(source, path, Some(Path::new(path))) else {
+            return 1;
+        };
+        t_check_ms = t_fe.elapsed().as_secs_f64() * 1000.0;
+        (loaded, checked)
     };
 
     let opts = BuildOptions {
@@ -2116,8 +2181,41 @@ fn cmd_build(args: &[String]) -> i32 {
     let cache_dir = resolve_cache_dir();
     let cached_bin = cache_dir.join(format!("build-{key:016x}"));
 
+    let mut task_lines = std::collections::HashMap::new();
+    for &sid in &checked.program.root {
+        if let chant_core::ast::StmtKind::Task { name, name_span, .. } =
+            &checked.program.stmt(sid).kind
+        {
+            task_lines.insert((*name).to_string(), name_span.line);
+        }
+    }
+    let emit_opts = c_backend::EmitCOptions {
+        emit_line_directives: true,
+        source_filename: Some(path.to_string()),
+        readable_comments: emit_c_flag,
+        task_lines,
+    };
+
+    let t_ir_start = Instant::now();
+    let ir = chant_core::compile_to_ir(&checked);
+    let t_ir_ms = t_ir_start.elapsed().as_secs_f64() * 1000.0;
+
+    let t_cg_start = Instant::now();
+    let generated_c = c_backend::emit_c_from_ir_with_options(&ir, &emit_opts);
+    let t_cg_ms = t_cg_start.elapsed().as_secs_f64() * 1000.0;
+
+    if emit_c_flag {
+        let c_out = emit_c_path.unwrap_or_else(|| out.with_extension("c"));
+        if let Err(e) = fs::write(&c_out, &generated_c) {
+            eprintln!("Failed to write C output `{}`: {e}", c_out.display());
+            return 1;
+        }
+        println!("Emitted C source to `{}`", c_out.display());
+    }
+
     let mut cache_hit = false;
-    let toolchain_label = if !no_cache && cached_bin.is_file() && fs::copy(&cached_bin, &out).is_ok() {
+    let t_cc_start = Instant::now();
+    let toolchain_label = if !no_cache && !show_timings && cached_bin.is_file() && fs::copy(&cached_bin, &out).is_ok() {
         set_executable_perms(&out);
         cache_hit = true;
         None
@@ -2138,12 +2236,13 @@ fn cmd_build(args: &[String]) -> i32 {
             }
         }
     } else {
-        if let Err(msg) = compile_c_with_opts(c_backend::emit_c(&checked), &out, opts) {
+        if let Err(msg) = compile_c_with_opts(generated_c, &out, opts) {
             eprintln!("{msg}");
             return 1;
         }
         None
     };
+    let t_cc_ms = t_cc_start.elapsed().as_secs_f64() * 1000.0;
 
     if !cache_hit && !no_cache && fs::create_dir_all(&cache_dir).is_ok() {
         let tmp_cache = cache_dir.join(format!("build-{key:016x}.tmp.{}", process::id()));
@@ -2184,6 +2283,17 @@ fn cmd_build(args: &[String]) -> i32 {
                 println!(
                     "Build stats: mode={mode}{arch_suffix}{cache_tag}, size={kb:.2} KB ({bytes} bytes), time={elapsed_ms:.2} ms"
                 );
+            }
+            if show_timings {
+                let total_ms = build_start.elapsed().as_secs_f64() * 1000.0;
+                println!("Compile timings:");
+                println!("  Lexer:                  {t_lex_ms:.2} ms");
+                println!("  Parser:                 {t_parse_ms:.2} ms");
+                println!("  Type & Safety Analysis: {t_check_ms:.2} ms");
+                println!("  Staged Lowering / IR:   {t_ir_ms:.2} ms");
+                println!("  C Codegen:              {t_cg_ms:.2} ms");
+                println!("  C Compiler (gcc):       {t_cc_ms:.2} ms");
+                println!("  Total:                  {total_ms:.2} ms");
             }
             0
         }

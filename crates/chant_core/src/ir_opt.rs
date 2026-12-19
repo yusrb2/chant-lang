@@ -1570,7 +1570,7 @@ fn fold_pure_calls_block(
                 if let IrOp::Call { name, args } = op {
                     if pure_tasks.contains(name) && args.iter().all(is_scalar_const) {
                         let mut steps = 0usize;
-                        if let Some(res) = eval_pure_task(tasks, pure_tasks, name, args, &mut steps) {
+                        if let Some(res) = eval_pure_task(tasks, pure_tasks, name, args, &mut steps, 0) {
                             *op = IrOp::Value(res);
                             *folded += 1;
                         }
@@ -1603,13 +1603,22 @@ fn fold_pure_calls_block(
     }
 }
 
+/// Maximum compile-time evaluation steps before falling back cleanly to runtime.
+pub const MAX_CONST_EVAL_STEPS: usize = 10_000;
+/// Maximum compile-time constant recursion depth.
+pub const MAX_CONST_EVAL_DEPTH: usize = 64;
+
 fn eval_pure_task(
     tasks: &HashMap<String, IrTask>,
     pure_tasks: &HashSet<String>,
     name: &str,
     args: &[IrValue],
     steps: &mut usize,
+    depth: usize,
 ) -> Option<IrValue> {
+    if depth >= MAX_CONST_EVAL_DEPTH {
+        return None;
+    }
     let task = tasks.get(name)?;
     if !pure_tasks.contains(name) || task.params.len() != args.len() {
         return None;
@@ -1619,7 +1628,7 @@ fn eval_pure_task(
         env.insert(pname.clone(), arg.clone());
     }
     let mut temps: HashMap<u32, IrValue> = HashMap::new();
-    eval_pure_block(&task.body, tasks, pure_tasks, &mut env, &mut temps, steps)
+    eval_pure_block(&task.body, tasks, pure_tasks, &mut env, &mut temps, steps, depth + 1)
 }
 
 fn eval_pure_val(
@@ -1645,10 +1654,11 @@ fn eval_pure_block(
     env: &mut HashMap<String, IrValue>,
     temps: &mut HashMap<u32, IrValue>,
     steps: &mut usize,
+    depth: usize,
 ) -> Option<IrValue> {
     for instr in block {
         *steps += 1;
-        if *steps > 256 {
+        if *steps > MAX_CONST_EVAL_STEPS {
             return None;
         }
         match instr {
@@ -1676,7 +1686,7 @@ fn eval_pure_block(
                         for a in args {
                             e_args.push(eval_pure_val(a, env, temps)?);
                         }
-                        eval_pure_task(tasks, pure_tasks, name, &e_args, steps)?
+                        eval_pure_task(tasks, pure_tasks, name, &e_args, steps, depth)?
                     }
                     _ => return None,
                 };
@@ -1712,7 +1722,7 @@ fn eval_pure_block(
                     return None;
                 };
                 let branch = if b { then_body } else { else_body };
-                if let Some(ret) = eval_pure_block(branch, tasks, pure_tasks, env, temps, steps) {
+                if let Some(ret) = eval_pure_block(branch, tasks, pure_tasks, env, temps, steps, depth) {
                     return Some(ret);
                 }
             }

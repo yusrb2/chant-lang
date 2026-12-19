@@ -2,7 +2,7 @@ CHANT := ./target/release/chant
 OUT_DIR ?= target/scripts_bin
 SCRIPTS := $(wildcard scripts_bin/*.chs)
 
-.PHONY: build-cli test test-san check-scripts build-scripts clean-scripts bench
+.PHONY: build-cli test test-san test-diff check-scripts build-scripts clean-scripts bench
 
 build-cli:
 	cargo build -p chant_cli --release
@@ -13,6 +13,9 @@ test:
 test-san:
 	cargo test -p chant_cli --test interaction
 	cargo test -p chant_cli --test e2e_binaries asan_ubsan
+
+test-diff:
+	cargo test -p chant_cli --test differential
 
 bench: build-cli
 	@bash scripts/bench.sh

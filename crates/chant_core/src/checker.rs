@@ -77,6 +77,7 @@ struct Checker<'src> {
     sym_moved: Vec<Option<Span>>,
     sym_init: Vec<InitState>,
     read_lines_entries: Vec<(usize, Span)>,
+    task_allow_masks: std::collections::HashMap<String, u32>,
     scopes: Vec<Vec<usize>>,
     tasks: Vec<TaskSig<'src>>,
     const_vars: std::collections::HashSet<&'src str>,
@@ -116,6 +117,7 @@ pub fn check<'src>(program: Program<'src>) -> Result<CheckedProgram<'src>, Vec<D
         sym_moved: Vec::with_capacity(sym_cap),
         sym_init: Vec::with_capacity(sym_cap),
         read_lines_entries: Vec::new(),
+        task_allow_masks: std::collections::HashMap::new(),
         scopes: vec![Vec::with_capacity(sym_cap)],
         tasks: Vec::new(),
         const_vars: std::collections::HashSet::new(),
@@ -657,19 +659,28 @@ impl<'src> Checker<'src> {
         }
 
         for (idx, sym) in self.symbols.iter().enumerate() {
-            if let Some(unclosed_span) = self.sym_must_close.get(idx).copied().flatten() {
-                self.diags.push(Diagnostic::warning(
-                    "W013",
-                    "Unclosed `#[must_close]` Handle",
-                    format!(
-                        "Handle `{}` acquired from a `#[must_close]` task was not closed before leaving scope.",
-                        sym.name
-                    ),
-                    format!("Close it explicitly or add `defer close({})`.", sym.name),
-                    unclosed_span,
-                ));
+            let allow_mask = self
+                .task_allow_masks
+                .get(&sym.scope)
+                .copied()
+                .unwrap_or(0);
+            let w013_allowed = (allow_mask & (1u32 << 13)) != 0;
+            let w001_allowed = (allow_mask & (1u32 << 1)) != 0;
+            if !w013_allowed {
+                if let Some(unclosed_span) = self.sym_must_close.get(idx).copied().flatten() {
+                    self.diags.push(Diagnostic::warning(
+                        "W013",
+                        "Unclosed `#[must_close]` Handle",
+                        format!(
+                            "Handle `{}` acquired from a `#[must_close]` task was not closed before leaving scope.",
+                            sym.name
+                        ),
+                        format!("Close it explicitly or add `defer close({})`.", sym.name),
+                        unclosed_span,
+                    ));
+                }
             }
-            if sym.name.starts_with('_') {
+            if sym.name.starts_with('_') || w001_allowed {
                 continue;
             }
             if self.sym_reads[idx] == 0 {
@@ -1856,7 +1867,7 @@ impl<'src> Checker<'src> {
             }
 
             StmtKind::Task {
-                attrs: _,
+                attrs,
                 name,
                 name_span,
                 params,
@@ -1937,7 +1948,27 @@ impl<'src> Checker<'src> {
                     }
                 }
 
+                if attrs.allow_mask != 0 {
+                    self.task_allow_masks
+                        .insert(self.current_scope_label.clone(), attrs.allow_mask);
+                }
+                let diag_snap_allow = self.diags.len();
                 self.check_block(&body, 1);
+                if attrs.allow_mask != 0 {
+                    let mut idx = diag_snap_allow;
+                    while idx < self.diags.len() {
+                        let d = &self.diags[idx];
+                        if d.severity == Severity::Warning {
+                            if let Some(bit) = crate::ast::parse_allow_warning_bit(d.code) {
+                                if (attrs.allow_mask & (1u32 << bit)) != 0 {
+                                    self.diags.remove(idx);
+                                    continue;
+                                }
+                            }
+                        }
+                        idx += 1;
+                    }
+                }
 
                 if !self.suppress_shadow_warnings {
                     if let Some(rec_span) = has_unconditional_self_call(&self.program, &body, name) {
@@ -1985,7 +2016,27 @@ impl<'src> Checker<'src> {
                                 span: *p_span,
                             });
                         }
-                        self.check_block(&body, 1);
+                        if attrs.allow_mask != 0 {
+                    self.task_allow_masks
+                        .insert(self.current_scope_label.clone(), attrs.allow_mask);
+                }
+                let diag_snap_allow = self.diags.len();
+                self.check_block(&body, 1);
+                if attrs.allow_mask != 0 {
+                    let mut idx = diag_snap_allow;
+                    while idx < self.diags.len() {
+                        let d = &self.diags[idx];
+                        if d.severity == Severity::Warning {
+                            if let Some(bit) = crate::ast::parse_allow_warning_bit(d.code) {
+                                if (attrs.allow_mask & (1u32 << bit)) != 0 {
+                                    self.diags.remove(idx);
+                                    continue;
+                                }
+                            }
+                        }
+                        idx += 1;
+                    }
+                }
 
                 if !self.suppress_shadow_warnings {
                     if let Some(rec_span) = has_unconditional_self_call(&self.program, &body, name) {

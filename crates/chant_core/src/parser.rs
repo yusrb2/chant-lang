@@ -2513,6 +2513,87 @@ impl<'a, 'src> Parser<'a, 'src> {
                     self.advance();
                     attrs.move_only = true;
                 }
+                TokenKind::Ident("allow") => {
+                    self.advance();
+                    if !self.at(TokenKind::LParen) {
+                        let t = self.current();
+                        self.diags.push(Diagnostic::error(
+                            "P060",
+                            "Expected `(` After `#[allow`",
+                            "Expected `#[allow(W001)]` with one or more `W...` lint codes.",
+                            "Write e.g. `#[allow(W001)]`.",
+                            t.span,
+                        ));
+                        return None;
+                    }
+                    self.advance();
+                    loop {
+                        let code_tok = self.current();
+                        let code_str = match code_tok.kind {
+                            TokenKind::Ident(s) => s,
+                            TokenKind::Star => "all",
+                            _ => {
+                                self.diags.push(Diagnostic::error(
+                                    "P060",
+                                    "Invalid `#[allow(...)]` Lint Code",
+                                    "Expected a specific `W...` strict lint code inside `#[allow(...)]`.",
+                                    "Specify exact warning codes, e.g. `#[allow(W001, W014)]`.",
+                                    code_tok.span,
+                                ));
+                                return None;
+                            }
+                        };
+                        self.advance();
+                        if code_str.eq_ignore_ascii_case("all") {
+                            self.diags.push(Diagnostic::error(
+                                "P060",
+                                "Wildcard `#[allow(all)]` Forbidden",
+                                "`#[allow(all)]` is disallowed because it hides safety and quality lints.",
+                                "List specific `W...` codes instead, e.g. `#[allow(W001)]`.",
+                                code_tok.span,
+                            ));
+                            return None;
+                        }
+                        if code_str.starts_with('E') || code_str.starts_with('P') {
+                            self.diags.push(Diagnostic::error(
+                                "P060",
+                                "Hard Errors Cannot Be Suppressed",
+                                format!("Hard error `{code_str}` cannot be suppressed with `#[allow(...)]`."),
+                                "Fix the underlying error; only `W...` strict lints can be allowed.",
+                                code_tok.span,
+                            ));
+                            return None;
+                        }
+                        let Some(bit) = crate::ast::parse_allow_warning_bit(code_str) else {
+                            self.diags.push(Diagnostic::error(
+                                "P060",
+                                "Unknown Lint Code in `#[allow(...)]`",
+                                format!("`{code_str}` is not a recognized `W001`..`W030` lint code."),
+                                "Use a valid lint code such as `W001` or `W014`.",
+                                code_tok.span,
+                            ));
+                            return None;
+                        };
+                        attrs.allow_mask |= 1u32 << bit;
+                        if self.at(TokenKind::Comma) {
+                            self.advance();
+                        } else {
+                            break;
+                        }
+                    }
+                    if !self.at(TokenKind::RParen) {
+                        let t = self.current();
+                        self.diags.push(Diagnostic::error(
+                            "P060",
+                            "Expected `)` After `#[allow(...)]`",
+                            "Expected closing `)` in `#[allow(...)]`.",
+                            "Close with `)`.",
+                            t.span,
+                        ));
+                        return None;
+                    }
+                    self.advance();
+                }
                 TokenKind::Ident("align") => {
                     self.advance();
                     has_layout_attr = true;

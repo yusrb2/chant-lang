@@ -74,6 +74,12 @@
     - **Hard Errors vs. Strict Lints & `chant explain`:** Hard errors (`E001`–`E019`) always fail compilation; strict lints (`W001`–`W014`) warn by default and fail under `chant check --strict`. Every diagnostic renders 3-part output (*What* + `file:line:col`, *Why* via `Reason:`, *Fix* via `How to fix:`) and supports `chant explain <CODE>`.
     - **Verification Matrix:** `crates/chant_cli/tests/interaction.rs` and `make test-san` run feature-interaction scenarios with `-Wall -Wextra -Werror` and `-fsanitize=address,undefined`, alongside golden snapshot tests for diagnostics and C output.
 
+12. **Debuggability, Anti-Alert Fatigue, Compile-Time Budget & Portability**
+    - **Debuggability (`#line` & `--emit-c`):** `chant build --emit-c[=<path>]` writes human-readable C99 with `#line <line> "<file.chs>"` directives (escaped paths) and transformation markers (`/* tail-call loop */`, `/* ZST () parameters eliminated */`, `/* auto-shrunk enum tag */`).
+    - **Scoped Lint Suppression (`#[allow(W00X)]`):** `#[allow(W001, W014)]` on `task` declarations suppresses specific `W001`–`W030` strict lints within that task scope; `#[allow(all)]` and `#[allow(E...)]` are rejected (`[P060]`).
+    - **Compile-Time Budget (`--timings` & Fuel Limit):** `chant build --timings` reports per-stage millisecond timings (Lexer, Parser, Type & Safety Analysis, Staged Lowering / IR, C Codegen, C Compiler, Total). `ir_opt` bounds `[pure]` constant folding with `MAX_CONST_EVAL_STEPS = 10_000` and `MAX_CONST_EVAL_DEPTH = 64`.
+    - **Portability (`runtime/chant_compat.h`), Differential & Fuzz Testing:** Compiler extensions (`CHANT_LIKELY`, `CHANT_UNLIKELY`, `CHANT_RESTRICT`, `CHANT_ADD_OVERFLOW`, etc.) are isolated in `runtime/chant_compat.h` with C11 fallbacks; `make test-diff` checks `--debug` vs `--release` equivalence; `fuzz_lexer_and_parser_never_panic_or_hang` runs 2,000+ mutated `.chs` inputs.
+
 ---
 
 ## Remaining Design Specifications (Requires Type-System Expansion)

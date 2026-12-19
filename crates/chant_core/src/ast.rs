@@ -362,6 +362,18 @@ pub struct TaskAttrs {
     pub cold: bool,
     pub must_close: bool,
     pub move_only: bool,
+    pub allow_mask: u32,
+}
+
+/// Maps a strict-lint code (`W001`..`W030`) to its bit index in `TaskAttrs::allow_mask`.
+pub fn parse_allow_warning_bit(code: &str) -> Option<u32> {
+    let rest = code.strip_prefix('W')?;
+    let num: u32 = rest.parse().ok()?;
+    if (1..=30).contains(&num) {
+        Some(num)
+    } else {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

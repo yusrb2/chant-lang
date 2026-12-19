@@ -1,0 +1,64 @@
+#ifndef CHANT_COMPAT_H
+#define CHANT_COMPAT_H
+
+#include <limits.h>
+#include <stdint.h>
+
+#if defined(__GNUC__) || defined(__clang__)
+#define CHANT_UNUSED __attribute__((unused))
+#define CHANT_LIKELY(x) __builtin_expect(!!(x), 1)
+#define CHANT_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#define CHANT_COLD __attribute__((cold))
+#define CHANT_ALWAYS_INLINE __attribute__((always_inline)) inline
+#define CHANT_NOINLINE __attribute__((noinline))
+#define CHANT_ALIGNED(n) __attribute__((aligned(n)))
+#define CHANT_PACKED __attribute__((packed))
+#else
+#define CHANT_UNUSED
+#define CHANT_LIKELY(x) (x)
+#define CHANT_UNLIKELY(x) (x)
+#define CHANT_COLD
+#define CHANT_ALWAYS_INLINE inline
+#define CHANT_NOINLINE
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+#define CHANT_ALIGNED(n) _Alignas(n)
+#else
+#define CHANT_ALIGNED(n)
+#endif
+#define CHANT_PACKED
+#endif
+
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 199901L
+#define CHANT_RESTRICT restrict
+#elif defined(__GNUC__) || defined(__clang__)
+#define CHANT_RESTRICT __restrict__
+#else
+#define CHANT_RESTRICT
+#endif
+
+#if defined(__GNUC__) || defined(__clang__)
+#define CHANT_ADD_OVERFLOW(a, b, out) __builtin_add_overflow((a), (b), (out))
+#define CHANT_SUB_OVERFLOW(a, b, out) __builtin_sub_overflow((a), (b), (out))
+#define CHANT_MUL_OVERFLOW(a, b, out) __builtin_mul_overflow((a), (b), (out))
+#else
+static inline int chant_c11_add_overflow(long long a, long long b, long long *out) {
+    if ((b > 0 && a > INT64_MAX - b) || (b < 0 && a < INT64_MIN - b)) return 1;
+    *out = a + b;
+    return 0;
+}
+static inline int chant_c11_sub_overflow(long long a, long long b, long long *out) {
+    if ((b < 0 && a > INT64_MAX + b) || (b > 0 && a < INT64_MIN + b)) return 1;
+    *out = a - b;
+    return 0;
+}
+static inline int chant_c11_mul_overflow(long long a, long long b, long long *out) {
+    if (a != 0 && b != 0 && (a > INT64_MAX / b || a < INT64_MIN / b)) return 1;
+    *out = a * b;
+    return 0;
+}
+#define CHANT_ADD_OVERFLOW(a, b, out) chant_c11_add_overflow((a), (b), (out))
+#define CHANT_SUB_OVERFLOW(a, b, out) chant_c11_sub_overflow((a), (b), (out))
+#define CHANT_MUL_OVERFLOW(a, b, out) chant_c11_mul_overflow((a), (b), (out))
+#endif
+
+#endif /* CHANT_COMPAT_H */

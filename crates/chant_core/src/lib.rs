@@ -1505,4 +1505,96 @@ if [a] == [b]:
         assert!(e019.contains("How to fix: Assign a value to `x` on all paths"), "{e019}");
         assert!(e019.contains("Tip: jalankan 'chant explain E019'"), "{e019}");
     }
+
+    #[test]
+    fn scoped_allow_lints_and_fuel_limit() {
+        // 1. #[allow(W001, W014)] suppresses W001 and W014 inside that task
+        let ok_allow = r#"
+#[allow(W001, W014)]
+task noisy(unused_p: NUMBER) -> FLAG:
+    a: NUMBER = 0.1 + 0.2
+    b: NUMBER = 0.3
+    return [a] == [b]
+
+res: FLAG = call noisy(1)
+show "[res]"
+"#;
+        let checked = compile_frontend(ok_allow).expect("allowed warnings should pass");
+        assert!(
+            !checked.warnings.iter().any(|w| w.code == "W001" || w.code == "W014"),
+            "expected W001 and W014 suppressed, got: {:?}",
+            checked.warnings
+        );
+
+        // 2. #[allow(all)] and #[allow(E001)] must be rejected with P060
+        let bad_all = "#[allow(all)]\ntask t():\n    show \"x\"\n";
+        let errs_all = compile_frontend(bad_all).expect_err("allow(all) must fail");
+        assert!(errs_all.iter().any(|d| d.code == "P060"), "got: {errs_all:?}");
+
+        let bad_err = "#[allow(E001)]\ntask t():\n    show \"x\"\n";
+        let errs_e = compile_frontend(bad_err).expect_err("allow(E001) must fail");
+        assert!(errs_e.iter().any(|d| d.code == "P060"), "got: {errs_e:?}");
+
+        // 3. Fuel limit prevents hang on deep/infinite [pure] compile-time recursion
+        let deep_rec = r#"
+task inf_pure(n: NUMBER) -> NUMBER:
+    if [n] <= 0:
+        return 0
+    return call inf_pure([n] - 1)
+
+r: NUMBER = call inf_pure(500)
+show "[r]"
+"#;
+        let checked_deep = compile_frontend(deep_rec).expect("deep pure recursion");
+        let ir_deep = compile_to_ir(&checked_deep);
+        assert!(
+            ir_deep.tasks.iter().any(|t| t.name == "inf_pure"),
+            "exceeding MAX_CONST_EVAL_DEPTH should fall back cleanly to runtime task"
+        );
+    }
+
+    #[test]
+    fn fuzz_lexer_and_parser_never_panic_or_hang() {
+        let seeds = [
+            "name: \"chant\"\nshow \"[name]\"\n",
+            "enum E:\n    A\n    B\ntask f(x: NUMBER, u: ()) -> NUMBER:\n    defer show \"x\"\n    return [x]\n",
+            "#[allow(W001)]\ntask g():\n    mut i: NUMBER = 0\n    repeat 3 times:\n        i += 1\n",
+            "out: NUMBER\nif true:\n    out = 1\nelse:\n    out = 2\nshow \"[out]\"\n",
+        ];
+        let mut rng: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next_u64 = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        let mut buf = String::new();
+        for iter in 0..2000 {
+            let base = seeds[iter % seeds.len()];
+            buf.clear();
+            buf.push_str(base);
+            let bytes = unsafe { buf.as_bytes_mut() };
+            if !bytes.is_empty() {
+                let ops = (next_u64() % 4) + 1;
+                for _ in 0..ops {
+                    let idx = (next_u64() as usize) % bytes.len();
+                    let ch = match next_u64() % 6 {
+                        0 => b' ',
+                        1 => b':',
+                        2 => b'\n',
+                        3 => b'"',
+                        4 => b'[',
+                        _ => b'!' + ((next_u64() % 90) as u8),
+                    };
+                    if bytes[idx].is_ascii() {
+                        bytes[idx] = ch;
+                    }
+                }
+            }
+            if let Ok(toks) = lexer::tokenize(&buf) {
+                let _ = parser::parse(&toks);
+            }
+        }
+    }
 }

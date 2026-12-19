@@ -2171,6 +2171,10 @@ struct CEmitter {
     current_test_name: Option<String>,
     task_param_zst: HashMap<String, Vec<bool>>,
     current_tail_task: Option<(String, Vec<(String, Type)>)>,
+    emit_line_directives: bool,
+    source_filename: String,
+    readable_comments: bool,
+    task_lines: HashMap<String, u32>,
 }
 
 fn collect_vars_in_val(val: &IrValue, out: &mut HashSet<String>) {
@@ -2469,6 +2473,15 @@ fn extract_shared_global_inits(
         .collect()
 }
 
+/// Options controlling C codegen debuggability and human-readability.
+#[derive(Debug, Clone, Default)]
+pub struct EmitCOptions {
+    pub emit_line_directives: bool,
+    pub source_filename: Option<String>,
+    pub readable_comments: bool,
+    pub task_lines: HashMap<String, u32>,
+}
+
 /// Stage 4 of the staged lowering pipeline:
 /// compiles a validated Chant AST through Stages 2–3 (IR lowering & optimization) into
 /// minimal C99 source with ZST elimination, auto-shrunk enum tags, string interning,
@@ -2476,6 +2489,22 @@ fn extract_shared_global_inits(
 pub fn emit_c(checked: &CheckedProgram<'_>) -> String {
     let ir = chant_core::compile_to_ir(checked);
     emit_c_from_ir(&ir)
+}
+
+/// Compiles a validated Chant AST to C99 with explicit debuggability/readability options (`#line`, comments).
+pub fn emit_c_with_options(checked: &CheckedProgram<'_>, opts: &EmitCOptions) -> String {
+    let mut full_opts = opts.clone();
+    if full_opts.emit_line_directives && full_opts.task_lines.is_empty() {
+        for &sid in &checked.program.root {
+            if let chant_core::ast::StmtKind::Task { name, name_span, .. } =
+                &checked.program.stmt(sid).kind
+            {
+                full_opts.task_lines.insert((*name).to_string(), name_span.line);
+            }
+        }
+    }
+    let ir = chant_core::compile_to_ir(checked);
+    emit_c_internal(&ir, false, &full_opts)
 }
 
 /// Compiles all embedded `test "..."` blocks into a standalone C99 test-runner executable.
@@ -2486,15 +2515,20 @@ pub fn emit_c_tests(checked: &CheckedProgram<'_>) -> String {
 
 /// Emits minimal dependency-free C99 source directly from a Chant IR program.
 pub fn emit_c_from_ir(ir: &IrProgram) -> String {
-    emit_c_internal(ir, false)
+    emit_c_internal(ir, false, &EmitCOptions::default())
+}
+
+/// Emits C99 source directly from a Chant IR program with explicit debuggability/readability options.
+pub fn emit_c_from_ir_with_options(ir: &IrProgram, opts: &EmitCOptions) -> String {
+    emit_c_internal(ir, false, opts)
 }
 
 /// Emits a standalone C99 test-runner source directly from a Chant IR program.
 pub fn emit_c_tests_from_ir(ir: &IrProgram) -> String {
-    emit_c_internal(ir, true)
+    emit_c_internal(ir, true, &EmitCOptions::default())
 }
 
-fn emit_c_internal(ir: &IrProgram, test_mode: bool) -> String {
+fn emit_c_internal(ir: &IrProgram, test_mode: bool, opts: &EmitCOptions) -> String {
     let reachable = chant_core::ir_opt::reachable_task_names(ir, test_mode);
     let filtered_ir;
     let ir: &IrProgram = if reachable.len() < ir.tasks.len() {
@@ -2666,6 +2700,13 @@ fn emit_c_internal(ir: &IrProgram, test_mode: bool) -> String {
         active_defers: Vec::new(),
         switch_depth: 0,
         current_test_name: None,
+        emit_line_directives: opts.emit_line_directives,
+        source_filename: opts
+            .source_filename
+            .clone()
+            .unwrap_or_else(|| "input.chs".to_string()),
+        readable_comments: opts.readable_comments,
+        task_lines: opts.task_lines.clone(),
     };
 
     emitter.emit_prelude();
@@ -2704,7 +2745,7 @@ fn emit_c_internal(ir: &IrProgram, test_mode: bool) -> String {
             } else {
                 "uint32_t"
             };
-            let _ = writeln!(emitter.out, "typedef {tag_ty} chant_enum_{};", def.name);
+            let _ = writeln!(emitter.out, "typedef {tag_ty} chant_enum_{};{}", def.name, if emitter.readable_comments { " /* auto-shrunk enum tag */" } else { "" });
             let _ = writeln!(emitter.out, "enum {{");
             for (vid, vname) in def.variants.iter().enumerate() {
                 let comma = if vid + 1 < def.variants.len() { "," } else { "" };
@@ -2837,6 +2878,10 @@ fn emit_c_internal(ir: &IrProgram, test_mode: bool) -> String {
         return emitter.out;
     }
 
+    if emitter.emit_line_directives {
+        let esc_file = escape_c_str(&emitter.source_filename);
+        let _ = writeln!(emitter.out, "#line 1 \"{esc_file}\"");
+    }
     if emitter.usage.uses_cli_args {
         emitter.out.push_str("int main(int argc, char **argv) {\n");
         emitter.out.push_str("    chant_cli_args = chant_text_list_new(true);\n");
@@ -2876,6 +2921,14 @@ impl CEmitter {
         self.loop_depth = 0;
         let sig = c_task_signature(task, &self.enums);
         let attr_kw = c_task_attr_prefix(task);
+        if self.emit_line_directives {
+            let line = self.task_lines.get(&task.name).copied().unwrap_or(1);
+            let esc_file = escape_c_str(&self.source_filename);
+            let _ = writeln!(self.out, "#line {line} \"{esc_file}\"");
+        }
+        if self.readable_comments && task.params.iter().any(|(_, ty)| ty.is_zst()) {
+            self.out.push_str("/* ZST () parameters eliminated */\n");
+        }
         let _ = writeln!(self.out, "CHANT_UNUSED static {attr_kw}{sig} {{");
         self.push_scope();
         let can_tail = !block_has_defer(&task.body) && block_has_self_tail_call(&task.body, &task.name);
@@ -2899,6 +2952,10 @@ impl CEmitter {
         }
         if can_tail {
             self.indent(1);
+            if self.readable_comments {
+                self.out.push_str("/* tail-call loop */\n");
+                self.indent(1);
+            }
             self.out.push_str("__chant_tail_start:;\n");
         }
         self.emit_block(&task.body, 1);
@@ -3245,9 +3302,10 @@ impl CEmitter {
         } else if self.usage.uses_sleep {
             self.out.push_str("#ifdef _WIN32\n#include <windows.h>\n#endif\n");
         }
-        self.out.push_str(
-            "\n#if defined(__GNUC__) || defined(__clang__)\n#define CHANT_UNUSED __attribute__((unused))\n#define CHANT_LIKELY(x) __builtin_expect(!!(x), 1)\n#define CHANT_UNLIKELY(x) __builtin_expect(!!(x), 0)\n#define CHANT_COLD __attribute__((cold))\n#define CHANT_ALWAYS_INLINE __attribute__((always_inline)) inline\n#define CHANT_NOINLINE __attribute__((noinline))\n#else\n#define CHANT_UNUSED\n#define CHANT_LIKELY(x) (x)\n#define CHANT_UNLIKELY(x) (x)\n#define CHANT_COLD\n#define CHANT_ALWAYS_INLINE inline\n#define CHANT_NOINLINE\n#endif\n#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 199901L\n#define CHANT_RESTRICT restrict\n#elif defined(__GNUC__) || defined(__clang__)\n#define CHANT_RESTRICT __restrict__\n#else\n#define CHANT_RESTRICT\n#endif\n\n",
-        );
+        self.out.push('\n');
+        self.out
+            .push_str(include_str!("../../../runtime/chant_compat.h"));
+        self.out.push('\n');
 
         if self.usage.uses_os {
             self.out.push_str(
@@ -3320,7 +3378,7 @@ impl CEmitter {
 
         if self.usage.uses_stop {
             self.out.push_str(
-                "static void chant_stop(const char *msg) {\n    fprintf(stderr, \"Error: %s\\n\", msg);\n    exit(1);\n}\n\n",
+                "CHANT_UNUSED static void chant_stop(const char *msg) {\n    fprintf(stderr, \"Error: %s\\n\", msg);\n    exit(1);\n}\n\n",
             );
         }
 
@@ -3868,6 +3926,9 @@ static void chant_flag_list_add(ChantFlagList l, bool v) {
         fprintf(stderr, "panic: division by zero at %s:%d\n", file, line);
         exit(1);
     }
+#else
+    (void)file;
+    (void)line;
 #endif
     return a / b;
 }
@@ -3884,6 +3945,8 @@ CHANT_UNUSED static inline double chant_mod_guard(double a, double b, const char
     }
     return (double)(li % ri);
 #else
+    (void)file;
+    (void)line;
     return (double)((long long)a % (long long)b);
 #endif
 }
@@ -3907,57 +3970,33 @@ CHANT_UNUSED static inline double chant_wrapping_mul(double a, double b) {
 }
 CHANT_UNUSED static inline double chant_checked_add(double a, double b) {
 #if !defined(CHANT_FAST_MATH) || defined(CHANT_CHECKED_MATH)
-#if defined(__GNUC__) || defined(__clang__)
     long long r = 0;
-    if (CHANT_UNLIKELY(__builtin_add_overflow((long long)(a), (long long)(b), &r))) {
+    if (CHANT_UNLIKELY(CHANT_ADD_OVERFLOW((long long)(a), (long long)(b), &r))) {
         chant_stop("Integer overflow in checked_add");
     }
     return (double)r;
-#else
-    long long x = (long long)(a), y = (long long)(b);
-    if (CHANT_UNLIKELY((y > 0 && x > INT64_MAX - y) || (y < 0 && x < INT64_MIN - y))) {
-        chant_stop("Integer overflow in checked_add");
-    }
-    return (double)(x + y);
-#endif
 #else
     return (double)((long long)(a) + (long long)(b));
 #endif
 }
 CHANT_UNUSED static inline double chant_checked_sub(double a, double b) {
 #if !defined(CHANT_FAST_MATH) || defined(CHANT_CHECKED_MATH)
-#if defined(__GNUC__) || defined(__clang__)
     long long r = 0;
-    if (CHANT_UNLIKELY(__builtin_sub_overflow((long long)(a), (long long)(b), &r))) {
+    if (CHANT_UNLIKELY(CHANT_SUB_OVERFLOW((long long)(a), (long long)(b), &r))) {
         chant_stop("Integer overflow in checked_sub");
     }
     return (double)r;
-#else
-    long long x = (long long)(a), y = (long long)(b);
-    if (CHANT_UNLIKELY((y < 0 && x > INT64_MAX + y) || (y > 0 && x < INT64_MIN + y))) {
-        chant_stop("Integer overflow in checked_sub");
-    }
-    return (double)(x - y);
-#endif
 #else
     return (double)((long long)(a) - (long long)(b));
 #endif
 }
 CHANT_UNUSED static inline double chant_checked_mul(double a, double b) {
 #if !defined(CHANT_FAST_MATH) || defined(CHANT_CHECKED_MATH)
-#if defined(__GNUC__) || defined(__clang__)
     long long r = 0;
-    if (CHANT_UNLIKELY(__builtin_mul_overflow((long long)(a), (long long)(b), &r))) {
+    if (CHANT_UNLIKELY(CHANT_MUL_OVERFLOW((long long)(a), (long long)(b), &r))) {
         chant_stop("Integer overflow in checked_mul");
     }
     return (double)r;
-#else
-    long long x = (long long)(a), y = (long long)(b);
-    if (CHANT_UNLIKELY(x != 0 && y != 0 && (x > INT64_MAX / y || x < INT64_MIN / y))) {
-        chant_stop("Integer overflow in checked_mul");
-    }
-    return (double)(x * y);
-#endif
 #else
     return (double)((long long)(a) * (long long)(b));
 #endif
@@ -9150,6 +9189,35 @@ show "[res]"
         ] {
             assert!(c_code.contains(pat), "missing golden C pattern `{pat}` in:\n{c_code}");
         }
+    }
+
+    #[test]
+    fn emit_c_with_options_includes_line_directives_and_comments() {
+        let src = r#"enum Kind:
+    A
+    B
+
+task step(n: NUMBER, acc: NUMBER, _u: ()) -> NUMBER:
+    if [n] <= 0:
+        return [acc]
+    return call step([n] - 1, [acc] + [n], ())
+
+mut k: NUMBER = 3
+r: NUMBER = call step([k], 0, ())
+show "[r]"
+"#;
+        let checked = compile_frontend(src).expect("frontend");
+        let opts = super::EmitCOptions {
+            emit_line_directives: true,
+            source_filename: Some("dir\\my\"file.chs".to_string()),
+            readable_comments: true,
+            task_lines: std::collections::HashMap::new(),
+        };
+        let c_code = super::emit_c_with_options(&checked, &opts);
+        assert!(c_code.contains("#line 5 \"dir\\\\my\\\"file.chs\""), "{c_code}");
+        assert!(c_code.contains("#line 1 \"dir\\\\my\\\"file.chs\""), "{c_code}");
+        assert!(c_code.contains("/* ZST () parameters eliminated */"), "{c_code}");
+        assert!(c_code.contains("/* tail-call loop */"), "{c_code}");
     }
 }
 
