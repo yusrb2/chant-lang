@@ -2492,6 +2492,61 @@ fn find_shared_globals(ir: &IrProgram, include_tests: bool) -> Vec<(String, Type
             task_refs.extend(refs);
         }
     }
+    // Transitively include global constants referenced by shared globals' initializers.
+    let mut temp_vars: HashMap<u32, HashSet<String>> = HashMap::new();
+    for instr in &ir.main {
+        if let IrInstr::AssignTemp { dst, op, .. } = instr {
+            let mut vs = HashSet::new();
+            match op {
+                IrOp::Value(v)
+                | IrOp::Unary { val: v, .. }
+                | IrOp::IsEmpty { val: v, .. }
+                | IrOp::IsNotEmpty { val: v, .. }
+                | IrOp::CountOf { val: v, .. }
+                | IrOp::Exists(v)
+                | IrOp::NotExists(v)
+                | IrOp::FilesIn(v)
+                | IrOp::ResultOk { val: v, .. }
+                | IrOp::ResultErr { val: v, .. }
+                | IrOp::ResultIsOk(v)
+                | IrOp::ResultUnwrap(v)
+                | IrOp::ResultUnwrapErr(v)
+                | IrOp::EnumDebug { val: v, .. } => collect_vars_in_val(v, &mut vs),
+                IrOp::Binary { lhs, rhs, .. }
+                | IrOp::Split { text: lhs, sep: rhs }
+                | IrOp::Join { list: lhs, sep: rhs } => {
+                    collect_vars_in_val(lhs, &mut vs);
+                    collect_vars_in_val(rhs, &mut vs);
+                }
+                _ => {}
+            }
+            temp_vars.insert(*dst, vs);
+        }
+    }
+    for instr in ir.main.iter().rev() {
+        if let IrInstr::DeclVar {
+            name,
+            mutable: false,
+            val,
+            ..
+        } = instr
+        {
+            if task_refs.contains(name) {
+                match val {
+                    IrValue::Var(v) => {
+                        task_refs.insert(v.clone());
+                    }
+                    IrValue::Temp(tid) => {
+                        if let Some(vs) = temp_vars.get(tid) {
+                            task_refs.extend(vs.iter().cloned());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
     let mut globals = Vec::new();
     let mut seen = HashSet::new();
     for instr in &ir.main {
@@ -5115,7 +5170,7 @@ CHANT_UNUSED static int chant_slice_to_number(ChantSlice s, double * restrict ou
 
         if self.usage.uses_exec_list {
             self.out.push_str(
-                r#"static int chant_exec_list(ChantTextList l) {
+                r#"static inline int chant_exec_list(ChantTextList l) {
     if (!l || l->len == 0) return 0;
     if (l->len <= 64) {
         char *stack_argv[65];

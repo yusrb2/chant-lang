@@ -510,13 +510,14 @@ pub fn lower_to_ir(checked: &CheckedProgram<'_>) -> IrProgram {
                 let mut task_body = Vec::with_capacity(body.len() * 2);
                 lowerer.lower_block(body, &mut task_body);
                 lowerer.scopes = saved_scopes;
+                let resolved_ret = return_ty.map(|rt| lowerer.resolve_type_spec(rt));
                 lowerer.active_type_params.clear();
                 tasks.push(IrTask {
                     name: mangled,
                     attrs: *attrs,
                     is_pure,
                     params: ir_params,
-                    return_ty: return_ty.map(|rt| lowerer.resolve_type_spec(rt)),
+                    return_ty: resolved_ret,
                     body: task_body,
                 });
                 break;

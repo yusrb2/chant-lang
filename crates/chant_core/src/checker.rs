@@ -756,7 +756,9 @@ impl<'src> Checker<'src> {
     }
 
     fn mark_sym_read(&mut self, sym_idx: usize) {
-        self.sym_reads[sym_idx] += 1;
+        if let Some(r) = self.sym_reads.get_mut(sym_idx) {
+            *r += 1;
+        }
         if let Some(slot) = self.last_unread_write.get_mut(sym_idx) {
             *slot = None;
         }
@@ -1366,7 +1368,9 @@ impl<'src> Checker<'src> {
                     ));
                     return;
                 }
-                self.sym_writes[sym_idx] += 1;
+                if let Some(w) = self.sym_writes.get_mut(sym_idx) {
+                    *w += 1;
+                }
                 if matches!(op, AssignOp::Inc | AssignOp::AddAssign) {
                     self.check_definite_init(sym_idx, name_span);
                     self.mark_sym_read(sym_idx);
@@ -1564,7 +1568,7 @@ impl<'src> Checker<'src> {
                             self.sym_init[idx] = before_init[idx].join(self.sym_init[idx]);
                         }
                     } else {
-                        self.sym_init.truncate(before_init.len());
+                        self.sym_init[..before_init.len()].copy_from_slice(&before_init);
                     }
                 } else {
                     let next_depth = depth + 1;
@@ -1576,8 +1580,7 @@ impl<'src> Checker<'src> {
                     let then_diverges = block_diverges(&self.program, &then_body, &self.enums);
                     let then_init = self.sym_init[..before_init.len()].to_vec();
 
-                    self.sym_init.truncate(before_init.len());
-                    self.sym_init.copy_from_slice(&before_init);
+                    self.sym_init[..before_init.len()].copy_from_slice(&before_init);
 
                     let (else_diverges, else_init) = if let Some(else_stmts) = else_body {
                         self.push_scope();
@@ -1590,7 +1593,6 @@ impl<'src> Checker<'src> {
                         (false, before_init.clone())
                     };
 
-                    self.sym_init.truncate(before_init.len());
                     for idx in 0..before_init.len() {
                         self.sym_init[idx] = match (then_diverges, else_diverges) {
                             (true, true) => InitState::Init,
@@ -2372,8 +2374,7 @@ impl<'src> Checker<'src> {
                                     ));
                                 }
                             }
-                            self.sym_init.truncate(before_init.len());
-                            self.sym_init.copy_from_slice(&before_init);
+                            self.sym_init[..before_init.len()].copy_from_slice(&before_init);
                             self.clear_unread_writes();
                             self.push_scope();
                             self.check_block(&arm.body, next_depth);
@@ -2383,7 +2384,6 @@ impl<'src> Checker<'src> {
                             }
                         }
 
-                        self.sym_init.truncate(before_init.len());
                         let is_exhaustive = seen_wildcard || seen.iter().all(|&s| s);
                         if !is_exhaustive {
                             arm_inits.push(before_init.clone());
@@ -2897,7 +2897,9 @@ impl<'src> Checker<'src> {
                     ));
                     return;
                 }
-                self.sym_writes[sym_idx] += 1;
+                if let Some(w) = self.sym_writes.get_mut(sym_idx) {
+                    *w += 1;
+                }
                 let expected_val_ty = match self.symbols[sym_idx].ty {
                     Type::MapText => Type::Text,
                     Type::MapNumber => Type::Number,
@@ -2965,7 +2967,9 @@ impl<'src> Checker<'src> {
                     ));
                     return;
                 }
-                self.sym_writes[sym_idx] += 1;
+                if let Some(w) = self.sym_writes.get_mut(sym_idx) {
+                    *w += 1;
+                }
                 if !matches!(self.symbols[sym_idx].ty, Type::MapText | Type::MapNumber) {
                     let other = self.symbols[sym_idx].ty;
                     self.diags.push(Diagnostic::error(

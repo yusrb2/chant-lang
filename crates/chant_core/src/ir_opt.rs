@@ -276,6 +276,9 @@ pub fn reachable_task_names(ir: &IrProgram, include_tests: bool) -> HashSet<Stri
         for test in &ir.tests {
             scan_block(&test.body, &mut worklist);
         }
+        for bench in &ir.benches {
+            scan_block(&bench.body, &mut worklist);
+        }
     }
     while let Some(name) = worklist.pop() {
         if !visited.insert(name.clone()) {
