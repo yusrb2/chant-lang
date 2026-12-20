@@ -1865,4 +1865,82 @@ if [r].is_ok():
         let errs = compile_frontend(bad_defer_ret).expect_err("return in defer should fail");
         assert!(errs.iter().any(|d| d.code == "E019"));
     }
+
+    #[test]
+    fn phase3_sys_scripting_builtins_and_purity_checks() {
+        let valid = r#"
+task parse_info(p: TEXT) -> TEXT:
+    ext: [p] |> path_ext
+    stem: [p] |> path_stem
+    caps: call regex_captures([stem], "([a-z]+)_([0-9]+)")
+    cleaned: call regex_replace_all([ext], "[0-9]+", "X")
+    if (count of [caps]) >= 3:
+        return "[caps.1]:[cleaned]"
+    return [cleaned]
+
+piped_info: "/tmp/file_42.v1" |> parse_info
+r_cmd: call cmd_run(["echo", "hi"], "", 1000)
+ec: call cmd_last_exit()
+es: call cmd_last_stderr()
+w: call which("sh")
+j: call path_join("/tmp", "a/b.txt")
+par: call path_parent([j])
+fnm: call path_filename([j])
+d_mk: call fs_mkdir_all("/tmp/chant_test_dir")
+d_is: call fs_is_dir("/tmp/chant_test_dir")
+f_is: call fs_is_file("/tmp/chant_test_dir")
+st: call fs_stat("/tmp/chant_test_dir")
+sz: call fs_size("/tmp/chant_test_dir")
+mt: call fs_mtime("/tmp/chant_test_dir")
+gl: call fs_glob("/tmp/*.txt")
+rn: call fs_rename("/tmp/a", "/tmp/b")
+rm: call fs_remove("/tmp/b")
+rma: call fs_remove_all("/tmp/chant_test_dir")
+ev: call env_get("PATH")
+es_res: call env_set("CHANT_TEST_VAR", "1")
+call signal_trap()
+if call signal_interrupted():
+    call on_signal_check()
+each line in stdin:
+    show "[line]"
+r_line: call read_stdin_line()
+"#;
+        let checked = compile_frontend(valid).expect("valid phase 3 script should compile");
+        let ir = ir::lower_to_ir(&checked);
+        assert!(
+            ir.main.iter().any(|i| matches!(i, ir::IrInstr::EachStdinLine { .. })),
+            "expected IrInstr::EachStdinLine in IR"
+        );
+
+        // 1. Invalid literal regex in regex_captures triggers E012
+        let bad_re = r#"c: call regex_captures("abc", "[unclosed")"#;
+        let errs = compile_frontend(bad_re).expect_err("invalid regex must fail");
+        assert!(errs.iter().any(|d| d.code == "E012"), "got: {errs:?}");
+
+        let bad_re_rep = r#"c: call regex_replace_all("abc", "(unclosed", "x")"#;
+        let errs = compile_frontend(bad_re_rep).expect_err("invalid regex_replace_all must fail");
+        assert!(errs.iter().any(|d| d.code == "E012"), "got: {errs:?}");
+
+        // 2. Impure fs_is_file inside pure pipe task fails E014
+        let bad_pure_fs = r#"
+task check_f(p: TEXT) -> TEXT:
+    if call fs_is_file([p]):
+        return "yes"
+    return "no"
+res: "/tmp/x" |> check_f
+"#;
+        let errs = compile_frontend(bad_pure_fs).expect_err("impure fs in pure pipe must fail");
+        assert!(errs.iter().any(|d| d.code == "E014"), "got: {errs:?}");
+
+        // 3. each line in stdin: inside pure pipe task fails E014
+        let bad_pure_stdin = r#"
+task read_all(s: TEXT) -> TEXT:
+    each line in stdin:
+        _x: [line]
+    return [s]
+res: "a" |> read_all
+"#;
+        let errs = compile_frontend(bad_pure_stdin).expect_err("stdin in pure pipe must fail");
+        assert!(errs.iter().any(|d| d.code == "E014"), "got: {errs:?}");
+    }
 }

@@ -232,6 +232,11 @@ pub enum IrInstr {
         guard: IrGuard,
         body: Vec<IrInstr>,
     },
+    EachStdinLine {
+        label: Option<String>,
+        item: String,
+        body: Vec<IrInstr>,
+    },
     Repeat {
         label: Option<String>,
         kind: IrRepeatKind,
@@ -1268,6 +1273,26 @@ impl<'a, 'src> Lowerer<'a, 'src> {
                     item: item.to_string(),
                     path: path_val,
                     guard: ir_guard,
+                    body: ir_body,
+                });
+            }
+
+            StmtKind::EachStdinLine {
+                label,
+                item,
+                body,
+                ..
+            } => {
+                self.push_scope();
+                self.register_var(item, Type::Text);
+                self.loop_depth += 1;
+                let mut ir_body = Vec::with_capacity(body.len());
+                self.lower_block(&body, &mut ir_body);
+                self.loop_depth -= 1;
+                self.pop_scope();
+                out.push(IrInstr::EachStdinLine {
+                    label: label.map(|s| s.to_string()),
+                    item: item.to_string(),
                     body: ir_body,
                 });
             }
@@ -2841,6 +2866,17 @@ fn format_instr(instr: &IrInstr, level: usize, out: &mut String) {
             }
             let _ = write!(out, "each {item}: TEXT in file {path}");
             format_guard(guard, level, out);
+            format_block(body, level + 1, out);
+        }
+        IrInstr::EachStdinLine {
+            label,
+            item,
+            body,
+        } => {
+            if let Some(l) = label {
+                let _ = write!(out, "{l}: ");
+            }
+            let _ = writeln!(out, "each {item}: TEXT in stdin:");
             format_block(body, level + 1, out);
         }
         IrInstr::Repeat { label, kind, body } => {

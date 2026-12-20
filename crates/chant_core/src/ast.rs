@@ -794,6 +794,12 @@ pub enum StmtKind<'src> {
         guard: Option<Guard>,
         body: Vec<StmtId>,
     },
+    EachStdinLine {
+        label: Option<&'src str>,
+        item: &'src str,
+        item_span: Span,
+        body: Vec<StmtId>,
+    },
     Repeat {
         label: Option<&'src str>,
         kind: RepeatKind,

@@ -2184,6 +2184,33 @@ impl<'src> Checker<'src> {
                 self.pop_scope();
             }
 
+            StmtKind::EachStdinLine {
+                label,
+                item,
+                item_span,
+                body,
+            } => {
+                self.clear_unread_writes();
+                let next_depth = depth + 1;
+                self.check_depth(next_depth, stmt.span, "Loop");
+
+                self.push_scope();
+                self.declare(Symbol {
+                    name: item,
+                    ty: Type::Text,
+                    mutable: false,
+                    tainted: true,
+                    scope: self.current_scope_label.clone(),
+                    span: item_span,
+                });
+                self.loop_depth += 1;
+                self.loop_labels.push(label);
+                self.check_block(&body, next_depth);
+                self.loop_labels.pop();
+                self.loop_depth -= 1;
+                self.pop_scope();
+            }
+
             StmtKind::Run {
                 command,
                 target,
@@ -4840,6 +4867,234 @@ impl<'src> Checker<'src> {
         eval
     }
 
+    fn check_builtin_sys_call(
+        &mut self,
+        name: &'src str,
+        name_span: Span,
+        arg_evals: &[(ExprId, ExprEval)],
+        any_tainted: bool,
+    ) -> Option<ExprEval> {
+        use crate::ast::{ElemType, ScalarType};
+        let res_text = Type::Result {
+            ok: ScalarType::Text,
+            err: ScalarType::Text,
+        };
+        let res_num = Type::Result {
+            ok: ScalarType::Number,
+            err: ScalarType::Text,
+        };
+        let res_unit = Type::Result {
+            ok: ScalarType::Unit,
+            err: ScalarType::Text,
+        };
+        let check_arg_ty = |this: &mut Self, idx: usize, expected: Type| {
+            if let Some((eid, ev)) = arg_evals.get(idx) {
+                if let Some(got) = ev.ty {
+                    let ok = got == expected
+                        || (expected == Type::Text && got == Type::Slice);
+                    if !ok {
+                        let exp_s = this.fmt_ty(expected);
+                        let got_s = this.fmt_ty(got);
+                        this.diags.push(Diagnostic::error(
+                            "E001",
+                            "Strict Type Lock Violation",
+                            format!("`{name}` argument #{} expects {exp_s}, found {got_s}.", idx + 1),
+                            format!("Pass a {exp_s} value."),
+                            this.program.expr(*eid).span,
+                        ));
+                    }
+                }
+            }
+        };
+        let check_argc = |this: &mut Self, expected: usize| -> bool {
+            if arg_evals.len() != expected {
+                this.diags.push(Diagnostic::error(
+                    "E001",
+                    "Wrong Argument Count",
+                    format!("`{name}` expects {expected} argument(s), got {}.", arg_evals.len()),
+                    format!("Call `{name}` with {expected} argument(s)."),
+                    name_span,
+                ));
+                false
+            } else {
+                true
+            }
+        };
+
+        let ret_ty = match name {
+            "cmd_run" => {
+                if check_argc(self, 3) {
+                    check_arg_ty(self, 0, Type::List(Some(ElemType::Text)));
+                    check_arg_ty(self, 1, Type::Text);
+                    check_arg_ty(self, 2, Type::Number);
+                }
+                res_text
+            }
+            "cmd_last_exit" => {
+                check_argc(self, 0);
+                Type::Number
+            }
+            "cmd_last_stderr" => {
+                check_argc(self, 0);
+                Type::Text
+            }
+            "cmd_stream" => {
+                if check_argc(self, 2) {
+                    check_arg_ty(self, 0, Type::List(Some(ElemType::Text)));
+                    check_arg_ty(self, 1, Type::Text);
+                }
+                res_num
+            }
+            "which" => {
+                if check_argc(self, 1) {
+                    check_arg_ty(self, 0, Type::Text);
+                }
+                res_text
+            }
+            "path_join" => {
+                if check_argc(self, 2) {
+                    check_arg_ty(self, 0, Type::Text);
+                    check_arg_ty(self, 1, Type::Text);
+                }
+                Type::Text
+            }
+            "path_parent" | "path_filename" | "path_stem" | "path_ext" => {
+                if check_argc(self, 1) {
+                    check_arg_ty(self, 0, Type::Text);
+                }
+                Type::Text
+            }
+            "fs_mkdir_all" | "fs_remove" | "fs_remove_all" => {
+                if check_argc(self, 1) {
+                    check_arg_ty(self, 0, Type::Text);
+                }
+                res_unit
+            }
+            "fs_rename" => {
+                if check_argc(self, 2) {
+                    check_arg_ty(self, 0, Type::Text);
+                    check_arg_ty(self, 1, Type::Text);
+                }
+                res_unit
+            }
+            "fs_stat" => {
+                if check_argc(self, 1) {
+                    check_arg_ty(self, 0, Type::Text);
+                }
+                res_text
+            }
+            "fs_size" | "fs_mtime" => {
+                if check_argc(self, 1) {
+                    check_arg_ty(self, 0, Type::Text);
+                }
+                res_num
+            }
+            "fs_is_dir" | "fs_is_file" => {
+                if check_argc(self, 1) {
+                    check_arg_ty(self, 0, Type::Text);
+                }
+                Type::Flag
+            }
+            "fs_glob" => {
+                if check_argc(self, 1) {
+                    check_arg_ty(self, 0, Type::Text);
+                }
+                Type::List(Some(ElemType::Text))
+            }
+            "regex_captures" => {
+                if check_argc(self, 2) {
+                    check_arg_ty(self, 0, Type::Text);
+                    check_arg_ty(self, 1, Type::Text);
+                    if let ExprKind::Str { parts, .. } = &self.program.expr(arg_evals[1].0).kind {
+                        if parts.iter().all(|p| matches!(p, InterpPart::Lit(_))) {
+                            let pat: String = parts
+                                .iter()
+                                .filter_map(|p| match p {
+                                    InterpPart::Lit(s) => Some(*s),
+                                    _ => None,
+                                })
+                                .collect();
+                            if let Err(reason) = validate_posix_ere(&pat) {
+                                self.diags.push(Diagnostic::error(
+                                    "E012",
+                                    "Invalid Regex Pattern",
+                                    format!("Regex `{pat}` is not valid POSIX ERE: {reason}."),
+                                    "Fix the POSIX Extended Regular Expression syntax.",
+                                    self.program.expr(arg_evals[1].0).span,
+                                ));
+                            }
+                        }
+                    }
+                }
+                Type::List(Some(ElemType::Text))
+            }
+            "regex_replace" | "regex_replace_all" => {
+                if check_argc(self, 3) {
+                    check_arg_ty(self, 0, Type::Text);
+                    check_arg_ty(self, 1, Type::Text);
+                    check_arg_ty(self, 2, Type::Text);
+                    if let ExprKind::Str { parts, .. } = &self.program.expr(arg_evals[1].0).kind {
+                        if parts.iter().all(|p| matches!(p, InterpPart::Lit(_))) {
+                            let pat: String = parts
+                                .iter()
+                                .filter_map(|p| match p {
+                                    InterpPart::Lit(s) => Some(*s),
+                                    _ => None,
+                                })
+                                .collect();
+                            if let Err(reason) = validate_posix_ere(&pat) {
+                                self.diags.push(Diagnostic::error(
+                                    "E012",
+                                    "Invalid Regex Pattern",
+                                    format!("Regex `{pat}` is not valid POSIX ERE: {reason}."),
+                                    "Fix the POSIX Extended Regular Expression syntax.",
+                                    self.program.expr(arg_evals[1].0).span,
+                                ));
+                            }
+                        }
+                    }
+                }
+                Type::Text
+            }
+            "env_get" => {
+                if check_argc(self, 1) {
+                    check_arg_ty(self, 0, Type::Text);
+                }
+                res_text
+            }
+            "env_set" => {
+                if check_argc(self, 2) {
+                    check_arg_ty(self, 0, Type::Text);
+                    check_arg_ty(self, 1, Type::Text);
+                }
+                res_unit
+            }
+            "read_stdin_line" => {
+                check_argc(self, 0);
+                res_text
+            }
+            "signal_trap" | "on_signal_check" => {
+                check_argc(self, 0);
+                Type::Unit
+            }
+            "signal_interrupted" => {
+                check_argc(self, 0);
+                Type::Flag
+            }
+            _ => return None,
+        };
+
+        let tainted = any_tainted
+            || matches!(
+                name,
+                "cmd_run" | "cmd_last_stderr" | "env_get" | "read_stdin_line" | "fs_glob"
+            );
+        Some(ExprEval {
+            ty: Some(ret_ty),
+            tainted,
+        })
+    }
+
     fn check_task_call(
         &mut self,
         name: &'src str,
@@ -5166,6 +5421,10 @@ impl<'src> Checker<'src> {
                 ty: Some(Type::Number),
                 tainted: any_tainted,
             };
+        }
+
+        if let Some(ev) = self.check_builtin_sys_call(name, name_span, &arg_evals, any_tainted) {
+            return ev;
         }
 
         let Some(sig_idx) = self.tasks.iter().position(|t| t.name == name) else {
@@ -5665,6 +5924,7 @@ fn block_has_daemon_pacing_or_exit<'src>(program: &Program<'src>, stmts: &[StmtI
             }
             StmtKind::Each { body, .. }
             | StmtKind::EachFileLine { body, .. }
+            | StmtKind::EachStdinLine { body, .. }
             | StmtKind::Repeat { body, .. } => {
                 if block_has_daemon_pacing_or_exit(program, body) {
                     return true;
@@ -5723,6 +5983,14 @@ pub fn task_body_is_pure<'src>(
             | "checked_add"
             | "checked_sub"
             | "checked_mul"
+            | "path_join"
+            | "path_parent"
+            | "path_filename"
+            | "path_stem"
+            | "path_ext"
+            | "regex_captures"
+            | "regex_replace"
+            | "regex_replace_all"
     ) {
         return true;
     }

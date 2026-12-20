@@ -81,6 +81,14 @@ struct UsageFlags {
     uses_files_in: bool,
     uses_regex: bool,
     uses_regex_dyn: bool,
+    uses_cmd: bool,
+    uses_path: bool,
+    uses_fs: bool,
+    uses_glob: bool,
+    uses_regex_ext: bool,
+    uses_signal: bool,
+    uses_stdin_line: bool,
+    uses_env_fn: bool,
     uses_slice: bool,
     uses_perm_dup: bool,
     uses_perm_intern: bool,
@@ -107,6 +115,12 @@ impl UsageFlags {
             || self.uses_timestamp
             || self.uses_files_in
             || self.uses_regex
+            || self.uses_cmd
+            || self.uses_fs
+            || self.uses_glob
+            || self.uses_regex_ext
+            || self.uses_signal
+            || self.uses_stdin_line
     }
 
     fn needs_list_alloc(&self) -> bool {
@@ -166,6 +180,14 @@ impl UsageFlags {
             || self.uses_slice
             || self.uses_perm_dup
             || self.uses_perm_intern
+            || self.uses_cmd
+            || self.uses_path
+            || self.uses_fs
+            || self.uses_glob
+            || self.uses_regex_ext
+            || self.uses_env
+            || self.uses_env_fn
+            || self.uses_stdin_line
             || self.needs_strndup()
             || self.needs_strdup()
     }
@@ -182,6 +204,14 @@ impl UsageFlags {
             || self.uses_each_file_line
             || self.uses_perm_dup
             || self.uses_perm_intern
+            || self.uses_cmd
+            || self.uses_path
+            || self.uses_fs
+            || self.uses_glob
+            || self.uses_regex_ext
+            || self.uses_env
+            || self.uses_env_fn
+            || self.uses_stdin_line
     }
 
     fn needs_strndup(&self) -> bool {
@@ -198,6 +228,12 @@ impl UsageFlags {
             || self.uses_each_file_line
             || self.uses_perm_dup
             || self.uses_perm_intern
+            || self.uses_cmd
+            || self.uses_path
+            || self.uses_fs
+            || self.uses_glob
+            || self.uses_regex_ext
+            || self.uses_stdin_line
     }
 }
 
@@ -422,6 +458,9 @@ fn collect_temp_uses_block(
                 collect_temp_uses_guard(guard, counts, exec_only);
                 collect_temp_uses_block(body, counts, exec_only);
             }
+            IrInstr::EachStdinLine { body, .. } => {
+                collect_temp_uses_block(body, counts, exec_only);
+            }
             IrInstr::Repeat { kind, body, .. } => {
                 if let IrRepeatKind::Times(c) = kind {
                     collect_temp_uses_val(c, counts, exec_only, false);
@@ -594,6 +633,7 @@ fn find_inline_exec_lists_blocks<'a>(
                 }
                 IrInstr::Each { body, .. }
                 | IrInstr::EachFileLine { body, .. }
+                | IrInstr::EachStdinLine { body, .. }
                 | IrInstr::Repeat { body, .. } => {
                     scan_make_lists(body, out);
                 }
@@ -711,6 +751,7 @@ fn find_inline_show_interps(ir: &IrProgram) -> HashSet<u32> {
                 }
                 IrInstr::Each { body, .. }
                 | IrInstr::EachFileLine { body, .. }
+                | IrInstr::EachStdinLine { body, .. }
                 | IrInstr::Repeat { body, .. } => {
                     scan(body, show_uses, interp_temps);
                 }
@@ -901,6 +942,7 @@ fn find_stack_interp_temps(
                 }
                 IrInstr::Each { body, .. }
                 | IrInstr::EachFileLine { body, .. }
+                | IrInstr::EachStdinLine { body, .. }
                 | IrInstr::EachMap { body, .. }
                 | IrInstr::EachSlice { body, .. }
                 | IrInstr::Repeat { body, .. }
@@ -1036,6 +1078,9 @@ fn collect_regex_in_block(
             }
             IrInstr::EachFileLine { guard, body, .. } => {
                 visit_guard(guard, patterns, indices);
+                collect_regex_in_block(body, patterns, indices);
+            }
+            IrInstr::EachStdinLine { body, .. } => {
                 collect_regex_in_block(body, patterns, indices);
             }
             IrInstr::Ask { guard, .. }
@@ -1232,6 +1277,116 @@ fn analyze_block_usage(
                             u.uses_int_math = true;
                             u.uses_stop = true;
                         }
+                        if matches!(
+                            name.as_str(),
+                            "cmd_run" | "cmd_stream" | "cmd_last_exit" | "cmd_last_stderr" | "which"
+                        ) {
+                            u.uses_cmd = true;
+                            mark_list_type(
+                                Type::Result {
+                                    ok: chant_core::ast::ScalarType::Text,
+                                    err: chant_core::ast::ScalarType::Text,
+                                },
+                                u,
+                            );
+                            mark_list_type(
+                                Type::Result {
+                                    ok: chant_core::ast::ScalarType::Number,
+                                    err: chant_core::ast::ScalarType::Text,
+                                },
+                                u,
+                            );
+                        }
+                        if matches!(
+                            name.as_str(),
+                            "path_join"
+                                | "path_parent"
+                                | "path_filename"
+                                | "path_stem"
+                                | "path_ext"
+                        ) {
+                            u.uses_path = true;
+                        }
+                        if matches!(
+                            name.as_str(),
+                            "fs_mkdir_all"
+                                | "fs_remove"
+                                | "fs_remove_all"
+                                | "fs_rename"
+                                | "fs_stat"
+                                | "fs_size"
+                                | "fs_mtime"
+                                | "fs_is_dir"
+                                | "fs_is_file"
+                        ) {
+                            u.uses_fs = true;
+                            mark_list_type(
+                                Type::Result {
+                                    ok: chant_core::ast::ScalarType::Unit,
+                                    err: chant_core::ast::ScalarType::Text,
+                                },
+                                u,
+                            );
+                            mark_list_type(
+                                Type::Result {
+                                    ok: chant_core::ast::ScalarType::Text,
+                                    err: chant_core::ast::ScalarType::Text,
+                                },
+                                u,
+                            );
+                            mark_list_type(
+                                Type::Result {
+                                    ok: chant_core::ast::ScalarType::Number,
+                                    err: chant_core::ast::ScalarType::Text,
+                                },
+                                u,
+                            );
+                        }
+                        if name == "fs_glob" {
+                            u.uses_glob = true;
+                            u.uses_text_list = true;
+                        }
+                        if matches!(
+                            name.as_str(),
+                            "regex_captures" | "regex_replace" | "regex_replace_all"
+                        ) {
+                            u.uses_regex_ext = true;
+                            u.uses_regex = true;
+                            u.uses_text_list = true;
+                        }
+                        if matches!(name.as_str(), "env_get" | "env_set") {
+                            u.uses_env_fn = true;
+                            mark_list_type(
+                                Type::Result {
+                                    ok: chant_core::ast::ScalarType::Text,
+                                    err: chant_core::ast::ScalarType::Text,
+                                },
+                                u,
+                            );
+                            mark_list_type(
+                                Type::Result {
+                                    ok: chant_core::ast::ScalarType::Unit,
+                                    err: chant_core::ast::ScalarType::Text,
+                                },
+                                u,
+                            );
+                        }
+                        if name == "read_stdin_line" {
+                            u.uses_stdin_line = true;
+                            mark_list_type(
+                                Type::Result {
+                                    ok: chant_core::ast::ScalarType::Text,
+                                    err: chant_core::ast::ScalarType::Text,
+                                },
+                                u,
+                            );
+                        }
+                        if matches!(
+                            name.as_str(),
+                            "signal_trap" | "signal_interrupted" | "on_signal_check"
+                        ) {
+                            u.uses_signal = true;
+                        }
                         for a in args {
                             check_ir_val_args(a, u);
                         }
@@ -1397,6 +1552,18 @@ fn analyze_block_usage(
                     loop_depth,
                     u,
                 );
+                analyze_block_usage(
+                    body,
+                    inline_exec_lists,
+                    inline_show_interp,
+                    stack_interp_temps,
+                    loop_depth + 1,
+                    u,
+                );
+            }
+            IrInstr::EachStdinLine { body, .. } => {
+                u.uses_stdin_line = true;
+                u.uses_slice = true;
                 analyze_block_usage(
                     body,
                     inline_exec_lists,
@@ -1829,6 +1996,21 @@ fn analyze_block_usage(
                 if name == "arena_trim" {
                     u.uses_arena_trim = true;
                 }
+                if matches!(name.as_str(), "signal_trap" | "on_signal_check") {
+                    u.uses_signal = true;
+                }
+                if matches!(
+                    name.as_str(),
+                    "fs_mkdir_all" | "fs_remove" | "fs_remove_all" | "fs_rename"
+                ) {
+                    u.uses_fs = true;
+                }
+                if name == "env_set" {
+                    u.uses_env_fn = true;
+                }
+                if matches!(name.as_str(), "cmd_run" | "cmd_stream") {
+                    u.uses_cmd = true;
+                }
                 for a in args {
                     check_ir_val_args(a, u);
                 }
@@ -1983,6 +2165,7 @@ fn block_allocates_in_arena(
             }
             IrInstr::Each { body, .. }
             | IrInstr::EachFileLine { body, .. }
+            | IrInstr::EachStdinLine { body, .. }
             | IrInstr::EachMap { body, .. }
             | IrInstr::Repeat { body, .. } => {
                 if block_allocates_in_arena(
@@ -2183,6 +2366,7 @@ fn mutates_enclosing_loop_state(
             }
             IrInstr::Each { body, .. }
             | IrInstr::EachFileLine { body, .. }
+            | IrInstr::EachStdinLine { body, .. }
             | IrInstr::EachMap { body, .. }
             | IrInstr::Repeat { body, .. } => {
                 if mutates_enclosing_loop_state(body, cur_loop_depth, declared_vars) {
@@ -2352,6 +2536,9 @@ fn collect_vars_in_block(instrs: &[IrInstr], out: &mut HashSet<String>) {
             }
             IrInstr::EachFileLine { path, body, .. } => {
                 collect_vars_in_val(path, out);
+                collect_vars_in_block(body, out);
+            }
+            IrInstr::EachStdinLine { body, .. } => {
                 collect_vars_in_block(body, out);
             }
             IrInstr::Repeat { kind, body, .. } => {
@@ -3230,6 +3417,7 @@ fn emit_c_internal(ir: &IrProgram, test_mode: bool, bench_mode: bool, opts: &Emi
         emitter.out.push('\n');
     }
     emitter.emit_result_typedefs();
+    emitter.emit_sys_helpers();
 
     for (g_name, g_ty) in &shared_globals {
         let c_name = format!("v_{g_name}");
@@ -3449,6 +3637,859 @@ impl CEmitter {
             );
         }
         self.out.push('\n');
+    }
+
+    fn emit_sys_helpers(&mut self) {
+        if self.usage.uses_cmd {
+            self.out.push_str(
+                r#"static int chant_last_cmd_exit = 0;
+static char *chant_last_cmd_stderr = NULL;
+static int chant_cmd_atexit_reg = 0;
+
+static void chant_cmd_cleanup(void) {
+    if (chant_last_cmd_stderr) {
+        free(chant_last_cmd_stderr);
+        chant_last_cmd_stderr = NULL;
+    }
+}
+
+static void chant_cmd_set_stderr(const char *s, size_t len) {
+    if (!chant_cmd_atexit_reg) {
+        atexit(chant_cmd_cleanup);
+        chant_cmd_atexit_reg = 1;
+    }
+    free(chant_last_cmd_stderr);
+    chant_last_cmd_stderr = (char *)malloc(len + 1u);
+    if (chant_last_cmd_stderr) {
+        if (len > 0u) memcpy(chant_last_cmd_stderr, s, len);
+        chant_last_cmd_stderr[len] = '\0';
+    }
+}
+
+CHANT_UNUSED static inline double chant_cmd_last_exit(void) {
+    return (double)chant_last_cmd_exit;
+}
+
+CHANT_UNUSED static inline const char *chant_cmd_last_stderr(void) {
+    return chant_last_cmd_stderr ? chant_last_cmd_stderr : "";
+}
+
+static int chant_buf_append(char **buf, size_t *len, size_t *cap, const char *src, size_t n) {
+    if (*len + n + 1u > *cap) {
+        size_t ncap = (*cap == 0u) ? 256u : *cap;
+        while (ncap < *len + n + 1u) ncap *= 2u;
+        char *nb = (char *)realloc(*buf, ncap);
+        if (!nb) return -1;
+        *buf = nb;
+        *cap = ncap;
+    }
+    memcpy(*buf + *len, src, n);
+    *len += n;
+    (*buf)[*len] = '\0';
+    return 0;
+}
+
+CHANT_UNUSED static chant_res_t_t chant_cmd_run(ChantTextList argv, const char *cwd, double timeout_ms) {
+    chant_res_t_t r;
+    if (!argv || argv->len == 0u) {
+        r.is_ok = false;
+        r.data.err = "cmd_run: argv must not be empty";
+        return r;
+    }
+    int out_p[2] = { -1, -1 };
+    int err_p[2] = { -1, -1 };
+    if (pipe(out_p) != 0) {
+        r.is_ok = false;
+        r.data.err = chant_arena_strdup(strerror(errno));
+        return r;
+    }
+    if (pipe(err_p) != 0) {
+        int saved = errno;
+        close(out_p[0]);
+        close(out_p[1]);
+        r.is_ok = false;
+        r.data.err = chant_arena_strdup(strerror(saved));
+        return r;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        int saved = errno;
+        close(out_p[0]); close(out_p[1]);
+        close(err_p[0]); close(err_p[1]);
+        r.is_ok = false;
+        r.data.err = chant_arena_strdup(strerror(saved));
+        return r;
+    }
+    if (pid == 0) {
+        close(out_p[0]);
+        close(err_p[0]);
+        if (dup2(out_p[1], STDOUT_FILENO) < 0 || dup2(err_p[1], STDERR_FILENO) < 0) _exit(127);
+        close(out_p[1]);
+        close(err_p[1]);
+        if (cwd && cwd[0] != '\0') {
+            if (chdir(cwd) != 0) _exit(127);
+        }
+        char **c_argv = (char **)malloc((argv->len + 1u) * sizeof(char *));
+        if (!c_argv) _exit(127);
+        for (size_t i = 0u; i < argv->len; i++) c_argv[i] = argv->items[i];
+        c_argv[argv->len] = NULL;
+        execvp(c_argv[0], c_argv);
+        _exit(127);
+    }
+    close(out_p[1]);
+    close(err_p[1]);
+    int fl0 = fcntl(out_p[0], F_GETFL, 0);
+    if (fl0 >= 0) fcntl(out_p[0], F_SETFL, fl0 | O_NONBLOCK);
+    int fl1 = fcntl(err_p[0], F_GETFL, 0);
+    if (fl1 >= 0) fcntl(err_p[0], F_SETFL, fl1 | O_NONBLOCK);
+
+    char *out_buf = NULL; size_t out_len = 0u, out_cap = 0u;
+    char *err_buf = NULL; size_t err_len = 0u, err_cap = 0u;
+    struct timespec ts_start;
+    clock_gettime(CLOCK_MONOTONIC, &ts_start);
+    long long limit_ms = (timeout_ms > 0.0) ? (long long)timeout_ms : -1LL;
+    bool timed_out = false;
+
+    struct pollfd fds[2];
+    fds[0].fd = out_p[0]; fds[0].events = POLLIN;
+    fds[1].fd = err_p[0]; fds[1].events = POLLIN;
+
+    while (fds[0].fd >= 0 || fds[1].fd >= 0) {
+        int wait_ms = -1;
+        if (limit_ms > 0LL) {
+            struct timespec ts_now;
+            clock_gettime(CLOCK_MONOTONIC, &ts_now);
+            long long elapsed = (long long)(ts_now.tv_sec - ts_start.tv_sec) * 1000LL
+                + (long long)(ts_now.tv_nsec - ts_start.tv_nsec) / 1000000LL;
+            long long rem = limit_ms - elapsed;
+            if (rem <= 0LL) {
+                timed_out = true;
+                break;
+            }
+            wait_ms = (rem > 2147483647LL) ? 2147483647 : (int)rem;
+        }
+        int prc = poll(fds, 2, wait_ms);
+        if (prc < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (prc == 0 && limit_ms > 0LL) {
+            timed_out = true;
+            break;
+        }
+        for (int idx = 0; idx < 2; idx++) {
+            if (fds[idx].fd < 0) continue;
+            if (fds[idx].revents & (POLLIN | POLLHUP | POLLERR)) {
+                char tmp[4096];
+                for (;;) {
+                    ssize_t nr = read(fds[idx].fd, tmp, sizeof(tmp));
+                    if (nr > 0) {
+                        if (idx == 0) chant_buf_append(&out_buf, &out_len, &out_cap, tmp, (size_t)nr);
+                        else chant_buf_append(&err_buf, &err_len, &err_cap, tmp, (size_t)nr);
+                    } else if (nr == 0) {
+                        close(fds[idx].fd);
+                        fds[idx].fd = -1;
+                        break;
+                    } else {
+                        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) break;
+                        close(fds[idx].fd);
+                        fds[idx].fd = -1;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if (fds[0].fd >= 0) close(fds[0].fd);
+    if (fds[1].fd >= 0) close(fds[1].fd);
+
+    if (timed_out) {
+        kill(pid, SIGKILL);
+        int st = 0;
+        waitpid(pid, &st, 0);
+        chant_last_cmd_exit = -1;
+        chant_cmd_set_stderr(err_buf ? err_buf : "", err_len);
+        free(out_buf);
+        free(err_buf);
+        r.is_ok = false;
+        r.data.err = "cmd_run: command timed out";
+        return r;
+    }
+
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) break;
+    }
+    if (WIFEXITED(status)) chant_last_cmd_exit = WEXITSTATUS(status);
+    else if (WIFSIGNALED(status)) chant_last_cmd_exit = 128 + WTERMSIG(status);
+    else chant_last_cmd_exit = -1;
+
+    chant_cmd_set_stderr(err_buf ? err_buf : "", err_len);
+    const char *res_out = chant_arena_strndup(out_buf ? out_buf : "", out_len);
+    free(out_buf);
+    free(err_buf);
+    r.is_ok = true;
+    r.data.ok = res_out;
+    return r;
+}
+
+CHANT_UNUSED static chant_res_n_t chant_cmd_stream(ChantTextList argv, const char *cwd) {
+    chant_res_n_t r;
+    if (!argv || argv->len == 0u) {
+        r.is_ok = false;
+        r.data.err = "cmd_stream: argv must not be empty";
+        return r;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        r.is_ok = false;
+        r.data.err = chant_arena_strdup(strerror(errno));
+        return r;
+    }
+    if (pid == 0) {
+        if (cwd && cwd[0] != '\0') {
+            if (chdir(cwd) != 0) _exit(127);
+        }
+        char **c_argv = (char **)malloc((argv->len + 1u) * sizeof(char *));
+        if (!c_argv) _exit(127);
+        for (size_t i = 0u; i < argv->len; i++) c_argv[i] = argv->items[i];
+        c_argv[argv->len] = NULL;
+        execvp(c_argv[0], c_argv);
+        _exit(127);
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) break;
+    }
+    int code = -1;
+    if (WIFEXITED(status)) code = WEXITSTATUS(status);
+    else if (WIFSIGNALED(status)) code = 128 + WTERMSIG(status);
+    chant_last_cmd_exit = code;
+    r.is_ok = true;
+    r.data.ok = (double)code;
+    return r;
+}
+
+CHANT_UNUSED static chant_res_t_t chant_which(const char *name) {
+    chant_res_t_t r;
+    if (!name || name[0] == '\0') {
+        r.is_ok = false;
+        r.data.err = "which: empty binary name";
+        return r;
+    }
+    if (strchr(name, '/') != NULL) {
+        struct stat st;
+        if (access(name, X_OK) == 0 && stat(name, &st) == 0 && S_ISREG(st.st_mode)) {
+            r.is_ok = true;
+            r.data.ok = chant_arena_strdup(name);
+            return r;
+        }
+        r.is_ok = false;
+        r.data.err = "which: executable not found";
+        return r;
+    }
+    const char *path_env = getenv("PATH");
+    if (!path_env || path_env[0] == '\0') {
+        r.is_ok = false;
+        r.data.err = "which: PATH not set";
+        return r;
+    }
+    size_t nlen = strlen(name);
+    const char *p = path_env;
+    while (*p != '\0') {
+        const char *colon = strchr(p, ':');
+        size_t dlen = colon ? (size_t)(colon - p) : strlen(p);
+        if (dlen > 0u) {
+            char *cand = (char *)malloc(dlen + 1u + nlen + 1u);
+            if (cand) {
+                memcpy(cand, p, dlen);
+                cand[dlen] = '/';
+                memcpy(cand + dlen + 1u, name, nlen);
+                cand[dlen + 1u + nlen] = '\0';
+                struct stat st;
+                if (access(cand, X_OK) == 0 && stat(cand, &st) == 0 && S_ISREG(st.st_mode)) {
+                    r.is_ok = true;
+                    r.data.ok = chant_arena_strdup(cand);
+                    free(cand);
+                    return r;
+                }
+                free(cand);
+            }
+        }
+        if (!colon) break;
+        p = colon + 1;
+    }
+    r.is_ok = false;
+    r.data.err = "which: executable not found";
+    return r;
+}
+
+"#,
+            );
+        }
+
+        if self.usage.uses_path {
+            self.out.push_str(
+                r#"CHANT_UNUSED static const char *chant_path_join(const char *base, const char *child) {
+    if (!child || child[0] == '\0') return chant_arena_strdup(base ? base : "");
+    if (child[0] == '/' || !base || base[0] == '\0') return chant_arena_strdup(child);
+    size_t blen = strlen(base);
+    while (blen > 1u && base[blen - 1u] == '/') blen--;
+    size_t clen = strlen(child);
+    bool has_slash = (base[blen - 1u] == '/');
+    size_t total = blen + (has_slash ? 0u : 1u) + clen;
+    char *out = (char *)chant_arena_alloc(total + 1u);
+    memcpy(out, base, blen);
+    size_t pos = blen;
+    if (!has_slash) out[pos++] = '/';
+    memcpy(out + pos, child, clen);
+    out[total] = '\0';
+    return out;
+}
+
+CHANT_UNUSED static const char *chant_path_parent(const char *p) {
+    if (!p || p[0] == '\0') return "";
+    size_t len = strlen(p);
+    while (len > 1u && p[len - 1u] == '/') len--;
+    if (len == 1u && p[0] == '/') return "/";
+    size_t slash = len;
+    while (slash > 0u && p[slash - 1u] != '/') slash--;
+    if (slash == 0u) return "";
+    if (slash == 1u && p[0] == '/') return "/";
+    return chant_arena_strndup(p, slash - 1u);
+}
+
+CHANT_UNUSED static const char *chant_path_filename(const char *p) {
+    if (!p || p[0] == '\0') return "";
+    size_t len = strlen(p);
+    while (len > 1u && p[len - 1u] == '/') len--;
+    if (len == 1u && p[0] == '/') return "";
+    size_t slash = len;
+    while (slash > 0u && p[slash - 1u] != '/') slash--;
+    return chant_arena_strndup(p + slash, len - slash);
+}
+
+CHANT_UNUSED static const char *chant_path_stem(const char *p) {
+    const char *fname = chant_path_filename(p);
+    size_t len = strlen(fname);
+    if (len == 0u) return "";
+    size_t dot = len;
+    while (dot > 0u && fname[dot - 1u] != '.') dot--;
+    if (dot <= 1u) return fname;
+    return chant_arena_strndup(fname, dot - 1u);
+}
+
+CHANT_UNUSED static const char *chant_path_ext(const char *p) {
+    const char *fname = chant_path_filename(p);
+    size_t len = strlen(fname);
+    if (len == 0u) return "";
+    size_t dot = len;
+    while (dot > 0u && fname[dot - 1u] != '.') dot--;
+    if (dot <= 1u || dot == len) return "";
+    return chant_arena_strndup(fname + dot, len - dot);
+}
+
+"#,
+            );
+        }
+
+        if self.usage.uses_fs {
+            self.out.push_str(
+                r#"CHANT_UNUSED static chant_res_u_t chant_fs_mkdir_all(const char *path) {
+    chant_res_u_t r;
+    if (!path || path[0] == '\0') {
+        r.is_ok = false;
+        r.data.err = "fs_mkdir_all: empty path";
+        return r;
+    }
+    size_t len = strlen(path);
+    char *tmp = (char *)malloc(len + 1u);
+    if (!tmp) {
+        r.is_ok = false;
+        r.data.err = "fs_mkdir_all: out of memory";
+        return r;
+    }
+    memcpy(tmp, path, len + 1u);
+    for (size_t i = 1u; i <= len; i++) {
+        if (tmp[i] == '/' || tmp[i] == '\0') {
+            char saved = tmp[i];
+            tmp[i] = '\0';
+            if (tmp[0] != '\0') {
+                if (mkdir(tmp, 0755) != 0 && errno != EEXIST) {
+                    int e = errno;
+                    free(tmp);
+                    r.is_ok = false;
+                    r.data.err = chant_arena_strdup(strerror(e));
+                    return r;
+                }
+            }
+            tmp[i] = saved;
+        }
+    }
+    free(tmp);
+    r.is_ok = true;
+    r.data.ok = 0u;
+    return r;
+}
+
+CHANT_UNUSED static chant_res_u_t chant_fs_remove(const char *path) {
+    chant_res_u_t r;
+    if (!path || remove(path) != 0) {
+        r.is_ok = false;
+        r.data.err = chant_arena_strdup(strerror(errno));
+        return r;
+    }
+    r.is_ok = true;
+    r.data.ok = 0u;
+    return r;
+}
+
+static int chant_fs_rm_rec(const char *path) {
+    struct stat st;
+    if (lstat(path, &st) != 0) return -1;
+    if (!S_ISDIR(st.st_mode)) return unlink(path);
+    DIR *d = opendir(path);
+    if (!d) return -1;
+    struct dirent *ent;
+    size_t plen = strlen(path);
+    while ((ent = readdir(d)) != NULL) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+        size_t nlen = strlen(ent->d_name);
+        char *child = (char *)malloc(plen + 1u + nlen + 1u);
+        if (!child) { closedir(d); errno = ENOMEM; return -1; }
+        memcpy(child, path, plen);
+        child[plen] = '/';
+        memcpy(child + plen + 1u, ent->d_name, nlen + 1u);
+        int rc = chant_fs_rm_rec(child);
+        free(child);
+        if (rc != 0) { closedir(d); return -1; }
+    }
+    closedir(d);
+    return rmdir(path);
+}
+
+CHANT_UNUSED static chant_res_u_t chant_fs_remove_all(const char *path) {
+    chant_res_u_t r;
+    if (!path || chant_fs_rm_rec(path) != 0) {
+        r.is_ok = false;
+        r.data.err = chant_arena_strdup(strerror(errno));
+        return r;
+    }
+    r.is_ok = true;
+    r.data.ok = 0u;
+    return r;
+}
+
+CHANT_UNUSED static chant_res_u_t chant_fs_rename(const char *src, const char *dst) {
+    chant_res_u_t r;
+    if (!src || !dst || rename(src, dst) != 0) {
+        r.is_ok = false;
+        r.data.err = chant_arena_strdup(strerror(errno));
+        return r;
+    }
+    r.is_ok = true;
+    r.data.ok = 0u;
+    return r;
+}
+
+CHANT_UNUSED static chant_res_t_t chant_fs_stat(const char *path) {
+    chant_res_t_t r;
+    struct stat st;
+    if (!path || stat(path, &st) != 0) {
+        r.is_ok = false;
+        r.data.err = chant_arena_strdup(strerror(errno));
+        return r;
+    }
+    char buf[128];
+    int n = snprintf(buf, sizeof(buf), "%lld\x1f%lld\x1f%d\x1f%d",
+                     (long long)st.st_size, (long long)st.st_mtime,
+                     S_ISDIR(st.st_mode) ? 1 : 0, S_ISREG(st.st_mode) ? 1 : 0);
+    if (n < 0) n = 0;
+    r.is_ok = true;
+    r.data.ok = chant_arena_strndup(buf, (size_t)n);
+    return r;
+}
+
+CHANT_UNUSED static chant_res_n_t chant_fs_size(const char *path) {
+    chant_res_n_t r;
+    struct stat st;
+    if (!path || stat(path, &st) != 0) {
+        r.is_ok = false;
+        r.data.err = chant_arena_strdup(strerror(errno));
+        return r;
+    }
+    r.is_ok = true;
+    r.data.ok = (double)st.st_size;
+    return r;
+}
+
+CHANT_UNUSED static chant_res_n_t chant_fs_mtime(const char *path) {
+    chant_res_n_t r;
+    struct stat st;
+    if (!path || stat(path, &st) != 0) {
+        r.is_ok = false;
+        r.data.err = chant_arena_strdup(strerror(errno));
+        return r;
+    }
+    r.is_ok = true;
+    r.data.ok = (double)st.st_mtime;
+    return r;
+}
+
+CHANT_UNUSED static bool chant_fs_is_dir(const char *path) {
+    struct stat st;
+    return path && stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+CHANT_UNUSED static bool chant_fs_is_file(const char *path) {
+    struct stat st;
+    return path && stat(path, &st) == 0 && S_ISREG(st.st_mode);
+}
+
+"#,
+            );
+        }
+
+        if self.usage.uses_glob {
+            self.out.push_str(
+                r#"static bool chant_glob_seg_match(const char *pat, size_t plen, const char *s) {
+    size_t pi = 0u, si = 0u;
+    size_t star_p = (size_t)-1, star_s = 0u;
+    while (s[si] != '\0') {
+        if (pi < plen && (pat[pi] == '?' || pat[pi] == s[si])) {
+            pi++;
+            si++;
+        } else if (pi < plen && pat[pi] == '*') {
+            star_p = pi++;
+            star_s = si;
+        } else if (star_p != (size_t)-1) {
+            pi = star_p + 1u;
+            si = ++star_s;
+        } else {
+            return false;
+        }
+    }
+    while (pi < plen && pat[pi] == '*') pi++;
+    return pi == plen;
+}
+
+static bool chant_glob_match_segs(const char * const *p_segs, size_t np, size_t pi,
+                                  const char * const *f_segs, size_t nf, size_t fi) {
+    while (pi < np) {
+        if (strcmp(p_segs[pi], "**") == 0) {
+            while (pi + 1u < np && strcmp(p_segs[pi + 1u], "**") == 0) pi++;
+            if (pi + 1u == np) return true;
+            for (size_t k = fi; k <= nf; k++) {
+                if (chant_glob_match_segs(p_segs, np, pi + 1u, f_segs, nf, k)) return true;
+            }
+            return false;
+        }
+        if (fi >= nf) return false;
+        if (!chant_glob_seg_match(p_segs[pi], strlen(p_segs[pi]), f_segs[fi])) return false;
+        pi++;
+        fi++;
+    }
+    return fi == nf;
+}
+
+static void chant_glob_walk(const char *dir, const char *prefix,
+                            const char * const *p_segs, size_t np,
+                            const char **f_segs, size_t depth, size_t max_depth,
+                            ChantTextList out) {
+    DIR *d = opendir(dir);
+    if (!d) return;
+    struct dirent *ent;
+    size_t dlen = strlen(dir);
+    size_t plen = prefix ? strlen(prefix) : 0u;
+    while ((ent = readdir(d)) != NULL) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+        size_t nlen = strlen(ent->d_name);
+        char *full = (char *)malloc(dlen + 1u + nlen + 1u);
+        if (!full) continue;
+        if (dlen == 1u && dir[0] == '/') {
+            full[0] = '/';
+            memcpy(full + 1u, ent->d_name, nlen + 1u);
+        } else {
+            memcpy(full, dir, dlen);
+            full[dlen] = '/';
+            memcpy(full + dlen + 1u, ent->d_name, nlen + 1u);
+        }
+        char *rel = (char *)malloc(plen + 1u + nlen + 1u);
+        if (!rel) { free(full); continue; }
+        if (plen == 0u) {
+            memcpy(rel, ent->d_name, nlen + 1u);
+        } else if (plen == 1u && prefix[0] == '/') {
+            rel[0] = '/';
+            memcpy(rel + 1u, ent->d_name, nlen + 1u);
+        } else {
+            memcpy(rel, prefix, plen);
+            rel[plen] = '/';
+            memcpy(rel + plen + 1u, ent->d_name, nlen + 1u);
+        }
+        if (depth < max_depth) {
+            f_segs[depth] = ent->d_name;
+            if (chant_glob_match_segs(p_segs, np, 0u, f_segs, depth + 1u, 0u)) {
+                chant_text_list_add(out, rel);
+            }
+            struct stat st;
+            if (stat(full, &st) == 0 && S_ISDIR(st.st_mode)) {
+                chant_glob_walk(full, rel, p_segs, np, f_segs, depth + 1u, max_depth, out);
+            }
+        }
+        free(rel);
+        free(full);
+    }
+    closedir(d);
+}
+
+static int chant_glob_cstr_cmp(const void *a, const void *b) {
+    const char *sa = *(const char * const *)a;
+    const char *sb = *(const char * const *)b;
+    return strcmp(sa, sb);
+}
+
+CHANT_UNUSED static ChantTextList chant_fs_glob(const char *pattern) {
+    ChantTextList out = chant_text_list_new(false);
+    if (!pattern || pattern[0] == '\0') return out;
+    bool is_abs = (pattern[0] == '/');
+    size_t len = strlen(pattern);
+    char *copy = (char *)malloc(len + 1u);
+    if (!copy) return out;
+    memcpy(copy, pattern, len + 1u);
+    size_t max_segs = 1u;
+    for (size_t i = 0u; i < len; i++) {
+        if (copy[i] == '/') max_segs++;
+    }
+    const char **all_segs = (const char **)malloc(max_segs * sizeof(char *));
+    if (!all_segs) { free(copy); return out; }
+    size_t n_all = 0u;
+    char *cur = copy;
+    while (*cur != '\0') {
+        while (*cur == '/') cur++;
+        if (*cur == '\0') break;
+        all_segs[n_all++] = cur;
+        while (*cur != '\0' && *cur != '/') cur++;
+        if (*cur == '/') { *cur = '\0'; cur++; }
+    }
+    size_t static_prefix = 0u;
+    while (static_prefix < n_all) {
+        const char *s = all_segs[static_prefix];
+        if (strchr(s, '*') || strchr(s, '?') || strcmp(s, "**") == 0) break;
+        static_prefix++;
+    }
+    char *base_dir = (char *)malloc(len + 4u);
+    if (!base_dir) { free(all_segs); free(copy); return out; }
+    base_dir[0] = '\0';
+    if (static_prefix == 0u) {
+        strcpy(base_dir, is_abs ? "/" : ".");
+    } else {
+        if (is_abs) strcat(base_dir, "/");
+        for (size_t i = 0u; i < static_prefix; i++) {
+            if (i > 0u) strcat(base_dir, "/");
+            strcat(base_dir, all_segs[i]);
+        }
+    }
+    const char *prefix_str = (static_prefix == 0u) ? (is_abs ? "/" : "") : base_dir;
+    if (static_prefix == n_all) {
+        struct stat st;
+        if (stat(base_dir, &st) == 0) chant_text_list_add(out, base_dir);
+    } else {
+        const char *f_segs[128];
+        chant_glob_walk(base_dir, prefix_str,
+                        all_segs + static_prefix, n_all - static_prefix,
+                        f_segs, 0u, 128u, out);
+    }
+    if (out->len > 1u) {
+        qsort(out->items, out->len, sizeof(char *), chant_glob_cstr_cmp);
+    }
+    free(base_dir);
+    free(all_segs);
+    free(copy);
+    return out;
+}
+
+"#,
+            );
+        }
+
+        if self.usage.uses_regex_ext {
+            self.out.push_str(
+                r#"CHANT_UNUSED static ChantTextList chant_regex_captures(const char *text, const char *pat) {
+    ChantTextList out = chant_text_list_new(false);
+    if (!text || !pat) return out;
+    regex_t re;
+    if (regcomp(&re, pat, REG_EXTENDED) != 0) return out;
+    regmatch_t pm[32];
+    if (regexec(&re, text, 32, pm, 0) == 0) {
+        int max_i = 0;
+        for (int i = 0; i < 32; i++) {
+            if (pm[i].rm_so != -1) max_i = i;
+        }
+        for (int i = 0; i <= max_i; i++) {
+            if (pm[i].rm_so >= 0 && pm[i].rm_eo >= pm[i].rm_so) {
+                chant_text_list_add_n(out, text + pm[i].rm_so, (size_t)(pm[i].rm_eo - pm[i].rm_so));
+            } else {
+                chant_text_list_add(out, "");
+            }
+        }
+    }
+    regfree(&re);
+    return out;
+}
+
+CHANT_UNUSED static const char *chant_regex_replace_impl(const char *text, const char *pat, const char *repl, bool all) {
+    if (!text) return "";
+    if (!pat || !repl) return chant_arena_strdup(text);
+    regex_t re;
+    if (regcomp(&re, pat, REG_EXTENDED) != 0) return chant_arena_strdup(text);
+    size_t tlen = strlen(text);
+    size_t rlen = strlen(repl);
+    size_t cap = tlen + rlen + 32u;
+    char *buf = (char *)malloc(cap);
+    if (!buf) {
+        regfree(&re);
+        return chant_arena_strdup(text);
+    }
+    size_t out_len = 0u;
+    size_t pos = 0u;
+    regmatch_t pm[1];
+    while (pos <= tlen && regexec(&re, text + pos, 1, pm, pos > 0u ? REG_NOTBOL : 0) == 0) {
+        size_t so = (size_t)pm[0].rm_so;
+        size_t eo = (size_t)pm[0].rm_eo;
+        size_t need = out_len + so + rlen + 2u;
+        if (need > cap) {
+            while (cap < need) cap *= 2u;
+            char *nb = (char *)realloc(buf, cap);
+            if (!nb) break;
+            buf = nb;
+        }
+        if (so > 0u) {
+            memcpy(buf + out_len, text + pos, so);
+            out_len += so;
+        }
+        if (rlen > 0u) {
+            memcpy(buf + out_len, repl, rlen);
+            out_len += rlen;
+        }
+        pos += eo;
+        if (!all) break;
+        if (so == eo) {
+            if (text[pos] == '\0') break;
+            if (out_len + 2u > cap) {
+                cap *= 2u;
+                char *nb = (char *)realloc(buf, cap);
+                if (!nb) break;
+                buf = nb;
+            }
+            buf[out_len++] = text[pos++];
+        }
+    }
+    size_t rem = (pos <= tlen) ? (tlen - pos) : 0u;
+    if (out_len + rem + 1u > cap) {
+        cap = out_len + rem + 1u;
+        char *nb = (char *)realloc(buf, cap);
+        if (nb) buf = nb;
+    }
+    if (rem > 0u && out_len + rem < cap) {
+        memcpy(buf + out_len, text + pos, rem);
+        out_len += rem;
+    }
+    buf[out_len] = '\0';
+    const char *res = chant_arena_strndup(buf, out_len);
+    free(buf);
+    regfree(&re);
+    return res;
+}
+
+"#,
+            );
+        }
+
+        if self.usage.uses_env_fn {
+            self.out.push_str(
+                r#"CHANT_UNUSED static chant_res_t_t chant_env_get(const char *key) {
+    chant_res_t_t r;
+    const char *v = key ? getenv(key) : NULL;
+    if (!v) {
+        r.is_ok = false;
+        r.data.err = "env_get: variable not set";
+        return r;
+    }
+    r.is_ok = true;
+    r.data.ok = chant_arena_strdup(v);
+    return r;
+}
+
+CHANT_UNUSED static chant_res_u_t chant_env_set(const char *key, const char *val) {
+    chant_res_u_t r;
+    if (!key || !val || setenv(key, val, 1) != 0) {
+        r.is_ok = false;
+        r.data.err = chant_arena_strdup(strerror(errno));
+        return r;
+    }
+    r.is_ok = true;
+    r.data.ok = 0u;
+    return r;
+}
+
+"#,
+            );
+        }
+
+        if self.usage.uses_stdin_line {
+            self.out.push_str(
+                r#"CHANT_UNUSED static chant_res_t_t chant_read_stdin_line(void) {
+    chant_res_t_t r;
+    char *line = NULL;
+    size_t cap = 0u;
+    ssize_t n = getline(&line, &cap, stdin);
+    if (n < 0) {
+        free(line);
+        r.is_ok = false;
+        r.data.err = "EOF";
+        return r;
+    }
+    size_t len = (size_t)n;
+    while (len > 0u && (line[len - 1u] == '\n' || line[len - 1u] == '\r')) {
+        len--;
+    }
+    const char *res = chant_arena_strndup(line, len);
+    free(line);
+    r.is_ok = true;
+    r.data.ok = res;
+    return r;
+}
+
+"#,
+            );
+        }
+
+        if self.usage.uses_signal {
+            self.out.push_str(
+                r#"static volatile sig_atomic_t chant_sig_interrupted = 0;
+
+static void chant_sig_handler(int sig) {
+    (void)sig;
+    chant_sig_interrupted = 1;
+}
+
+CHANT_UNUSED static void chant_signal_trap(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = chant_sig_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+}
+
+CHANT_UNUSED static inline bool chant_signal_interrupted(void) {
+    return chant_sig_interrupted != 0;
+}
+
+"#,
+            );
+        }
     }
 
     fn emit_task(&mut self, task: &IrTask) {
@@ -3840,22 +4881,40 @@ impl CEmitter {
             || self.usage.uses_read_text
             || self.usage.uses_write
             || self.usage.uses_files_in
-            || self.usage.uses_tests;
+            || self.usage.uses_tests
+            || self.usage.uses_stdin_line
+            || self.usage.uses_fs;
         self.out.push_str("#include <stdbool.h>\n#include <stdint.h>\n");
         if needs_stdio {
             self.out.push_str("#include <stdio.h>\n");
         }
         self.out.push_str("#include <stdlib.h>\n#include <string.h>\n");
-        if self.usage.uses_exec || self.usage.uses_capture_exec {
+        if self.usage.uses_exec || self.usage.uses_capture_exec || self.usage.uses_cmd {
             self.out.push_str("#include <sys/wait.h>\n");
+        }
+        if self.usage.uses_cmd {
+            self.out.push_str("#include <poll.h>\n#include <time.h>\n#include <fcntl.h>\n#include <signal.h>\n#include <errno.h>\n");
+        } else if self.usage.uses_signal {
+            self.out.push_str("#include <signal.h>\n");
+        }
+        if self.usage.uses_fs && !self.usage.uses_cmd {
+            self.out.push_str("#include <errno.h>\n");
+        }
+        if self.usage.uses_env_fn && !self.usage.uses_cmd && !self.usage.uses_fs {
+            self.out.push_str("#include <errno.h>\n");
         }
         if self.usage.uses_exec
             || self.usage.uses_capture_exec
             || self.usage.uses_exists
             || self.usage.uses_each_file_line
             || self.usage.uses_loop_show
+            || self.usage.uses_cmd
+            || self.usage.uses_fs
         {
             self.out.push_str("#include <unistd.h>\n");
+        }
+        if self.usage.uses_fs || self.usage.uses_glob || self.usage.uses_cmd {
+            self.out.push_str("#ifndef _WIN32\n#include <sys/stat.h>\n#endif\n");
         }
         if self.usage.uses_each_file_line {
             self.out.push_str(
@@ -3865,7 +4924,7 @@ impl CEmitter {
         if self.usage.uses_regex {
             self.out.push_str("#include <regex.h>\n");
         }
-        if self.usage.uses_files_in {
+        if self.usage.uses_files_in || self.usage.uses_fs || self.usage.uses_glob {
             self.out.push_str(
                 "#ifdef _WIN32\n#include <windows.h>\n#else\n#include <dirent.h>\n#endif\n",
             );
@@ -7142,6 +8201,113 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
                 self.out.push_str("}\n");
             }
 
+            IrInstr::EachStdinLine { label, item, body } => {
+                let lbuf_var = self.next_tmp("lbuf");
+                let lcap_var = self.next_tmp("lcap");
+                let cur_var = self.next_tmp("cl");
+                let reset_arena = block_allocates_in_arena(
+                    body,
+                    &self.inline_exec_lists,
+                    &self.inline_show_interp,
+                    &self.stack_interp_temps,
+                ) && !mutates_enclosing_loop_state(body, self.loop_depth, &self.declared_vars);
+                self.indent(level);
+                let _ = writeln!(
+                    self.out,
+                    "char *{lbuf_var} = NULL; size_t {lcap_var} = 0;"
+                );
+                let mark_var = if reset_arena {
+                    let m = self.next_tmp("mark");
+                    self.indent(level);
+                    let _ = writeln!(self.out, "ChantArenaMark {m} = chant_arena_mark();");
+                    Some(m)
+                } else {
+                    None
+                };
+                self.indent(level);
+                self.out.push_str("for (;;) {\n");
+                self.indent(level + 1);
+                let _ = writeln!(self.out, "ChantSlice {cur_var};");
+                self.indent(level + 1);
+                let _ = writeln!(
+                    self.out,
+                    "ssize_t _nr = getline(&{lbuf_var}, &{lcap_var}, stdin);"
+                );
+                self.indent(level + 1);
+                self.out.push_str("if (_nr == -1) break;\n");
+                self.indent(level + 1);
+                self.out.push_str("size_t _ll = (size_t)_nr;\n");
+                self.indent(level + 1);
+                let _ = writeln!(
+                    self.out,
+                    "while (_ll > 0 && ({lbuf_var}[_ll - 1] == '\\n' || {lbuf_var}[_ll - 1] == '\\r')) {{ {lbuf_var}[--_ll] = '\\0'; }}"
+                );
+                self.indent(level + 1);
+                let _ = writeln!(self.out, "{cur_var}.ptr = {lbuf_var}; {cur_var}.len = _ll;");
+                if let Some(ref m) = mark_var {
+                    self.indent(level + 1);
+                    let _ = writeln!(self.out, "chant_arena_reset({m});");
+                }
+                let brk_lbl = (label.is_some() || block_has_break_in_match(body))
+                    .then(|| self.next_tmp("brk"));
+                let cont_lbl = label.as_ref().map(|_| self.next_tmp("cont"));
+                let brk_stream_len = self.active_stream_cleanups.len();
+                self.loop_depth += 1;
+                self.active_loop_breaks.push((brk_lbl.clone(), self.switch_depth));
+                self.push_scope();
+                let item_c = self.declare_c_var(item, Type::Text);
+                if let Some(sv) = self.slice_vars.last_mut() {
+                    sv.insert(item_c.clone());
+                }
+                if let Some(imm) = self.immutable_vars.last_mut() {
+                    imm.insert(item.clone());
+                }
+                self.indent(level + 1);
+                let _ = writeln!(self.out, "CHANT_UNUSED ChantSlice {item_c} = {cur_var};");
+                let cleanup_stmt = format!("if ({lbuf_var}) {{ free({lbuf_var}); {lbuf_var} = NULL; }}");
+                self.active_stream_cleanups.push(cleanup_stmt.clone());
+                if let Some(ref m) = mark_var {
+                    self.active_loop_marks.push(m.clone());
+                }
+                self.active_loop_targets.push(LoopTarget {
+                    user_label: label.clone(),
+                    brk_c: brk_lbl.clone(),
+                    cont_c: cont_lbl.clone(),
+                    brk_stream_len,
+                    cont_stream_len: self.active_stream_cleanups.len(),
+                    loop_marks_len: self.active_loop_marks.len(),
+                });
+                self.emit_block(body, level + 1);
+                if let Some(ref cl) = cont_lbl {
+                    self.indent(level + 1);
+                    let _ = writeln!(self.out, "if (0) goto {cl};");
+                    self.indent(level + 1);
+                    let _ = writeln!(self.out, "{cl}: ;");
+                }
+                self.active_loop_targets.pop();
+                if mark_var.is_some() {
+                    self.active_loop_marks.pop();
+                }
+                self.active_stream_cleanups.pop();
+                self.pop_scope();
+                self.active_loop_breaks.pop();
+                self.loop_depth -= 1;
+                self.indent(level);
+                self.out.push_str("}\n");
+                if let Some(lbl) = brk_lbl {
+                    self.indent(level);
+                    let _ = writeln!(self.out, "if (0) goto {lbl};");
+                    self.indent(level);
+                    let _ = writeln!(self.out, "{lbl}: ;");
+                }
+                if let Some(m) = mark_var {
+                    self.indent(level);
+                    let _ = writeln!(self.out, "chant_arena_reset({m});");
+                }
+                self.indent(level);
+                let _ = writeln!(self.out, "{cleanup_stmt}");
+            }
+
             IrInstr::Repeat { label, kind, body } => {
                 let brk_lbl = (label.is_some() || block_has_break_in_match(body))
                     .then(|| self.next_tmp("brk"));
@@ -7287,6 +8453,77 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
                 if name == "arena_trim" {
                     self.indent(level);
                     self.out.push_str("chant_arena_trim();\n");
+                    return;
+                }
+                if name == "signal_trap" && args.is_empty() {
+                    self.indent(level);
+                    self.out.push_str("chant_signal_trap();\n");
+                    return;
+                }
+                if name == "on_signal_check" && args.is_empty() {
+                    self.indent(level);
+                    self.out.push_str("if (CHANT_UNLIKELY(chant_sig_interrupted)) {\n");
+                    self.emit_defers(level + 1);
+                    self.indent(level + 1);
+                    self.out.push_str("exit(130);\n");
+                    self.indent(level);
+                    self.out.push_str("}\n");
+                    return;
+                }
+                if name == "cmd_run" && args.len() == 3 {
+                    self.indent(level);
+                    let _ = writeln!(
+                        self.out,
+                        "(void)chant_cmd_run({}, {}, {});",
+                        self.val_to_c(&args[0]),
+                        self.val_to_c(&args[1]),
+                        self.val_to_c(&args[2])
+                    );
+                    return;
+                }
+                if name == "cmd_stream" && args.len() == 2 {
+                    self.indent(level);
+                    let _ = writeln!(
+                        self.out,
+                        "(void)chant_cmd_stream({}, {});",
+                        self.val_to_c(&args[0]),
+                        self.val_to_c(&args[1])
+                    );
+                    return;
+                }
+                if name == "fs_mkdir_all" && args.len() == 1 {
+                    self.indent(level);
+                    let _ = writeln!(self.out, "(void)chant_fs_mkdir_all({});", self.val_to_c(&args[0]));
+                    return;
+                }
+                if name == "fs_remove" && args.len() == 1 {
+                    self.indent(level);
+                    let _ = writeln!(self.out, "(void)chant_fs_remove({});", self.val_to_c(&args[0]));
+                    return;
+                }
+                if name == "fs_remove_all" && args.len() == 1 {
+                    self.indent(level);
+                    let _ = writeln!(self.out, "(void)chant_fs_remove_all({});", self.val_to_c(&args[0]));
+                    return;
+                }
+                if name == "fs_rename" && args.len() == 2 {
+                    self.indent(level);
+                    let _ = writeln!(
+                        self.out,
+                        "(void)chant_fs_rename({}, {});",
+                        self.val_to_c(&args[0]),
+                        self.val_to_c(&args[1])
+                    );
+                    return;
+                }
+                if name == "env_set" && args.len() == 2 {
+                    self.indent(level);
+                    let _ = writeln!(
+                        self.out,
+                        "(void)chant_env_set({}, {});",
+                        self.val_to_c(&args[0]),
+                        self.val_to_c(&args[1])
+                    );
                     return;
                 }
                 let zst_mask = self.task_param_zst.get(name).cloned();
@@ -8719,6 +9956,122 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
                         self.val_to_c(&args[1])
                     );
                 }
+                if name == "cmd_run" && args.len() == 3 {
+                    return format!(
+                        "chant_cmd_run({}, {}, {})",
+                        self.val_to_c(&args[0]),
+                        self.val_to_c(&args[1]),
+                        self.val_to_c(&args[2])
+                    );
+                }
+                if name == "cmd_stream" && args.len() == 2 {
+                    return format!(
+                        "chant_cmd_stream({}, {})",
+                        self.val_to_c(&args[0]),
+                        self.val_to_c(&args[1])
+                    );
+                }
+                if name == "cmd_last_exit" && args.is_empty() {
+                    return "chant_cmd_last_exit()".to_string();
+                }
+                if name == "cmd_last_stderr" && args.is_empty() {
+                    return "chant_cmd_last_stderr()".to_string();
+                }
+                if name == "which" && args.len() == 1 {
+                    return format!("chant_which({})", self.val_to_c(&args[0]));
+                }
+                if name == "path_join" && args.len() == 2 {
+                    return format!(
+                        "chant_path_join({}, {})",
+                        self.val_to_c(&args[0]),
+                        self.val_to_c(&args[1])
+                    );
+                }
+                if name == "path_parent" && args.len() == 1 {
+                    return format!("chant_path_parent({})", self.val_to_c(&args[0]));
+                }
+                if name == "path_filename" && args.len() == 1 {
+                    return format!("chant_path_filename({})", self.val_to_c(&args[0]));
+                }
+                if name == "path_stem" && args.len() == 1 {
+                    return format!("chant_path_stem({})", self.val_to_c(&args[0]));
+                }
+                if name == "path_ext" && args.len() == 1 {
+                    return format!("chant_path_ext({})", self.val_to_c(&args[0]));
+                }
+                if name == "fs_mkdir_all" && args.len() == 1 {
+                    return format!("chant_fs_mkdir_all({})", self.val_to_c(&args[0]));
+                }
+                if name == "fs_remove" && args.len() == 1 {
+                    return format!("chant_fs_remove({})", self.val_to_c(&args[0]));
+                }
+                if name == "fs_remove_all" && args.len() == 1 {
+                    return format!("chant_fs_remove_all({})", self.val_to_c(&args[0]));
+                }
+                if name == "fs_rename" && args.len() == 2 {
+                    return format!(
+                        "chant_fs_rename({}, {})",
+                        self.val_to_c(&args[0]),
+                        self.val_to_c(&args[1])
+                    );
+                }
+                if name == "fs_stat" && args.len() == 1 {
+                    return format!("chant_fs_stat({})", self.val_to_c(&args[0]));
+                }
+                if name == "fs_size" && args.len() == 1 {
+                    return format!("chant_fs_size({})", self.val_to_c(&args[0]));
+                }
+                if name == "fs_mtime" && args.len() == 1 {
+                    return format!("chant_fs_mtime({})", self.val_to_c(&args[0]));
+                }
+                if name == "fs_is_dir" && args.len() == 1 {
+                    return format!("chant_fs_is_dir({})", self.val_to_c(&args[0]));
+                }
+                if name == "fs_is_file" && args.len() == 1 {
+                    return format!("chant_fs_is_file({})", self.val_to_c(&args[0]));
+                }
+                if name == "fs_glob" && args.len() == 1 {
+                    return format!("chant_fs_glob({})", self.val_to_c(&args[0]));
+                }
+                if name == "regex_captures" && args.len() == 2 {
+                    return format!(
+                        "chant_regex_captures({}, {})",
+                        self.val_to_c(&args[0]),
+                        self.val_to_c(&args[1])
+                    );
+                }
+                if name == "regex_replace" && args.len() == 3 {
+                    return format!(
+                        "chant_regex_replace_impl({}, {}, {}, false)",
+                        self.val_to_c(&args[0]),
+                        self.val_to_c(&args[1]),
+                        self.val_to_c(&args[2])
+                    );
+                }
+                if name == "regex_replace_all" && args.len() == 3 {
+                    return format!(
+                        "chant_regex_replace_impl({}, {}, {}, true)",
+                        self.val_to_c(&args[0]),
+                        self.val_to_c(&args[1]),
+                        self.val_to_c(&args[2])
+                    );
+                }
+                if name == "env_get" && args.len() == 1 {
+                    return format!("chant_env_get({})", self.val_to_c(&args[0]));
+                }
+                if name == "env_set" && args.len() == 2 {
+                    return format!(
+                        "chant_env_set({}, {})",
+                        self.val_to_c(&args[0]),
+                        self.val_to_c(&args[1])
+                    );
+                }
+                if name == "read_stdin_line" && args.is_empty() {
+                    return "chant_read_stdin_line()".to_string();
+                }
+                if name == "signal_interrupted" && args.is_empty() {
+                    return "chant_signal_interrupted()".to_string();
+                }
                 let param_tys = self.task_param_types.get(name.as_str());
                 let zst_mask = self.task_param_zst.get(name.as_str());
                 let args_c: Vec<String> = args
@@ -9539,6 +10892,7 @@ fn block_has_break_in_match(instrs: &[IrInstr]) -> bool {
                 // Inner loops establish their own `break` boundary, so don't recurse into them.
                 IrInstr::Each { .. }
                 | IrInstr::EachFileLine { .. }
+                | IrInstr::EachStdinLine { .. }
                 | IrInstr::EachMap { .. }
                 | IrInstr::EachSlice { .. }
                 | IrInstr::Repeat { .. } => {}
@@ -9639,6 +10993,7 @@ fn is_inlineable_task(task: &IrTask) -> bool {
             match instr {
                 IrInstr::Each { .. }
                 | IrInstr::EachFileLine { .. }
+                | IrInstr::EachStdinLine { .. }
                 | IrInstr::EachMap { .. }
                 | IrInstr::EachSlice { .. }
                 | IrInstr::Repeat { .. }
@@ -9796,6 +11151,9 @@ fn count_const_strs_block(block: &[IrInstr], counts: &mut HashMap<String, usize>
             }
             IrInstr::EachFileLine { path, body, .. } => {
                 count_const_strs_val(path, counts);
+                count_const_strs_block(body, counts);
+            }
+            IrInstr::EachStdinLine { body, .. } => {
                 count_const_strs_block(body, counts);
             }
             IrInstr::Repeat { kind, body, .. } => {
@@ -10032,6 +11390,7 @@ fn instr_uses_temp_immediately(instr: &IrInstr, dst: u32) -> bool {
         IrInstr::Each { list, .. } => val_is_temp(list, dst),
         IrInstr::EachSlice { slice, .. } => val_is_temp(slice, dst),
         IrInstr::EachFileLine { path, .. } => val_is_temp(path, dst),
+        IrInstr::EachStdinLine { .. } => false,
         IrInstr::Repeat {
             kind: IrRepeatKind::Times(c),
             ..
@@ -10287,6 +11646,34 @@ if [r].is_ok():
         assert!(c.contains("if (!(") && c.contains(".is_ok)"), "C:\n{c}");
         assert!(c.contains("e1") && c.contains("d1"));
     }
+
+    #[test]
+    fn emits_sys_cmd_fs_glob_regex_env_stdin_signal_helpers() {
+        let src = r#"
+r: call cmd_run(["echo", "ok"], "", 500)
+p: call path_join("/tmp", "a.txt")
+g: call fs_glob("/tmp/*.txt")
+c: call regex_captures("v12", "v([0-9]+)")
+s: call regex_replace_all("a1b2", "[0-9]", "X")
+e: call env_get("PATH")
+call signal_trap()
+if call signal_interrupted():
+    call on_signal_check()
+each line in stdin:
+    show "[line]"
+"#;
+        let checked = chant_core::compile_frontend(src).expect("compile");
+        let c = emit_c(&checked);
+        assert!(c.contains("chant_cmd_run("), "missing chant_cmd_run");
+        assert!(c.contains("chant_path_join("), "missing chant_path_join");
+        assert!(c.contains("chant_fs_glob("), "missing chant_fs_glob");
+        assert!(c.contains("chant_regex_captures("), "missing chant_regex_captures");
+        assert!(c.contains("chant_regex_replace_impl("), "missing chant_regex_replace_impl");
+        assert!(c.contains("chant_env_get("), "missing chant_env_get");
+        assert!(c.contains("chant_signal_trap()"), "missing chant_signal_trap");
+        assert!(c.contains("chant_sig_interrupted"), "missing chant_sig_interrupted");
+        assert!(c.contains("getline("), "missing stdin getline");
+    }
 }
 
 fn temp_used_in_run_or_consumer(
@@ -10322,6 +11709,7 @@ fn block_has_defer(instrs: &[IrInstr]) -> bool {
             | IrInstr::EachMap { body, .. }
             | IrInstr::EachSlice { body, .. }
             | IrInstr::EachFileLine { body, .. }
+            | IrInstr::EachStdinLine { body, .. }
             | IrInstr::Repeat { body, .. } => {
                 if block_has_defer(body) {
                     return true;

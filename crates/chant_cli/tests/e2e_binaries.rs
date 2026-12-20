@@ -1672,3 +1672,207 @@ if [r_err].is_ok():
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn e2e_sys_scripting_and_asan_ubsan() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "chant_e2e_sys_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let work_dir = tmp_dir.join("sandbox");
+    let src = tmp_dir.join("sys_test.chs");
+    let work_dir_str = work_dir.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
+
+    let code = format!(
+        r#"
+call signal_trap()
+
+task run_all() -> Result<NUMBER, TEXT>:
+    root: "{work_dir_str}"
+    _mk: call fs_mkdir_all("[root]/sub/nested")?
+    defer call fs_remove_all([root])
+
+    # Create files for globbing & stat
+    f1: call path_join([root], "b.txt")
+    f2: call path_join([root], "sub/nested/a.txt")
+    write "hello" to [f1] or stop "write failed"
+    write "world!" to [f2] or stop "write failed"
+
+    is_d: call fs_is_dir([root])
+    is_f: call fs_is_file([f1])
+    sz: call fs_size([f1])?
+    _st: call fs_stat([f1])?
+    show "fs=[is_d]:[is_f]:[sz]"
+
+    # Deterministic globbing with **
+    glob_pat: call path_join([root], "**/*.txt")
+    matched: call fs_glob([glob_pat])
+    mlen: count of [matched]
+    show "glob_len=[mlen]"
+    each m in [matched]:
+        fnm: [m] |> path_filename
+        stm: [m] |> path_stem
+        ext: [m] |> path_ext
+        show "glob_item=[fnm]|[stm]|[ext]"
+
+    # Path parent
+    par: call path_parent([f1])
+    par_eq: [par] == [root]
+    show "parent_is_root=[par_eq]"
+
+    # Safe subprocess (no shell injection on `; echo INJECTED`)
+    r_echo: call cmd_run(["printf", "%s", "a; echo INJECTED && false"], "", 2000)?
+    ec1: call cmd_last_exit()
+    show "cmd_out=[r_echo]"
+    show "cmd_exit=[ec1]"
+
+    # Subprocess non-zero exit + stderr
+    _r_err: call cmd_run(["sh", "-c", "echo err_msg 1>&2; exit 7"], "", 2000)?
+    ec2: call cmd_last_exit()
+    es2: call cmd_last_stderr()
+    show "err_exit=[ec2]"
+    show "err_msg=[es2]"
+
+    # Subprocess timeout
+    r_to: call cmd_run(["sleep", "2"], "", 80)
+    to_b: not [r_to].is_ok()
+    show "timed_out=[to_b]"
+
+    # which
+    w_ok: call which("sh")
+    w_bad: call which("chant_nonexistent_bin_xyz_999")
+    w_ok_b: [w_ok].is_ok()
+    w_bad_b: not [w_bad].is_ok()
+    show "which=[w_ok_b]:[w_bad_b]"
+
+    # Regex captures & replace
+    caps: call regex_captures("user=alice id=42", "user=([a-z]+) id=([0-9]+)")
+    clen: count of [caps]
+    get [caps][1] -> [c1] or ""
+    get [caps][2] -> [c2] or ""
+    show "caps=[clen]:[c1]:[c2]"
+    r1: call regex_replace("a1b2c3", "[0-9]", "X")
+    r2: call regex_replace_all("a1b2c3", "[0-9]", "X")
+    r3: call regex_replace_all("ab", "z*", "-")
+    show "r=[r1]|[r2]|[r3]"
+
+    # Env
+    _es: call env_set("CHANT_E2E_ENV", "ok_val")?
+    ev: call env_get("CHANT_E2E_ENV")?
+    show "env=[ev]"
+
+    # Signal check (not interrupted)
+    call on_signal_check()
+    si_b: call signal_interrupted()
+    show "sig_int=[si_b]"
+
+    return Ok(0)
+
+res: call run_all()
+if not [res].is_ok():
+    stop "run_all failed"
+
+each line in stdin:
+    show "stdin:[line]"
+"#
+    );
+    std::fs::write(&src, &code).unwrap();
+
+    let check = std::process::Command::new(CHANT_BIN)
+        .args(["check", "--strict", src.to_str().unwrap()])
+        .output()
+        .expect("chant check --strict");
+    assert!(
+        check.status.success(),
+        "check --strict failed: {}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+
+    // 1. Build normal release/debug binary (compiles with -Wall -Wextra -Werror)
+    let bin = tmp_dir.join("sys_bin");
+    let build = std::process::Command::new(CHANT_BIN)
+        .args(["build", "--no-cache", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .output()
+        .expect("chant build");
+    assert!(
+        build.status.success(),
+        "build failed: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    // 2. Build ASan + UBSan binary (--emit-c + gcc -fsanitize=address,undefined -Wall -Wextra -Werror)
+    let emit_c = std::process::Command::new(CHANT_BIN)
+        .current_dir(&tmp_dir)
+        .args(["build", "--no-cache", "--emit-c", src.to_str().unwrap()])
+        .output()
+        .expect("chant build --emit-c");
+    assert!(
+        emit_c.status.success(),
+        "build --emit-c failed: {}",
+        String::from_utf8_lossy(&emit_c.stderr)
+    );
+    let c_path = tmp_dir.join("sys_test.c");
+    let bin_san = tmp_dir.join("sys_bin_san");
+    let cc_san = std::process::Command::new("gcc")
+        .args([
+            "-O1",
+            "-g",
+            "-fsanitize=address,undefined",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+        ])
+        .arg(&c_path)
+        .arg("-o")
+        .arg(&bin_san)
+        .output()
+        .expect("gcc asan/ubsan");
+    assert!(
+        cc_san.status.success(),
+        "gcc asan/ubsan failed: {}",
+        String::from_utf8_lossy(&cc_san.stderr)
+    );
+
+    for (label, b) in [("normal", &bin), ("sanitize", &bin_san)] {
+        let mut child = std::process::Command::new(b)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn sys_bin");
+        {
+            use std::io::Write;
+            let stdin = child.stdin.as_mut().unwrap();
+            stdin.write_all(b"alpha\nbeta\n").unwrap();
+        }
+        let out = child.wait_with_output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "[{label}] failed: stderr:\n{stderr}\nstdout:\n{stdout}");
+        assert!(stdout.contains("fs=true:true:5"), "[{label}] stdout:\n{stdout}");
+        assert!(stdout.contains("glob_len=2"), "[{label}] stdout:\n{stdout}");
+        assert!(stdout.contains("glob_item=b.txt|b|txt"), "[{label}] stdout:\n{stdout}");
+        assert!(stdout.contains("glob_item=a.txt|a|txt"), "[{label}] stdout:\n{stdout}");
+        assert!(stdout.contains("parent_is_root=true"), "[{label}] stdout:\n{stdout}");
+        assert!(stdout.contains("cmd_out=a; echo INJECTED && false"), "[{label}] stdout:\n{stdout}");
+        assert!(stdout.contains("cmd_exit=0"), "[{label}] stdout:\n{stdout}");
+        assert!(stdout.contains("err_exit=7"), "[{label}] stdout:\n{stdout}");
+        assert!(stdout.contains("err_msg=err_msg"), "[{label}] stdout:\n{stdout}");
+        assert!(stdout.contains("timed_out=true"), "[{label}] stdout:\n{stdout}");
+        assert!(stdout.contains("which=true:true"), "[{label}] stdout:\n{stdout}");
+        assert!(stdout.contains("caps=3:alice:42"), "[{label}] stdout:\n{stdout}");
+        assert!(stdout.contains("r=aXb2c3|aXbXcX|-a-b-"), "[{label}] stdout:\n{stdout}");
+        assert!(stdout.contains("env=ok_val"), "[{label}] stdout:\n{stdout}");
+        assert!(stdout.contains("sig_int=false"), "[{label}] stdout:\n{stdout}");
+        assert!(stdout.contains("stdin:alpha\nstdin:beta"), "[{label}] stdout:\n{stdout}");
+        // Verify defer fs_remove_all cleaned up work_dir
+        assert!(!work_dir.exists(), "[{label}] work_dir should have been removed by defer");
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

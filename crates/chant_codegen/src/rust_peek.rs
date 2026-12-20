@@ -183,6 +183,7 @@ fn any_instr_matches(ir: &IrProgram, pred: &dyn Fn(&IrInstr) -> bool) -> bool {
                 }
                 IrInstr::Each { body, .. }
                 | IrInstr::EachFileLine { body, .. }
+                | IrInstr::EachStdinLine { body, .. }
                 | IrInstr::Repeat { body, .. }
                 | IrInstr::Defer(body) | IrInstr::ErrDefer(body) => {
                     if walk(body, pred) {
@@ -330,6 +331,7 @@ fn any_val_matches(ir: &IrProgram, pred: &dyn Fn(&IrValue) -> bool) -> bool {
                 IrInstr::EachFileLine {
                     path, guard, body, ..
                 } => pred(path) || walk_guard(guard, pred) || walk(body, pred),
+                IrInstr::EachStdinLine { body, .. } => walk(body, pred),
                 IrInstr::Repeat { kind, body, .. } => {
                     let k_hit = match kind {
                         IrRepeatKind::Forever => false,
@@ -534,6 +536,9 @@ fn count_uses_block(instrs: &[IrInstr], uses: &mut HashMap<u32, usize>) {
             } => {
                 count_val(path, uses);
                 count_uses_guard(guard, uses);
+                count_uses_block(body, uses);
+            }
+            IrInstr::EachStdinLine { body, .. } => {
                 count_uses_block(body, uses);
             }
             IrInstr::Repeat { kind, body, .. } => {
@@ -1034,6 +1039,20 @@ impl RustEmitter {
                 self.mark_declared(item);
                 self.emit_block(body, level + 1);
                 self.pop_scope();
+                self.indent(level);
+                self.out.push_str("}\n");
+            }
+
+            IrInstr::EachStdinLine {
+                item,
+                body,
+                ..
+            } => {
+                self.indent(level);
+                self.out.push_str("for _line in std::io::BufRead::lines(std::io::stdin().lock()) {\n");
+                self.indent(level + 1);
+                let _ = writeln!(self.out, "let {item} = _line.unwrap_or_default();");
+                self.emit_block(body, level + 1);
                 self.indent(level);
                 self.out.push_str("}\n");
             }

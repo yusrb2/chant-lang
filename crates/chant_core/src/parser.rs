@@ -1529,6 +1529,24 @@ impl<'a, 'src> Parser<'a, 'src> {
         }
         self.advance();
 
+        if idx_var.is_none() && matches!(self.current().kind, TokenKind::Ident("stdin")) {
+            let stdin_tok = self.advance();
+            let body = self.parse_block("`each ... in stdin` loop")?;
+            let end_span = body
+                .last()
+                .map(|id| self.program.stmt(*id).span)
+                .unwrap_or(stdin_tok.span);
+            return Some(self.program.alloc_stmt(Stmt {
+                kind: StmtKind::EachStdinLine {
+                    label,
+                    item,
+                    item_span,
+                    body,
+                },
+                span: each_tok.span.merge(end_span),
+            }));
+        }
+
         if idx_var.is_none() && matches!(self.current().kind, TokenKind::Ident("file")) {
             self.advance();
             let path = self.parse_expr(false)?;

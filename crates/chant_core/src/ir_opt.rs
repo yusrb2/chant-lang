@@ -84,6 +84,7 @@ fn block_is_pure(instrs: &[IrInstr], pure_tasks: &HashSet<String>) -> bool {
                 }
             }
             IrInstr::EachFileLine { .. }
+            | IrInstr::EachStdinLine { .. }
             | IrInstr::Show { .. }
             | IrInstr::Stop { .. }
             | IrInstr::Exit { .. }
@@ -239,6 +240,7 @@ pub fn reachable_task_names(ir: &IrProgram, include_tests: bool) -> HashSet<Stri
                 IrInstr::Each { body, .. }
                 | IrInstr::EachMap { body, .. }
                 | IrInstr::EachSlice { body, .. }
+                | IrInstr::EachStdinLine { body, .. }
                 | IrInstr::Repeat { body, .. }
                 | IrInstr::Defer(body) | IrInstr::ErrDefer(body) => scan_block(body, out),
                 IrInstr::EachFileLine { guard, body, .. } => {
@@ -640,6 +642,25 @@ fn fold_block(
                     item,
                     path,
                     guard,
+                    body: child_body,
+                });
+            }
+
+            IrInstr::EachStdinLine { label, item, body } => {
+                let mut child_vars = const_vars.clone();
+                child_vars.remove(&item);
+                let mut child_body = Vec::with_capacity(body.len());
+                fold_block(
+                    body,
+                    &mut const_temps.clone(),
+                    &mut child_vars,
+                    &mut not_origins.clone(),
+                    &mut child_body,
+                    stats,
+                );
+                out.push(IrInstr::EachStdinLine {
+                    label,
+                    item,
                     body: child_body,
                 });
             }
@@ -1666,6 +1687,7 @@ fn fold_pure_calls_block(
             | IrInstr::EachMap { body, .. }
             | IrInstr::EachSlice { body, .. }
             | IrInstr::EachFileLine { body, .. }
+            | IrInstr::EachStdinLine { body, .. }
             | IrInstr::Repeat { body, .. }
             | IrInstr::Defer(body) | IrInstr::ErrDefer(body) => {
                 fold_pure_calls_block(body, tasks, pure_tasks, folded);
@@ -2204,6 +2226,43 @@ fn dce_block(
                     item,
                     path,
                     guard,
+                    body: body_dce,
+                });
+            }
+
+            IrInstr::EachStdinLine { label, item, body } => {
+                let mut loop_out_temps = live_temps.clone();
+                let mut loop_out_vars = live_vars.clone();
+                for _ in 0..8 {
+                    let mut iter_temps = loop_out_temps.clone();
+                    let mut iter_vars = loop_out_vars.clone();
+                    let mut dummy_elim = 0usize;
+                    let _ = dce_block(
+                        body.clone(),
+                        &mut iter_temps,
+                        &mut iter_vars,
+                        pure_tasks,
+                        &mut dummy_elim,
+                    );
+                    iter_vars.remove(&item);
+
+                    let prev_t_len = loop_out_temps.len();
+                    let prev_v_len = loop_out_vars.len();
+                    loop_out_temps.extend(iter_temps);
+                    loop_out_vars.extend(iter_vars);
+                    if loop_out_temps.len() == prev_t_len && loop_out_vars.len() == prev_v_len {
+                        break;
+                    }
+                }
+
+                let body_dce = dce_block(body, &mut loop_out_temps, &mut loop_out_vars, pure_tasks, eliminated);
+                live_temps.extend(loop_out_temps);
+                live_vars.extend(loop_out_vars);
+                live_vars.remove(&item);
+
+                kept_rev.push(IrInstr::EachStdinLine {
+                    label,
+                    item,
                     body: body_dce,
                 });
             }
@@ -2824,6 +2883,15 @@ fn cse_pure_block(
                     item,
                     path,
                     guard,
+                    body: body_cse,
+                });
+            }
+            IrInstr::EachStdinLine { label, item, body } => {
+                cache.clear();
+                let body_cse = cse_pure_block(body, pure_tasks, folded);
+                out.push(IrInstr::EachStdinLine {
+                    label,
+                    item,
                     body: body_cse,
                 });
             }

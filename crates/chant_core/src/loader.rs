@@ -719,6 +719,17 @@ fn rebase_stmt<'src>(stmt: &Stmt<'src>, expr_offset: u32, stmt_offset: u32) -> S
             guard: rg(guard),
             body: body.iter().copied().map(rs).collect(),
         },
+        StmtKind::EachStdinLine {
+            label,
+            item,
+            item_span,
+            body,
+        } => StmtKind::EachStdinLine {
+            label: *label,
+            item,
+            item_span: *item_span,
+            body: body.iter().copied().map(rs).collect(),
+        },
         StmtKind::Repeat { label, kind, body } => StmtKind::Repeat {
             label: *label,
             kind: match kind {

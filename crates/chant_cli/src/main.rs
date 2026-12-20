@@ -389,6 +389,15 @@ fn collect_audit_stmt(
                     .push((line, format!("file stream read (each {item} in file)")));
                 collect_audit_stmt(prog, body, report);
             }
+            StmtKind::EachStdinLine { item, body, .. } => {
+                report
+                    .tainted_sources
+                    .push((line, format!("each {item} in stdin (streamed stdin lines -> TAINTED)")));
+                report
+                    .side_effects
+                    .push((line, format!("stdin stream read (each {item} in stdin)")));
+                collect_audit_stmt(prog, body, report);
+            }
             StmtKind::Capture { target, .. } => {
                 report
                     .tainted_sources
@@ -1253,6 +1262,14 @@ fn collect_concept_mappings(checked: &CheckedProgram<'_>) -> Vec<(String, String
                     ),
                 ));
             }
+            StmtKind::EachStdinLine { item, .. } => {
+                out.push((
+                    format!("each {item} in stdin:"),
+                    format!(
+                        "Rust: for {item} in std::io::stdin().lock().lines() | Go: for scanner.Scan() | Python: for {item} in sys.stdin:"
+                    ),
+                ));
+            }
             StmtKind::Each { item, list, .. } => {
                 out.push((
                     format!("each {item} in [{list}]:"),
@@ -1401,6 +1418,14 @@ pub(crate) fn task_is_pure<'a>(program: &Program<'a>, name: &'a str, visiting: &
             | "checked_add"
             | "checked_sub"
             | "checked_mul"
+            | "path_join"
+            | "path_parent"
+            | "path_filename"
+            | "path_stem"
+            | "path_ext"
+            | "regex_captures"
+            | "regex_replace"
+            | "regex_replace_all"
     ) {
         return true;
     }
@@ -1468,7 +1493,9 @@ fn collect_block_locals<'a>(program: &Program<'a>, stmts: &[StmtId], locals: &mu
                     collect_block_locals(program, eb, locals);
                 }
             }
-            StmtKind::Each { item, body, .. } | StmtKind::EachFileLine { item, body, .. } => {
+            StmtKind::Each { item, body, .. }
+            | StmtKind::EachFileLine { item, body, .. }
+            | StmtKind::EachStdinLine { item, body, .. } => {
                 locals.insert(*item);
                 collect_block_locals(program, body, locals);
             }
@@ -1509,7 +1536,8 @@ fn block_is_pure<'a>(
             | StmtKind::CaptureExec { .. }
             | StmtKind::Arg { .. }
             | StmtKind::Env { .. }
-            | StmtKind::EachFileLine { .. } => return false,
+            | StmtKind::EachFileLine { .. }
+            | StmtKind::EachStdinLine { .. } => return false,
             StmtKind::Decl { value: Some(value), .. } => {
                 if !expr_is_pure(program, *value, visiting) {
                     return false;
@@ -1848,6 +1876,7 @@ fn block_purity_violation<'a>(
             StmtKind::Arg { .. } => return Some((stmt.span, "arg".to_string())),
             StmtKind::Env { .. } => return Some((stmt.span, "env".to_string())),
             StmtKind::EachFileLine { .. } => return Some((stmt.span, "each line in file".to_string())),
+            StmtKind::EachStdinLine { .. } => return Some((stmt.span, "each line in stdin".to_string())),
             StmtKind::Decl { value: Some(value), .. } => {
                 if let Some(v) = expr_purity_violation(program, *value, visiting) {
                     return Some(v);
@@ -4461,6 +4490,32 @@ impl<'a, 'src> DryRunner<'a, 'src> {
                 self.loop_depth += 1;
                 for elem in snapshot {
                     self.env.insert(item, elem);
+                    match self.exec_block(&body) {
+                        SimFlow::Next | SimFlow::Continue => {}
+                        SimFlow::Break => break,
+                        early @ (SimFlow::Stop(_) | SimFlow::Exit(_) | SimFlow::Return(_)) => {
+                            self.loop_depth -= 1;
+                            if let Some(old) = prev {
+                                self.env.insert(item, old);
+                            } else {
+                                self.env.remove(item);
+                            }
+                            return early;
+                        }
+                    }
+                }
+                self.loop_depth -= 1;
+                if let Some(old) = prev {
+                    self.env.insert(item, old);
+                } else {
+                    self.env.remove(item);
+                }
+            }
+            StmtKind::EachStdinLine { item, body, .. } => {
+                let prev = self.env.get(item).cloned();
+                self.loop_depth += 1;
+                for line in ["sample line 1", "sample line 2"] {
+                    self.env.insert(item, SimVal::Text(line.to_string()));
                     match self.exec_block(&body) {
                         SimFlow::Next | SimFlow::Continue => {}
                         SimFlow::Break => break,
