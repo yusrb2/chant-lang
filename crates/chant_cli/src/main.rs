@@ -556,360 +556,34 @@ fn print_security_audit(source: &str, path: &str, checked: &CheckedProgram<'_>) 
 
 fn cmd_explain(args: &[String]) -> i32 {
     if args.len() != 1 {
-        eprintln!("Usage: chant explain <CODE>   (e.g. E002, E005, E006, W001..W005, RETURN, TEST, ASSERT)");
+        eprintln!("Usage: chant explain <CODE> | --list   (e.g. E001, P045, L001, W001, [E002])");
         return 1;
     }
-    let code = args[0].trim().to_ascii_uppercase();
-    let doc = match code.as_str() {
-        "E001" => "\
-[E001] Strict Type Lock Violation
-Why: Variable types are locked at declaration without implicit magic coercion (e.g. \"5\" + 3 is disallowed).
-Wrong:
-    port: \"8080\"
-    calc [port] + 1 -> [next]
-Right:
-    arg 1 -> [raw] or stop \"missing\"
-    to number [raw] -> [port] or stop \"bad port\"
-    calc [port] + 1 -> [next]
-Equivalent: Rust strong static typing / Python explicit `int(...)` / TypeScript strict checks.",
-        "E002" => "\
-[E002] Immutability Violation
-Why: Variables in Chant are immutable by default to prevent accidental state changes later in a script.
-Wrong:
-    count: 0
-    count += 1
-Right:
-    mut count: 0
-    count += 1
-Equivalent: Rust `let` (immutable) vs `let mut` (mutable), JavaScript `const` vs `let`, Swift `let` vs `var`.",
-        "E003" => "\
-[E003] Boolean Condition Required
-Why: `if` and loop guards only accept explicit FLAG (boolean) comparisons, preventing truthiness bugs (`0` vs `\"0\"` vs `[]`).
-Wrong:
-    if [count]:
-        show \"ok\"
-Right:
-    if [count] > 0:
-        show \"ok\"
-Equivalent: Rust `if cond` (strict `bool`), Go `if cond` (strict `bool`).",
-        "E004" => "\
-[E004] Missing Mandatory `or` Guard
-Why: Fallible I/O, input, and OS calls must handle failure explicitly right at the call site instead of failing silently.
-Wrong:
-    arg 1 -> [input]
-Right:
-    arg 1 -> [input] or stop \"Missing input argument\"
-Equivalent: Rust `Result` / `?` handling, Go explicit `if err != nil` checking.",
-        "E005" => "\
-[E005] Complexity Depth Limit Exceeded (Max Depth 3)
-Why: Deeply nested blocks make control flow hard to follow and hide edge cases. Chant enforces max depth 3.
-Wrong:
-    if [ok] is true:
-        each line in file \"a.txt\":
-            if [line] is not empty:
-                if [line] starts with \"ERR\":
-                    show [line]
-Right:
-    each line in file \"a.txt\":
-        skip if [line] is empty
-        skip if [line] does not start with \"ERR\"
-        show [line]
-Equivalent: Early returns / guard clauses and helper function decomposition in Rust, Go, and C.",
-        "E006" => "\
-[E006] Command Injection Shield (Tainted Shell Input)
-Why: External input (`arg`, `env`, `ask`, `read`, `capture`) is marked [TAINTED]. Interpolating it into `/bin/sh` (`run \"...\"` / `capture text from \"...\"`) risks CWE-78 command injection.
-Sanitizing (CLEAN vs [TAINTED]):
-    - Raw TEXT from `arg`/`env`/`read`/`capture` remains [TAINTED] and must go via shell-free `capture exec [...]` or `run exec [...]`.
-    - `to number [raw] -> [num] or stop \"bad number\"` validates and converts input into a CLEAN `NUMBER`, which cannot carry shell metacharacters.
-Wrong:
-    arg 1 -> [pat] or stop \"missing\"
-    capture text from \"grep [pat] log.txt\" -> [out] or skip
-Right:
-    arg 1 -> [pat] or stop \"missing\"
-    capture exec [\"grep\", [pat], \"log.txt\"] -> [out] or skip
-Equivalent: Rust `std::process::Command::args`, Go `exec.Command(bin, arg...)`, Python `subprocess.run([...])`.",
-        "E007" => "\
-[E007] Undefined Variable
-Why: Referencing a variable before declaring it catches typos at compile time instead of producing silent empty strings at runtime.
-Wrong:
-    show [usre]
-Right:
-    user: \"budi\"
-    show [user]
-Equivalent: Compile-time scope resolution in Rust, Go, C, and TypeScript.",
-        "E012" => "\
-[E012] Invalid POSIX Regular Expression
-Why: Literal patterns passed to `matches` / `does not match` are validated with POSIX Extended Regular Expression syntax at compile time.
-Wrong:
-    if [line] matches \"[unclosed\":
-Right:
-    if [line] matches \"^[0-9]{4}-[0-9]{2}-[0-9]{2}\":
-Equivalent: Compile-time regex lints (Clippy `invalid_regex`) or `regex::Regex::new` validation.",
-        "E013" => "\
-[E013] Non-Exhaustive `match`
-Why: `match` on an `enum` must cover every variant (or provide `_ -> ...`) so adding a new enum variant never causes silent unhandled cases.
-Wrong:
-    match [status]:
-        Status.IDLE -> show \"idle\"
-Right:
-    match [status]:
-        Status.IDLE -> show \"idle\"
-        Status.RUNNING -> show \"running\"
-        Status.DONE -> show \"done\"
-Equivalent: Rust exhaustive `match`, Swift exhaustive `switch`, Kotlin sealed `when`.",
-        "E014" => "\
-[E014] Purity Violation in `# @pure` Task
-Why: Tasks annotated with `# @pure` guarantee zero side effects (no file/stdout/env/process I/O and no external mutations), making them safe for deterministic testing and optimization.
-Wrong:
-    # @pure
-    task check_ok(x: NUMBER) -> FLAG:
-        show \"checking\"
-        return [x] > 0
-Right:
-    # @pure
-    task check_ok(x: NUMBER) -> FLAG:
-        return [x] > 0
-Equivalent: Haskell pure functions, Rust `const fn`, D `pure` functions.",
-        "W001" => "\
-[W001] Unused Variable or Dead `mut`
-Why: Unused variables clutter code and dead `mut` bindings suggest state changes where none occur.
-Wrong:
-    mut label: \"report\"
-    show [label]
-Right:
-    label: \"report\"   # or prefix ignored variable with `_`: _unused: \"x\"
-    show [label]
-Equivalent: Rust `unused_variables` / `unused_mut`, Go unused variable errors.",
-        "W002" => "\
-[W002] Prefer Streaming File Iteration Over `read lines`
-Why: `read lines` loads the entire file into memory as a LIST, whereas `each line in file` streams line-by-line with flat ~2 MB RAM.
-Wrong:
-    read lines from \"app.log\" -> [rows] or skip
-    each row in [rows]:
-        show [row]
-Right:
-    each row in file \"app.log\":
-        show [row]
-Equivalent: Rust `BufReader::lines()`, Go `bufio.Scanner`, Python file iterator `for line in f:`.",
-        "W003" => "\
-[W003] Prefer Shell-Free `exec` Over Shell String
-Why: Simple commands without pipes (`|`) or redirects (`>`, `<`) do not need `/bin/sh -c`; `exec` avoids shell startup overhead and injection surface.
-Wrong:
-    capture text from \"uname -r\" -> [ver] or stop \"failed\"
-Right:
-    capture exec [\"uname\", \"-r\"] -> [ver] or stop \"failed\"
-Equivalent: Direct `execvp` (`Command::new(\"uname\").arg(\"-r\")`) vs `system(\"sh -c ...\")`.",
-        "W004" => "\
-[W004] Unreachable Code After Control Flow Exit
-Why: Statements placed immediately after `stop`, `exit`, `skip`, `break`, or `return` in the same block can never execute.
-Wrong:
-    stop \"abort\"
-    show \"never reached\"
-Right:
-    show \"cleanup\"
-    stop \"abort\"
-Equivalent: Rust `unreachable_code`, Go `unreachable`, GCC `-Wunreachable-code`.",
-        "W005" => "\
-[W005] Local Variable Shadows Outer Binding Inside `task`
-Why: Declaring a parameter or local inside a `task` with the same name as a top-level variable can confuse readers about which value is used.
-Wrong:
-    total: 100
-    task add(total: NUMBER) -> NUMBER:
-        return [total] + 1
-Right:
-    total: 100
-    task add(base: NUMBER) -> NUMBER:
-        return [base] + 1
-Equivalent: Clippy `shadow_unrelated` in Rust, ESLint `no-shadow` in JS, GCC `-Wshadow`.",
-        "W006" => "\
-[W006] Potential Dangling Slice View
-Why: A `SLICE` (`ptr + len`) borrows memory without copying. Returning a `SLICE` backed by a local buffer or interpolated string inside a `task` risks pointing into temporary or loop-scratch memory.
-Wrong:
-    task make_view(s: TEXT) -> SLICE:
-        local_buf: TEXT = \"prefix:[s]\"
-        return [local_buf]
-Right:
-    task make_text(s: TEXT) -> TEXT:
-        local_buf: TEXT = \"prefix:[s]\"
-        return [local_buf]
-Equivalent: Rust lifetime borrow error (`cannot return value referencing local variable`), C returning pointer to stack/scratch buffer.",
-        "E015" => "\
-[E015] Non-Diverging `let ... else` Branch
-Why: The `else:` branch of `let <Pattern> = <expr> else:` must exit the current control flow (`return`, `stop`, `exit`, `break`, or `skip`) so bindings are guaranteed valid afterward.
-Wrong:
-    let Color.Red = [c] else:
-        show \"not red\"
-Right:
-    let Color.Red = [c] else:
-        return 0
-Equivalent: Rust `let ... else { return; }`, Swift `guard let ... else { return }`, Zig `orelse return`.",
-        "E016" => "\
-[E016] Non-Constant `const` Initializer
-Why: `const` values are evaluated at compile time and cannot depend on runtime I/O, mutable state, or non-pure tasks.
-Wrong:
-    const LIMIT: NUMBER = call read_env_num()
-Right:
-    task double(x: NUMBER) -> NUMBER:
-        return [x] * 2
-    const LIMIT: NUMBER = call double(32)
-Equivalent: Rust `const` / `const fn`, C++ `constexpr`.",
-        "E017" => "\
-[E017] Invalid Embedded Asset Path
-Why: `@embed_str` and `@embed_bytes` resolve relative to the source file and block absolute paths or `..` traversal outside the project root.
-Wrong:
-    data: SLICE = @embed_str(\"/etc/passwd\")
-Right:
-    data: SLICE = @embed_str(\"assets/template.html\")
-Equivalent: Rust `include_str!`, Zig `@embedFile`.",
-        "E018" => "\
-[E018] Use After Move
-Why: Values from `#[move_only]` or `#[must_close]` tasks transfer ownership on assignment or by-value call to prevent double-free / double-close.
-Wrong:
-    h: NUMBER = call open_handle()
-    h2: NUMBER = [h]
-    show \"[h]\"
-Right:
-    h: NUMBER = call open_handle()
-    h2: NUMBER = [h].clone()
-    show \"[h] [h2]\"
-Equivalent: Rust move semantics (`let h2 = h;`) & explicit `.clone()`.",
-        "E019" => "\
-[E019] Use of Uninitialized or Possibly Uninitialized Variable
-Why: Definite assignment analysis ensures every local variable is initialized on all control-flow paths before it is read.
-Wrong:
-    out: NUMBER
-    if [flag]:
-        out = 10
-    show \"[out]\"
-Right:
-    out: NUMBER
-    if [flag]:
-        out = 10
-    else:
-        out = 20
-    show \"[out]\"
-Equivalent: Rust definite assignment, Java/C# definite assignment.",
-        "W007" => "\
-[W007] Suboptimal Struct Field Padding
-Why: Ordering small fields before large-alignment fields inserts wasted padding bytes in C struct layouts.
-Wrong:
-    struct Packet: a: u8, b: u64, c: u8   # 24 bytes
-Right:
-    struct Packet: b: u64, a: u8, c: u8   # 16 bytes
-Equivalent: C struct field packing, Rust `#[repr(C)]` layout optimization.",
-        "W008" => "\
-[W008] Loop-Invariant Allocation
-Why: Allocating a new arena (`arena_create`) inside a loop wastes heap/memory per iteration instead of reusing one arena.
-Wrong:
-    repeat 100 times:
-        a: NUMBER = call arena_create(4096)
-Right:
-    a: NUMBER = call arena_create(4096)
-    repeat 100 times:
-        show \"reuse [a]\"
-Equivalent: Hoisting heap/arena allocations outside hot loops in C, Rust, and Zig.",
-        "W009" => "\
-[W009] Dead Store
-Why: Assigning to a `mut` variable and overwriting it before it is ever read is wasted work and often indicates a logic bug.
-Wrong:
-    mut x: NUMBER = 10
-    x = 20
-Right:
-    mut x: NUMBER = 20
-Equivalent: Rust `unused_assignments` lint, Clang `-Wunused-but-set-variable`.",
-        "W010" => "\
-[W010] Dead Pure Call
-Why: Calling a `[pure]` task as a statement without using its return value performs no observable work.
-Wrong:
-    call pure_noop(5)
-Right:
-    res: NUMBER = call pure_calc(5)
-Equivalent: Rust `#[must_use]` / `unused_must_use`, C `__attribute__((warn_unused_result))`.",
-        "W011" => "\
-[W011] Unbounded Self-Recursion
-Why: Calling a `task` recursively before any `if`/`match`/`return` base case can overflow the call stack.
-Wrong:
-    task loop_rec(n: NUMBER) -> NUMBER:
-        r: NUMBER = call loop_rec([n] - 1)
-        return [r]
-Right:
-    task loop_rec(n: NUMBER) -> NUMBER:
-        if [n] <= 0:
-            return 0
-        return call loop_rec([n] - 1)
-Equivalent: Base-case guards in recursive functions across C, Rust, and Go.",
-        "W012" => "\
-[W012] Large Stack Frame (> 64 KiB)
-Why: Large local stack frames risk stack overflow on systems with small default thread stacks.
-Wrong:
-    # Local buffer exceeding 65,536 bytes on stack
-Right:
-    # Allocate large buffers in an arena (`arena_create`) or heap
-Equivalent: Clippy `large_stack_arrays`, Zig stack-usage discipline.",
-        "W013" => "\
-[W013] Unclosed `#[must_close]` Handle
-Why: Resources returned by `#[must_close]` tasks must be closed (`close(...)` or `defer call close(...)`) or moved out via `return` before leaving scope.
-Wrong:
-    h: NUMBER = call open_handle()
-    show \"[h]\"
-Right:
-    h: NUMBER = call open_handle()
-    defer call close([h])
-    show \"[h]\"
-Equivalent: Linear/RAII resource discipline (Rust `Drop`, Zig `defer`, Go `defer f.Close()`).",
-        "W014" => "\
-[W014] Direct Float Equality Comparison
-Why: `NUMBER` is an IEEE-754 `double`, where `0.1 + 0.2 == 0.3` can be `false` due to binary rounding precision.
-Wrong:
-    if [a] == [b]:
-        show \"equal\"
-Right:
-    if ([a] - [b]) < 0.000001 and ([b] - [a]) < 0.000001:
-        show \"approx equal\"
-Equivalent: Clippy `float_cmp`, Python `math.isclose(a, b)`.",
-        "RETURN" => "\
-[RETURN] Pure Functions via `task ... -> <TYPE>` and `return`
-Why: Adding `-> <TYPE>` separates pure value-computing functions (`input -> process -> output`) from side-effecting procedures, and allows early returns that keep nesting flat (`[E005]`).
-Wrong (deep nesting + mutation of global state):
-    mut ans: 0
-    task calc_score(w: NUMBER):
-        if [w] >= 0:
-            ans = [w] * 3
-Right (pure function with early return):
-    task calc_score(w: NUMBER) -> NUMBER:
-        if [w] < 0:
-            return 0
-        return [w] * 3
-    score: call calc_score(5)
-Equivalent: Rust `fn calc_score(w: f64) -> f64 { return 0.0; }`, Go `func calcScore(w float64) float64`, Python `def calc_score(w: float) -> float:`.",
-        "TEST" => "\
-[TEST] Built-in Unit Testing (`test \"...\"` & `chant test`)
-Why: Embedding `test \"...\":` blocks next to `task` definitions lets you verify pure logic quickly with `chant test <file.chs>` while excluding test code from production `chant build` binaries.
-Wrong (testing manually by editing top-level `show` lines):
-    show call calc_score(5)
-Right:
-    test \"calc_score handles positive and negative inputs\":
-        assert call calc_score(5) is 15
-        assert call calc_score(-2) is 0
-Equivalent: Rust `#[test] fn ...`, Go `func Test...(t *testing.T)`, Python `pytest` test functions.",
-        "ASSERT" => "\
-[ASSERT] Explicit Test Assertion (`assert <condition>`)
-Why: `assert` accepts any FLAG condition (`is`, `starts with`, `does not contain`, `and`, `or`) inside a `test` block and reports the failing line number cleanly during `chant test`.
-Wrong:
-    test \"prefix check\":
-        assert \"chant\"
-Right:
-    test \"prefix check\":
-        assert \"chant\" starts with \"ch\"
-        assert 2 + 2 is 4
-Equivalent: Rust `assert!(...)` / `assert_eq!(...)`, Python `assert cond`, C `<assert.h>`.",
-        _ => {
-            eprintln!("Unknown diagnostic code `{code}`.");
-            eprintln!("Supported codes: E001..E007, E012..E019, W001..W014, RETURN, TEST, ASSERT");
-            return 1;
+    let arg = args[0].trim();
+    if arg == "--list" || arg == "-l" {
+        let entries = chant_core::diagnostics::all_explain_entries();
+        let groups = [
+            (chant_core::diagnostics::ExplainCategory::Lexer, "Lexer (L)"),
+            (chant_core::diagnostics::ExplainCategory::Parser, "Parser (P)"),
+            (chant_core::diagnostics::ExplainCategory::Error, "Semantic / Error (E)"),
+            (chant_core::diagnostics::ExplainCategory::Warning, "Warning (W)"),
+            (chant_core::diagnostics::ExplainCategory::Topic, "Topics"),
+        ];
+        for (cat, heading) in groups {
+            println!("{heading}:");
+            for e in entries.iter().filter(|e| e.category == cat) {
+                println!("  {:<8} {}", e.code, e.title);
+            }
+            println!();
         }
+        return 0;
+    }
+    let Some(entry) = chant_core::diagnostics::lookup_explain(arg) else {
+        eprintln!("Unknown diagnostic code `{arg}`.");
+        eprintln!("Run `chant explain --list` to view all supported diagnostic codes.");
+        return 1;
     };
-    println!("{doc}");
+    println!("{}", entry.doc);
     0
 }
 
@@ -5785,5 +5459,15 @@ if [ok] is true:
         let snippet = "msg: \"a; b\"; mut c = 1; show \"[msg]:[c]\"";
         let norm = normalize_eval_snippet(snippet);
         assert_eq!(norm, "msg: \"a; b\"\nmut c = 1\nshow \"[msg]:[c]\"\n");
+    }
+
+    #[test]
+    fn explain_supports_list_case_insensitive_brackets_and_missing_codes() {
+        assert_eq!(cmd_explain(&["--list".to_string()]), 0);
+        assert_eq!(cmd_explain(&["e001".to_string()]), 0);
+        assert_eq!(cmd_explain(&["[P045]".to_string()]), 0);
+        assert_eq!(cmd_explain(&["L001".to_string()]), 0);
+        assert_eq!(cmd_explain(&["E026".to_string()]), 0);
+        assert_ne!(cmd_explain(&["Z999".to_string()]), 0);
     }
 }

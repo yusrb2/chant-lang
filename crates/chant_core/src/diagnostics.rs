@@ -1,3 +1,6 @@
+pub use crate::explain_catalog::{
+    all_explain_entries, lookup_explain, ExplainCategory, ExplainEntry,
+};
 use crate::span::Span;
 
 /// Diagnostic severity level.
@@ -79,13 +82,7 @@ impl Diagnostic {
         };
 
         let pad = " ".repeat(gutter_width);
-        let has_explain = matches!(
-            self.code,
-            "E001" | "E002" | "E003" | "E004" | "E005" | "E006" | "E007" | "E012" | "E013"
-                | "E014" | "E015" | "E016" | "E017" | "E018" | "E019"
-                | "W001" | "W002" | "W003" | "W004" | "W005" | "W006" | "W007" | "W008"
-                | "W009" | "W010" | "W011" | "W012" | "W013" | "W014"
-        );
+        let has_explain = lookup_explain(self.code).is_some();
         let tip_line = if has_explain {
             format!(
                 "{pad}  Tip: jalankan 'chant explain {code}' untuk contoh & padanan bahasa lain.\n",
@@ -119,5 +116,78 @@ impl Diagnostic {
             fix = self.fix_hint,
             tip_line = tip_line,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+    use std::path::Path;
+
+    fn scan_dir_for_codes(dir: &Path, out: &mut HashSet<String>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                scan_dir_for_codes(&p, out);
+                continue;
+            }
+            if p.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&p).expect("read rs file");
+            for marker in ["Diagnostic::error(", "Diagnostic::warning(", "Diagnostic::info("] {
+                let mut search_from = 0;
+                while let Some(pos) = text[search_from..].find(marker) {
+                    let after = &text[search_from + pos + marker.len()..];
+                    let trimmed = after.trim_start();
+                    if let Some(rest) = trimmed.strip_prefix('"') {
+                        if let Some(end_q) = rest.find('"') {
+                            let code = &rest[..end_q];
+                            if code.len() == 4 && code.as_bytes()[0].is_ascii_uppercase() {
+                                out.insert(code.to_string());
+                            }
+                        }
+                    }
+                    search_from += pos + marker.len();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn explain_catalog_has_no_duplicates_and_covers_all_emitted_codes() {
+        let entries = all_explain_entries();
+        let mut seen = HashSet::new();
+        for e in entries {
+            assert!(seen.insert(e.code), "duplicate explain code: {}", e.code);
+            assert!(!e.title.trim().is_empty(), "empty title for {}", e.code);
+            assert!(!e.doc.trim().is_empty(), "empty doc for {}", e.code);
+        }
+
+        let core_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let crates_dir = core_dir.parent().expect("crates dir");
+        let mut emitted = HashSet::new();
+        for sub in ["chant_core/src", "chant_codegen/src", "chant_cli/src"] {
+            scan_dir_for_codes(&crates_dir.join(sub), &mut emitted);
+        }
+        assert!(!emitted.is_empty(), "expected emitted diagnostic codes");
+        let mut missing: Vec<String> = emitted
+            .into_iter()
+            .filter(|c| lookup_explain(c).is_none())
+            .collect();
+        missing.sort();
+        assert!(
+            missing.is_empty(),
+            "diagnostic codes missing from `chant explain`: {missing:?}"
+        );
+
+        assert!(lookup_explain("e001").is_some());
+        assert!(lookup_explain("[P045]").is_some());
+        assert!(lookup_explain("L001").is_some());
+        assert!(lookup_explain("Z999").is_none());
     }
 }

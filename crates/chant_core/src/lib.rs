@@ -1,6 +1,7 @@
 pub mod ast;
 pub mod checker;
 pub mod diagnostics;
+pub mod explain_catalog;
 pub mod ir;
 pub mod ir_opt;
 pub mod lexer;
