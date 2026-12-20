@@ -1143,13 +1143,24 @@ impl<'src> Checker<'src> {
         stmt_span: Span,
         depth: usize,
     ) {
+        self.check_guard_with_target(guard, op_name, stmt_span, depth, None);
+    }
+
+    fn check_guard_with_target(
+        &mut self,
+        guard: &Option<Guard>,
+        op_name: &str,
+        stmt_span: Span,
+        depth: usize,
+        target_ty: Option<Type>,
+    ) {
         let Some(g) = guard else {
             self.diags.push(Diagnostic::error(
                 "E004",
                 "Missing Mandatory `or` Guard",
                 format!("Risky operation `{op_name}` must handle failure explicitly."),
                 format!(
-                    "Add `or stop \"Error message\"`, `or skip`, or an `or:` fallback block to `{op_name}`."
+                    "Add `or stop \"Error message\"`, `or skip`, `or <fallback>`, or an `or:` fallback block to `{op_name}`."
                 ),
                 stmt_span,
             ));
@@ -1178,6 +1189,30 @@ impl<'src> Checker<'src> {
                 self.push_scope();
                 self.check_block(body, next_depth);
                 self.pop_scope();
+            }
+            Guard::Expr { value, span } => {
+                let eval = self.check_expr(*value);
+                if let (Some(expected), Some(got)) = (target_ty, eval.ty) {
+                    if expected != got {
+                        self.diags.push(Diagnostic::error(
+                            "E001",
+                            "Strict Type Lock Violation",
+                            format!(
+                                "Inline `or` fallback for `{op_name}` must be {expected}, found {got}."
+                            ),
+                            format!("Provide a {expected} fallback expression after `or`."),
+                            *span,
+                        ));
+                    }
+                } else if target_ty.is_none() {
+                    self.diags.push(Diagnostic::error(
+                        "E001",
+                        "Invalid Inline `or` Fallback",
+                        format!("`{op_name}` has no target variable for an inline `or <expr>` fallback."),
+                        "Use `or stop \"...\"`, `or skip`, `or return`, or `or:` here.",
+                        *span,
+                    ));
+                }
             }
         }
     }
@@ -1471,7 +1506,7 @@ impl<'src> Checker<'src> {
                         ));
                     }
                 }
-                self.check_guard(&guard, "ask", stmt.span, depth);
+                self.check_guard_with_target(&guard, "ask", stmt.span, depth, Some(Type::Text));
                 // Input from `ask` is TEXT and tainted until sanitized/converted.
                 self.check_arrow_target(target, target_span, Type::Text, true, "ask");
             }
@@ -1504,7 +1539,7 @@ impl<'src> Checker<'src> {
                         source_span,
                     ));
                 }
-                self.check_guard(&guard, "to number", stmt.span, depth);
+                self.check_guard_with_target(&guard, "to number", stmt.span, depth, Some(Type::Number));
                 // Numeric parsing sanitizes taint.
                 self.check_arrow_target(target, target_span, Type::Number, false, "to number");
             }
@@ -1715,6 +1750,7 @@ impl<'src> Checker<'src> {
 
             StmtKind::Each {
                 label,
+                idx_var,
                 item,
                 item_span,
                 list,
@@ -1771,6 +1807,16 @@ impl<'src> Checker<'src> {
                 self.check_depth(next_depth, stmt.span, "Loop");
 
                 self.push_scope();
+                if let Some((idx_name, idx_span)) = idx_var {
+                    self.declare(Symbol {
+                        name: idx_name,
+                        ty: Type::Number,
+                        mutable: false,
+                        tainted: false,
+                        scope: self.current_scope_label.clone(),
+                        span: idx_span,
+                    });
+                }
                 self.declare(Symbol {
                     name: item,
                     ty: item_ty,
@@ -1778,6 +1824,59 @@ impl<'src> Checker<'src> {
                     tainted: list_tainted,
                     scope: self.current_scope_label.clone(),
                     span: item_span,
+                });
+                self.loop_depth += 1;
+                self.loop_labels.push(label);
+                self.check_block(&body, next_depth);
+                self.loop_labels.pop();
+                self.loop_depth -= 1;
+                self.pop_scope();
+            }
+
+            StmtKind::EachRange {
+                label,
+                var,
+                var_span,
+                start,
+                end,
+                body,
+            } => {
+                self.clear_unread_writes();
+                let start_eval = self.check_expr(start);
+                if let Some(ty) = start_eval.ty {
+                    if ty != Type::Number {
+                        self.diags.push(Diagnostic::error(
+                            "E001",
+                            "Strict Type Lock Violation",
+                            format!("Range start in `each` must be NUMBER, found {ty}."),
+                            "Provide a NUMBER start expression, e.g. `each i in 0..10:`.",
+                            self.program.expr(start).span,
+                        ));
+                    }
+                }
+                let end_eval = self.check_expr(end);
+                if let Some(ty) = end_eval.ty {
+                    if ty != Type::Number {
+                        self.diags.push(Diagnostic::error(
+                            "E001",
+                            "Strict Type Lock Violation",
+                            format!("Range end in `each` must be NUMBER, found {ty}."),
+                            "Provide a NUMBER end expression, e.g. `each i in 0..10:`.",
+                            self.program.expr(end).span,
+                        ));
+                    }
+                }
+                let next_depth = depth + 1;
+                self.check_depth(next_depth, stmt.span, "Loop");
+
+                self.push_scope();
+                self.declare(Symbol {
+                    name: var,
+                    ty: Type::Number,
+                    mutable: false,
+                    tainted: start_eval.tainted || end_eval.tainted,
+                    scope: self.current_scope_label.clone(),
+                    span: var_span,
                 });
                 self.loop_depth += 1;
                 self.loop_labels.push(label);
@@ -1854,6 +1953,20 @@ impl<'src> Checker<'src> {
                                     format!("`repeat ... times` count must be NUMBER, found {ty}."),
                                     "Provide a numeric iteration count, e.g. `repeat 5 times:`.",
                                     self.program.expr(count).span,
+                                ));
+                            }
+                        }
+                    }
+                    RepeatKind::While(cond) => {
+                        let eval = self.check_expr(cond);
+                        if let Some(ty) = eval.ty {
+                            if ty != Type::Flag {
+                                self.diags.push(Diagnostic::error(
+                                    "E001",
+                                    "Strict Type Lock Violation",
+                                    format!("`repeat while` condition must be FLAG, found {ty}."),
+                                    "Provide a boolean FLAG condition, e.g. `repeat while [i] < 5:`.",
+                                    self.program.expr(cond).span,
                                 ));
                             }
                         }
@@ -2035,7 +2148,7 @@ impl<'src> Checker<'src> {
                         }
                     }
                 } else {
-                    self.check_guard(&guard, "arg", stmt.span, depth);
+                    self.check_guard_with_target(&guard, "arg", stmt.span, depth, Some(Type::Text));
                 }
                 // CLI arguments are external untrusted input even with fallback defaults.
                 self.check_arrow_target(target, target_span, Type::Text, true, "arg");
@@ -2852,7 +2965,7 @@ impl<'src> Checker<'src> {
                         }
                     }
                 } else {
-                    self.check_guard(&guard, "env", stmt.span, depth);
+                    self.check_guard_with_target(&guard, "env", stmt.span, depth, Some(Type::Text));
                 }
                 // Environment variables are external untrusted input even with fallback defaults.
                 self.check_arrow_target(target, target_span, Type::Text, true, "env");
@@ -3092,7 +3205,7 @@ impl<'src> Checker<'src> {
                         "get",
                     );
                 } else {
-                    self.check_guard(&guard, "get", stmt.span, depth);
+                    self.check_guard_with_target(&guard, "get", stmt.span, depth, Some(val_ty));
                     self.check_arrow_target(target, target_span, val_ty, container_tainted, "get");
                 }
             }
@@ -4118,16 +4231,18 @@ impl<'src> Checker<'src> {
             ExprKind::Unary { op, expr: inner_id } => {
                 let inner = self.check_expr(inner_id);
                 match (op, inner.ty) {
-                    (UnaryOp::Neg, Some(Type::Number)) => ExprEval {
-                        ty: Some(Type::Number),
-                        tainted: inner.tainted,
-                    },
-                    (UnaryOp::Neg, Some(other)) => {
+                    (UnaryOp::Neg, Some(Type::Number)) | (UnaryOp::BitNot, Some(Type::Number)) => {
+                        ExprEval {
+                            ty: Some(Type::Number),
+                            tainted: inner.tainted,
+                        }
+                    }
+                    (UnaryOp::Neg, Some(other)) | (UnaryOp::BitNot, Some(other)) => {
                         self.diags.push(Diagnostic::error(
                             "E001",
                             "Strict Type Lock Violation",
-                            format!("Unary `-` requires NUMBER, found {other}."),
-                            "Only negate NUMBER values.",
+                            format!("Unary `-` / `~` requires NUMBER, found {other}."),
+                            "Apply `-` or `~` only to NUMBER values.",
                             expr.span,
                         ));
                         ExprEval {
@@ -4305,6 +4420,24 @@ impl<'src> Checker<'src> {
                                         "Strict Type Lock Violation",
                                         format!("Cannot apply arithmetic operator to {lt} and {rt}."),
                                         fix,
+                                        expr.span,
+                                    ));
+                                    None
+                                }
+                            }
+                            BinOp::BitAnd
+                            | BinOp::BitOr
+                            | BinOp::BitXor
+                            | BinOp::Shl
+                            | BinOp::Shr => {
+                                if lt == Type::Number && rt == Type::Number {
+                                    Some(Type::Number)
+                                } else {
+                                    self.diags.push(Diagnostic::error(
+                                        "E001",
+                                        "Strict Type Lock Violation",
+                                        format!("Bitwise operator requires NUMBER on both sides, found {lt} and {rt}."),
+                                        "Apply `&`, `|`, `^`, `<<`, `>>` only to NUMBER values.",
                                         expr.span,
                                     ));
                                     None

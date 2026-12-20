@@ -1170,6 +1170,9 @@ fn analyze_block_usage(
                                 u.uses_int_math = true;
                                 u.uses_stop = true;
                             }
+                            BinOp::Shl | BinOp::Shr => {
+                                u.uses_int_math = true;
+                            }
                             BinOp::Matches => {
                                 u.uses_regex = true;
                                 if !matches!(rhs, IrValue::ConstText(_)) {
@@ -4610,6 +4613,19 @@ static void chant_flag_list_add(ChantFlagList l, bool v) {
         }
 
         if self.usage.uses_int_math {
+            self.out.push_str(
+                r#"CHANT_UNUSED static inline double chant_shl(double a, double b) {
+    long long sh = (long long)(b);
+    if (CHANT_UNLIKELY(sh < 0 || sh >= 64)) return 0.0;
+    return (double)((long long)((uint64_t)(long long)(a) << (unsigned)sh));
+}
+CHANT_UNUSED static inline double chant_shr(double a, double b) {
+    long long sh = (long long)(b);
+    if (CHANT_UNLIKELY(sh < 0 || sh >= 64)) return 0.0;
+    return (double)((long long)(a) >> (unsigned)sh);
+}
+"#,
+            );
             self.out.push_str(
                 r#"CHANT_UNUSED static inline double chant_div_guard(double a, double b, const char *file, int line) {
 #if !defined(CHANT_FAST_MATH) || defined(CHANT_CHECKED_MATH)
@@ -8586,6 +8602,7 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
                 match u_op {
                     UnaryOp::Neg => format!("(-({v_c}))"),
                     UnaryOp::Not => format!("(!({v_c}))"),
+                    UnaryOp::BitNot => format!("((double)(~(long long)({v_c})))"),
                     UnaryOp::Trim => format!("chant_trim({v_c})"),
                     UnaryOp::Lower => {
                         let s_expr = self.val_as_slice_expr(val);
@@ -8975,6 +8992,11 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
                     BinOp::Mul => format!("({l_c} * {r_c})"),
                     BinOp::Div => format!("chant_div_guard({l_c}, {r_c}, __FILE__, __LINE__)"),
                     BinOp::Mod => format!("chant_mod_guard({l_c}, {r_c}, __FILE__, __LINE__)"),
+                    BinOp::BitAnd => format!("((double)((long long)({l_c}) & (long long)({r_c})))"),
+                    BinOp::BitOr => format!("((double)((long long)({l_c}) | (long long)({r_c})))"),
+                    BinOp::BitXor => format!("((double)((long long)({l_c}) ^ (long long)({r_c})))"),
+                    BinOp::Shl => format!("chant_shl({l_c}, {r_c})"),
+                    BinOp::Shr => format!("chant_shr({l_c}, {r_c})"),
                     BinOp::Eq | BinOp::Is => format!("({l_c} == {r_c})"),
                     BinOp::Ne => format!("({l_c} != {r_c})"),
                     BinOp::Lt => format!("({l_c} < {r_c})"),
@@ -10181,6 +10203,38 @@ show "[r]"
         assert!(c_code.contains("#line 1 \"dir\\\\my\\\"file.chs\""), "{c_code}");
         assert!(c_code.contains("/* ZST () parameters eliminated */"), "{c_code}");
         assert!(c_code.contains("/* tail-call loop */"), "{c_code}");
+    }
+
+    #[test]
+    fn emits_bitwise_repeat_while_range_and_cross_type_try() {
+        let src = r#"
+enum E:
+    FAIL
+task sub() -> Result<NUMBER, E>:
+    return Err(E.FAIL)
+task main_t() -> Result<TEXT, E>:
+    defer show "deferred"
+    n: call sub()?
+    return Ok("[n]")
+flags: (1 | 4) & 255
+sh: (1 << 3) >> 1
+inv: ~[flags]
+mut k: 0
+repeat while [k] < 2:
+    k += 1
+each i in 0..3:
+    show "[i]"
+r: call main_t()
+if [r].is_ok():
+    stop "unexpected"
+show "[sh] [inv]"
+"#;
+        let ir = chant_core::compile_frontend(src).expect("compile");
+        let c = emit_c(&ir);
+        assert!(c.contains("chant_shl(") && c.contains("chant_shr("));
+        assert!(c.contains("& (long long)"));
+        assert!(c.contains("~(long long)"));
+        assert!(c.contains("deferred"));
     }
 }
 

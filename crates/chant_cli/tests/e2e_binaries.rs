@@ -1453,3 +1453,128 @@ show "[ans] [v]"
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn e2e_six_syntax_features_with_sanitize() {
+    let tmp_dir = std::env::temp_dir().join("chant_e2e_six_syntax");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let src = tmp_dir.join("six.chs");
+    std::fs::write(
+        &src,
+        r#"
+enum DbErr:
+    FAILED
+
+task prepare_id() -> Result<NUMBER, DbErr>:
+    return Ok(42)
+
+task bind_fail() -> Result<(), DbErr>:
+    return Err(DbErr.FAILED)
+
+task run_query(fail_now: FLAG) -> Result<TEXT, DbErr>:
+    defer show "defer-ran"
+    id: call prepare_id()?
+    if [fail_now]:
+        call bind_fail()?
+    return Ok("id=[id]")
+
+sql: """
+    SELECT id, "name"
+    FROM users;
+"""
+show "[sql]"
+
+flags: (1 | 4) & 7
+shifted: (1 << 4) ^ 2
+rsh: [shifted] >> 1
+inv: ~0
+show "bit:[flags]:[shifted]:[rsh]:[inv]"
+
+mut i: 0
+outer: repeat while [i] < 4:
+    i += 1
+    if [i] == 2:
+        skip outer
+    if [i] == 3:
+        break outer
+show "while:[i]"
+
+mut rsum: 0
+each idx in 0..5:
+    rsum += [idx]
+show "range:[rsum]"
+
+items: ["x", "y", "z"]
+each pos, val in [items]:
+    show "idx:[pos]=[val]"
+
+mut meta = map of TEXT
+set [meta]["host"] = "127.0.0.1"
+get [meta]["port"] -> [port] or "8080"
+arg 99 -> [mode] or "prod"
+show "or:[port]:[mode]"
+
+r_err: call run_query(true)
+if [r_err].is_ok():
+    stop "expected err"
+r_ok: call run_query(false)
+if not [r_ok].is_ok():
+    stop "expected ok"
+
+test "sanitize six syntax features":
+    assert not call run_query(true).is_ok()
+    assert call run_query(false).is_ok()
+"#,
+    )
+    .unwrap();
+
+    let check = std::process::Command::new(CHANT_BIN)
+        .args(["check", "--strict", src.to_str().unwrap()])
+        .output()
+        .expect("chant check --strict");
+    assert!(
+        check.status.success(),
+        "check --strict failed: {}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+
+    let san_test = std::process::Command::new(CHANT_BIN)
+        .args(["test", "--sanitize", src.to_str().unwrap()])
+        .output()
+        .expect("chant test --sanitize");
+    assert!(
+        san_test.status.success(),
+        "test --sanitize failed: {}",
+        String::from_utf8_lossy(&san_test.stderr)
+    );
+
+    let bin = tmp_dir.join("six_bin");
+    let build = std::process::Command::new(CHANT_BIN)
+        .args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .output()
+        .expect("chant build");
+    assert!(
+        build.status.success(),
+        "build --sanitize failed: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    let run = std::process::Command::new(&bin).output().expect("run six_bin");
+    assert!(
+        run.status.success(),
+        "six_bin failed: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(stdout.contains("SELECT id, \"name\"\nFROM users;"), "stdout:\n{stdout}");
+    assert!(stdout.contains("bit:5:18:9:-1"), "stdout:\n{stdout}");
+    assert!(stdout.contains("while:3"), "stdout:\n{stdout}");
+    assert!(stdout.contains("range:10"), "stdout:\n{stdout}");
+    assert!(stdout.contains("idx:0=x") && stdout.contains("idx:2=z"), "stdout:\n{stdout}");
+    assert!(stdout.contains("or:8080:prod"), "stdout:\n{stdout}");
+    assert!(stdout.contains("defer-ran"), "stdout:\n{stdout}");
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

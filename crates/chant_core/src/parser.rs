@@ -281,6 +281,27 @@ impl<'a, 'src> Parser<'a, 'src> {
                 span: or_tok.span.merge(skip_tok.span),
             })));
         }
+        if self.at(TokenKind::Ident("return")) {
+            let ret_tok = self.advance();
+            let (value, end_span) = if self.at(TokenKind::Newline)
+                || self.at(TokenKind::Dedent)
+                || self.at(TokenKind::Eof)
+            {
+                (None, ret_tok.span)
+            } else {
+                let expr_id = self.parse_expr(true)?;
+                let span = self.program.expr(expr_id).span;
+                (Some(expr_id), span)
+            };
+            let ret_stmt = self.program.alloc_stmt(Stmt {
+                kind: StmtKind::Return { value },
+                span: ret_tok.span.merge(end_span),
+            });
+            return Some(Ok(Some(Guard::Block {
+                body: vec![ret_stmt],
+                span: or_tok.span.merge(end_span),
+            })));
+        }
         if self.at(TokenKind::Colon) {
             let body = self.parse_block("`or` fallback block")?;
             let end_span = body
@@ -292,13 +313,21 @@ impl<'a, 'src> Parser<'a, 'src> {
                 span: or_tok.span.merge(end_span),
             })));
         }
+        if !self.at(TokenKind::Newline) && !self.at(TokenKind::Dedent) && !self.at(TokenKind::Eof) {
+            let val_id = self.parse_expr(true)?;
+            let val_span = self.program.expr(val_id).span;
+            return Some(Ok(Some(Guard::Expr {
+                value: val_id,
+                span: or_tok.span.merge(val_span),
+            })));
+        }
 
         let tok = self.current();
         self.diags.push(Diagnostic::error(
             "P008",
             "Invalid `or` Guard Clause",
-            "Expected `stop \"...\"`, `skip`, or `:` after `or`.",
-            "Write `or stop \"Error message\"`, `or skip`, or an `or:` fallback block.",
+            "Expected `stop \"...\"`, `skip`, `return`, `<expr>`, or `:` after `or`.",
+            "Write `or stop \"Error message\"`, `or skip`, `or return`, `or <fallback>`, or an `or:` fallback block.",
             tok.span,
         ));
         None
@@ -986,23 +1015,37 @@ impl<'a, 'src> Parser<'a, 'src> {
                 if !self.expect_line_end("method call") {
                     return None;
                 }
-                if let ExprKind::Call {
-                    name,
-                    name_span,
-                    args,
-                } = self.program.expr(call_id).kind.clone()
-                {
-                    let span = self.program.expr(call_id).span;
-                    Some(self.program.alloc_stmt(Stmt {
-                        kind: StmtKind::Call {
-                            name,
-                            name_span,
-                            args,
-                        },
-                        span,
-                    }))
-                } else {
-                    None
+                match self.program.expr(call_id).kind.clone() {
+                    ExprKind::Call {
+                        name,
+                        name_span,
+                        args,
+                    } => {
+                        let span = self.program.expr(call_id).span;
+                        Some(self.program.alloc_stmt(Stmt {
+                            kind: StmtKind::Call {
+                                name,
+                                name_span,
+                                args,
+                            },
+                            span,
+                        }))
+                    }
+                    ExprKind::Try(_) => {
+                        let span = self.program.expr(call_id).span;
+                        Some(self.program.alloc_stmt(Stmt {
+                            kind: StmtKind::Decl {
+                                mutable: false,
+                                is_const: false,
+                                name: "_",
+                                name_span: span,
+                                declared_ty: None,
+                                value: Some(call_id),
+                            },
+                            span,
+                        }))
+                    }
+                    _ => None,
                 }
             }
             TokenKind::Newline | TokenKind::Dedent | TokenKind::Eof => {
@@ -1044,7 +1087,8 @@ impl<'a, 'src> Parser<'a, 'src> {
         let end_span = match &guard {
             Some(Guard::Stop { span, .. })
             | Some(Guard::Skip { span })
-            | Some(Guard::Block { span, .. }) => *span,
+            | Some(Guard::Block { span, .. })
+            | Some(Guard::Expr { span, .. }) => *span,
             None => target_span,
         };
         if !matches!(guard, Some(Guard::Block { .. })) && !self.expect_line_end("`ask` statement") {
@@ -1088,7 +1132,8 @@ impl<'a, 'src> Parser<'a, 'src> {
         let end_span = match &guard {
             Some(Guard::Stop { span, .. })
             | Some(Guard::Skip { span })
-            | Some(Guard::Block { span, .. }) => *span,
+            | Some(Guard::Block { span, .. })
+            | Some(Guard::Expr { span, .. }) => *span,
             None => target_span,
         };
         if !matches!(guard, Some(Guard::Block { .. }))
@@ -1368,8 +1413,8 @@ impl<'a, 'src> Parser<'a, 'src> {
 
     fn parse_each(&mut self, label: Option<&'src str>) -> Option<StmtId> {
         let each_tok = self.advance();
-        let item_tok = self.current();
-        let item = match item_tok.kind {
+        let first_tok = self.current();
+        let first_name = match first_tok.kind {
             TokenKind::Ident(name) => {
                 self.advance();
                 name
@@ -1380,10 +1425,34 @@ impl<'a, 'src> Parser<'a, 'src> {
                     "Expected Loop Variable Name After `each`",
                     "Loop syntax is `each item in [list]:`.",
                     "Provide an identifier for the loop item, e.g. `each item in [tasks]:`.",
-                    item_tok.span,
+                    first_tok.span,
                 ));
                 return None;
             }
+        };
+
+        let (idx_var, item, item_span) = if self.at(TokenKind::Comma) {
+            self.advance();
+            let second_tok = self.current();
+            let second_name = match second_tok.kind {
+                TokenKind::Ident(name) => {
+                    self.advance();
+                    name
+                }
+                _ => {
+                    self.diags.push(Diagnostic::error(
+                        "P023",
+                        "Expected Item Variable Name After `,`",
+                        "Indexed loop syntax is `each idx, item in [list]:`.",
+                        format!("Write `each {first_name}, item in [tasks]:`."),
+                        second_tok.span,
+                    ));
+                    return None;
+                }
+            };
+            (Some((first_name, first_tok.span)), second_name, second_tok.span)
+        } else {
+            (None, first_name, first_tok.span)
         };
 
         if !matches!(self.current().kind, TokenKind::Ident("in")) {
@@ -1399,7 +1468,7 @@ impl<'a, 'src> Parser<'a, 'src> {
         }
         self.advance();
 
-        if matches!(self.current().kind, TokenKind::Ident("file")) {
+        if idx_var.is_none() && matches!(self.current().kind, TokenKind::Ident("file")) {
             self.advance();
             let path = self.parse_expr(false)?;
             let guard = match self.parse_optional_guard()? {
@@ -1426,13 +1495,43 @@ impl<'a, 'src> Parser<'a, 'src> {
                 kind: StmtKind::EachFileLine {
                     label,
                     item,
-                    item_span: item_tok.span,
+                    item_span,
                     path,
                     guard,
                     body,
                 },
                 span: each_tok.span.merge(end_span),
             }));
+        }
+
+        if idx_var.is_none() {
+            let saved_pos = self.pos;
+            let saved_diags = self.diags.len();
+            if let Some(start) = self.parse_expr(true) {
+                if self.at(TokenKind::DotDot) {
+                    self.advance();
+                    let end = self.parse_expr(true)?;
+                    let end_expr_span = self.program.expr(end).span;
+                    let body = self.parse_block("`each` range loop")?;
+                    let end_span = body
+                        .last()
+                        .map(|id| self.program.stmt(*id).span)
+                        .unwrap_or(end_expr_span);
+                    return Some(self.program.alloc_stmt(Stmt {
+                        kind: StmtKind::EachRange {
+                            label,
+                            var: item,
+                            var_span: item_span,
+                            start,
+                            end,
+                            body,
+                        },
+                        span: each_tok.span.merge(end_span),
+                    }));
+                }
+            }
+            self.pos = saved_pos;
+            self.diags.truncate(saved_diags);
         }
 
         let (list, list_span) = self.expect_var_target("`each` list")?;
@@ -1445,8 +1544,9 @@ impl<'a, 'src> Parser<'a, 'src> {
         Some(self.program.alloc_stmt(Stmt {
             kind: StmtKind::Each {
                 label,
+                idx_var,
                 item,
-                item_span: item_tok.span,
+                item_span,
                 list,
                 list_span,
                 body,
@@ -1460,6 +1560,11 @@ impl<'a, 'src> Parser<'a, 'src> {
         let (kind, header_end) = if matches!(self.current().kind, TokenKind::Ident("forever")) {
             let f_tok = self.advance();
             (RepeatKind::Forever, f_tok.span)
+        } else if matches!(self.current().kind, TokenKind::Ident("while")) {
+            self.advance();
+            let cond = self.parse_expr(true)?;
+            let cond_span = self.program.expr(cond).span;
+            (RepeatKind::While(cond), cond_span)
         } else {
             let count = self.parse_expr(true)?;
             let count_span = self.program.expr(count).span;
@@ -1470,9 +1575,9 @@ impl<'a, 'src> Parser<'a, 'src> {
                 let tok = self.current();
                 self.diags.push(Diagnostic::error(
                     "P045",
-                    "Expected `forever` or `<count> times` After `repeat`",
-                    "A `repeat` loop must specify either `repeat forever:` or `repeat <number> times:`.",
-                    "Write `repeat forever:` for a continuous loop or `repeat 10 times:` for a counted loop.",
+                    "Expected `forever`, `while <cond>`, or `<count> times` After `repeat`",
+                    "A `repeat` loop must specify `repeat forever:`, `repeat while <cond>:`, or `repeat <number> times:`.",
+                    "Write `repeat while [i] < 10:`, `repeat forever:`, or `repeat 10 times:`.",
                     tok.span.merge(count_span),
                 ));
                 return None;
@@ -1502,7 +1607,7 @@ impl<'a, 'src> Parser<'a, 'src> {
                 Err(()) => return None,
             };
             if let Some(
-                Guard::Stop { span, .. } | Guard::Skip { span } | Guard::Block { span, .. },
+                Guard::Stop { span, .. } | Guard::Skip { span } | Guard::Block { span, .. } | Guard::Expr { span, .. },
             ) = &guard
             {
                 end_span = *span;
@@ -1532,7 +1637,7 @@ impl<'a, 'src> Parser<'a, 'src> {
             Ok(g) => g,
             Err(()) => return None,
         };
-        if let Some(Guard::Stop { span, .. } | Guard::Skip { span } | Guard::Block { span, .. }) =
+        if let Some(Guard::Stop { span, .. } | Guard::Skip { span } | Guard::Block { span, .. } | Guard::Expr { span, .. }) =
             &guard
         {
             end_span = *span;
@@ -1602,7 +1707,7 @@ impl<'a, 'src> Parser<'a, 'src> {
             Err(()) => return None,
         };
         let end_span = match &guard {
-            Some(Guard::Stop { span, .. } | Guard::Skip { span } | Guard::Block { span, .. }) => {
+            Some(Guard::Stop { span, .. } | Guard::Skip { span } | Guard::Block { span, .. } | Guard::Expr { span, .. }) => {
                 *span
             }
             None => target_span,
@@ -1683,7 +1788,7 @@ impl<'a, 'src> Parser<'a, 'src> {
             Err(()) => return None,
         };
         let end_span = match &guard {
-            Some(Guard::Stop { span, .. } | Guard::Skip { span } | Guard::Block { span, .. }) => {
+            Some(Guard::Stop { span, .. } | Guard::Skip { span } | Guard::Block { span, .. } | Guard::Expr { span, .. }) => {
                 *span
             }
             None => target_span,
@@ -1727,7 +1832,7 @@ impl<'a, 'src> Parser<'a, 'src> {
             Ok(g) => g,
             Err(()) => return None,
         };
-        if let Some(Guard::Stop { span, .. } | Guard::Skip { span } | Guard::Block { span, .. }) =
+        if let Some(Guard::Stop { span, .. } | Guard::Skip { span } | Guard::Block { span, .. } | Guard::Expr { span, .. }) =
             &guard
         {
             end_span = *span;
@@ -1773,7 +1878,7 @@ impl<'a, 'src> Parser<'a, 'src> {
             };
             let end_span = match &guard {
                 Some(
-                    Guard::Stop { span, .. } | Guard::Skip { span } | Guard::Block { span, .. },
+                    Guard::Stop { span, .. } | Guard::Skip { span } | Guard::Block { span, .. } | Guard::Expr { span, .. },
                 ) => *span,
                 None => target_span,
             };
@@ -1827,7 +1932,7 @@ impl<'a, 'src> Parser<'a, 'src> {
             Err(()) => return None,
         };
         let end_span = match &guard {
-            Some(Guard::Stop { span, .. } | Guard::Skip { span } | Guard::Block { span, .. }) => {
+            Some(Guard::Stop { span, .. } | Guard::Skip { span } | Guard::Block { span, .. } | Guard::Expr { span, .. }) => {
                 *span
             }
             None => target_span,
@@ -1901,7 +2006,7 @@ impl<'a, 'src> Parser<'a, 'src> {
             Err(()) => return None,
         };
         let end_span = match &guard {
-            Some(Guard::Stop { span, .. } | Guard::Skip { span } | Guard::Block { span, .. }) => {
+            Some(Guard::Stop { span, .. } | Guard::Skip { span } | Guard::Block { span, .. } | Guard::Expr { span, .. }) => {
                 *span
             }
             None => target_span,
@@ -2090,7 +2195,7 @@ impl<'a, 'src> Parser<'a, 'src> {
             Err(()) => return None,
         };
         let end_span = match &guard {
-            Some(Guard::Stop { span, .. } | Guard::Skip { span } | Guard::Block { span, .. }) => {
+            Some(Guard::Stop { span, .. } | Guard::Skip { span } | Guard::Block { span, .. } | Guard::Expr { span, .. }) => {
                 *span
             }
             None => target_span,
@@ -2197,7 +2302,7 @@ impl<'a, 'src> Parser<'a, 'src> {
             Err(()) => return None,
         };
         let end_span = match &guard {
-            Some(Guard::Stop { span, .. } | Guard::Skip { span } | Guard::Block { span, .. }) => {
+            Some(Guard::Stop { span, .. } | Guard::Skip { span } | Guard::Block { span, .. } | Guard::Expr { span, .. }) => {
                 *span
             }
             None => close_tok.span,
@@ -2275,7 +2380,7 @@ impl<'a, 'src> Parser<'a, 'src> {
             Err(()) => return None,
         };
         let end_span = match &guard {
-            Some(Guard::Stop { span, .. } | Guard::Skip { span } | Guard::Block { span, .. }) => {
+            Some(Guard::Stop { span, .. } | Guard::Skip { span } | Guard::Block { span, .. } | Guard::Expr { span, .. }) => {
                 *span
             }
             None => target_span,
@@ -3176,11 +3281,41 @@ impl<'a, 'src> Parser<'a, 'src> {
             return None;
         };
         self.advance();
-        let (args, end_span) = if self.at(TokenKind::LParen) {
+        let (args, mut end_span) = if self.at(TokenKind::LParen) {
             self.parse_arg_list("`call` statement")?
         } else {
             (Vec::new(), name_tok.span)
         };
+        if self.at(TokenKind::Question) {
+            let q_tok = self.advance();
+            end_span = q_tok.span;
+            if !self.expect_line_end("`call` statement") {
+                return None;
+            }
+            let call_expr = self.program.alloc_expr(Expr {
+                kind: ExprKind::Call {
+                    name,
+                    name_span: name_tok.span,
+                    args,
+                },
+                span: call_tok.span.merge(end_span),
+            });
+            let try_expr = self.program.alloc_expr(Expr {
+                kind: ExprKind::Try(call_expr),
+                span: call_tok.span.merge(q_tok.span),
+            });
+            return Some(self.program.alloc_stmt(Stmt {
+                kind: StmtKind::Decl {
+                    mutable: false,
+                    is_const: false,
+                    name: "_",
+                    name_span: call_tok.span,
+                    declared_ty: None,
+                    value: Some(try_expr),
+                },
+                span: call_tok.span.merge(q_tok.span),
+            }));
+        }
         if !self.expect_line_end("`call` statement") {
             return None;
         }
@@ -4120,7 +4255,7 @@ impl<'a, 'src> Parser<'a, 'src> {
     }
 
     fn parse_comparison(&mut self) -> Option<ExprId> {
-        let mut lhs = self.parse_additive()?;
+        let mut lhs = self.parse_bit_or()?;
         loop {
             let op = match self.current().kind {
                 TokenKind::EqEq => BinOp::Eq,
@@ -4313,6 +4448,79 @@ impl<'a, 'src> Parser<'a, 'src> {
                 _ => break,
             };
             self.advance();
+            let rhs = self.parse_bit_or()?;
+            let span = self.program.expr(lhs).span.merge(self.program.expr(rhs).span);
+            lhs = self.program.alloc_expr(Expr {
+                kind: ExprKind::Binary { op, lhs, rhs },
+                span,
+            });
+        }
+        Some(lhs)
+    }
+
+    fn parse_bit_or(&mut self) -> Option<ExprId> {
+        let mut lhs = self.parse_bit_xor()?;
+        while self.at(TokenKind::BitOr) {
+            self.advance();
+            let rhs = self.parse_bit_xor()?;
+            let span = self.program.expr(lhs).span.merge(self.program.expr(rhs).span);
+            lhs = self.program.alloc_expr(Expr {
+                kind: ExprKind::Binary {
+                    op: BinOp::BitOr,
+                    lhs,
+                    rhs,
+                },
+                span,
+            });
+        }
+        Some(lhs)
+    }
+
+    fn parse_bit_xor(&mut self) -> Option<ExprId> {
+        let mut lhs = self.parse_bit_and()?;
+        while self.at(TokenKind::Caret) {
+            self.advance();
+            let rhs = self.parse_bit_and()?;
+            let span = self.program.expr(lhs).span.merge(self.program.expr(rhs).span);
+            lhs = self.program.alloc_expr(Expr {
+                kind: ExprKind::Binary {
+                    op: BinOp::BitXor,
+                    lhs,
+                    rhs,
+                },
+                span,
+            });
+        }
+        Some(lhs)
+    }
+
+    fn parse_bit_and(&mut self) -> Option<ExprId> {
+        let mut lhs = self.parse_shift()?;
+        while self.at(TokenKind::Amp) {
+            self.advance();
+            let rhs = self.parse_shift()?;
+            let span = self.program.expr(lhs).span.merge(self.program.expr(rhs).span);
+            lhs = self.program.alloc_expr(Expr {
+                kind: ExprKind::Binary {
+                    op: BinOp::BitAnd,
+                    lhs,
+                    rhs,
+                },
+                span,
+            });
+        }
+        Some(lhs)
+    }
+
+    fn parse_shift(&mut self) -> Option<ExprId> {
+        let mut lhs = self.parse_additive()?;
+        loop {
+            let op = match self.current().kind {
+                TokenKind::Shl => BinOp::Shl,
+                TokenKind::Shr => BinOp::Shr,
+                _ => break,
+            };
+            self.advance();
             let rhs = self.parse_additive()?;
             let span = self.program.expr(lhs).span.merge(self.program.expr(rhs).span);
             lhs = self.program.alloc_expr(Expr {
@@ -4414,6 +4622,18 @@ impl<'a, 'src> Parser<'a, 'src> {
                 Some(self.program.alloc_expr(Expr {
                     kind: ExprKind::Unary {
                         op: UnaryOp::Not,
+                        expr: inner,
+                    },
+                    span,
+                }))
+            }
+            TokenKind::Tilde => {
+                self.advance();
+                let inner = self.parse_unary()?;
+                let span = tok.span.merge(self.program.expr(inner).span);
+                Some(self.program.alloc_expr(Expr {
+                    kind: ExprKind::Unary {
+                        op: UnaryOp::BitNot,
                         expr: inner,
                     },
                     span,
@@ -4542,6 +4762,14 @@ impl<'a, 'src> Parser<'a, 'src> {
                         None
                     }
                 }
+            }
+            TokenKind::RawStr(raw) => {
+                self.advance();
+                let parts = dedent_raw_str(raw);
+                Some(self.program.alloc_expr(Expr {
+                    kind: ExprKind::Str { raw, parts },
+                    span: tok.span,
+                }))
             }
             TokenKind::FStr(raw) => {
                 self.advance();
@@ -5356,5 +5584,46 @@ fn parse_extract_template<'src>(
     literals.push(&raw[lit_start..]);
     Ok((literals, keys))
 }
+
+/// Strips one leading newline after `"""` and dedents common leading whitespace using zero-copy slices.
+fn dedent_raw_str<'src>(raw: &'src str) -> Vec<InterpPart<'src>> {
+    let trimmed = raw
+        .strip_prefix("\r\n")
+        .or_else(|| raw.strip_prefix('\n'))
+        .unwrap_or(raw);
+    let mut lines: Vec<&'src str> = trimmed
+        .split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .collect();
+    if lines.len() > 1
+        && lines
+            .last()
+            .is_some_and(|last| last.bytes().all(|b| b == b' ' || b == b'\t'))
+    {
+        lines.pop();
+    }
+    let min_indent = lines
+        .iter()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| l.bytes().take_while(|&b| b == b' ' || b == b'\t').count())
+        .min()
+        .unwrap_or(0);
+    let mut parts = Vec::with_capacity(lines.len() * 2);
+    for (idx, line) in lines.iter().enumerate() {
+        if idx > 0 {
+            parts.push(InterpPart::Lit("\n"));
+        }
+        let cut = min_indent.min(line.len());
+        let slice = &line[cut..];
+        if !slice.is_empty() || lines.len() == 1 {
+            parts.push(InterpPart::Lit(slice));
+        }
+    }
+    if parts.is_empty() {
+        parts.push(InterpPart::Lit(""));
+    }
+    parts
+}
+
 
 

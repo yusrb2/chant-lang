@@ -413,6 +413,7 @@ struct Lowerer<'a, 'src> {
     scopes: Vec<Vec<ScopedVar>>,
     loop_depth: usize,
     active_type_params: Vec<(String, Type)>,
+    current_task_ret_ty: Option<Type>,
 }
 
 /// Stage 2 of the staged lowering pipeline:
@@ -425,6 +426,7 @@ pub fn lower_to_ir(checked: &CheckedProgram<'_>) -> IrProgram {
         scopes: vec![Vec::with_capacity(16)],
         loop_depth: 0,
         active_type_params: Vec::new(),
+        current_task_ret_ty: None,
     };
 
     let root = checked.program.root.clone();
@@ -455,10 +457,13 @@ pub fn lower_to_ir(checked: &CheckedProgram<'_>) -> IrProgram {
                 });
                 ir_params.push((p.name.to_string(), resolved_ty));
             }
+            let resolved_ret = return_ty.map(|rt| lowerer.resolve_type_spec(rt));
+            lowerer.current_task_ret_ty = resolved_ret;
             let saved_scopes = std::mem::replace(&mut lowerer.scopes, vec![task_scope]);
             let mut task_body = Vec::with_capacity(body.len() * 2);
             lowerer.lower_block(body, &mut task_body);
             lowerer.scopes = saved_scopes;
+            lowerer.current_task_ret_ty = None;
             tasks.push(IrTask {
                 name: (*name).to_string(),
                 attrs: *attrs,
@@ -506,11 +511,13 @@ pub fn lower_to_ir(checked: &CheckedProgram<'_>) -> IrProgram {
                     });
                     ir_params.push((p.name.to_string(), resolved_ty));
                 }
+                let resolved_ret = return_ty.map(|rt| lowerer.resolve_type_spec(rt));
+                lowerer.current_task_ret_ty = resolved_ret;
                 let saved_scopes = std::mem::replace(&mut lowerer.scopes, vec![task_scope]);
                 let mut task_body = Vec::with_capacity(body.len() * 2);
                 lowerer.lower_block(body, &mut task_body);
                 lowerer.scopes = saved_scopes;
-                let resolved_ret = return_ty.map(|rt| lowerer.resolve_type_spec(rt));
+                lowerer.current_task_ret_ty = None;
                 lowerer.active_type_params.clear();
                 tasks.push(IrTask {
                     name: mangled,
@@ -781,7 +788,7 @@ impl<'a, 'src> Lowerer<'a, 'src> {
             } => {
                 let prompt_val = self.lower_expr(prompt, out);
                 let target_is_decl = self.bind_target(target, Type::Text);
-                let ir_guard = self.lower_guard(guard);
+                let ir_guard = self.lower_guard_with_target(guard, Some((target, Type::Text)));
                 out.push(IrInstr::Ask {
                     prompt: prompt_val,
                     target: target.to_string(),
@@ -797,7 +804,7 @@ impl<'a, 'src> Lowerer<'a, 'src> {
                 ..
             } => {
                 let target_is_decl = self.bind_target(target, Type::Number);
-                let ir_guard = self.lower_guard(guard);
+                let ir_guard = self.lower_guard_with_target(guard, Some((target, Type::Number)));
                 out.push(IrInstr::ToNumber {
                     source: IrValue::Var(source.to_string()),
                     target: target.to_string(),
@@ -993,37 +1000,174 @@ impl<'a, 'src> Lowerer<'a, 'src> {
             }
 
             StmtKind::Repeat { label, kind, body } => {
-                let ir_kind = match kind {
-                    RepeatKind::Forever => IrRepeatKind::Forever,
-                    RepeatKind::Times(count) => IrRepeatKind::Times(self.lower_expr(count, out)),
-                };
+                let ir_label = label.map(|s| s.to_string());
+                match kind {
+                    RepeatKind::While(cond) => {
+                        self.push_scope();
+                        self.loop_depth += 1;
+                        let mut ir_body = Vec::with_capacity(body.len() + 4);
+                        let cond_val = self.lower_expr(cond, &mut ir_body);
+                        let not_tmp = self.alloc_temp();
+                        ir_body.push(IrInstr::AssignTemp {
+                            dst: not_tmp,
+                            ty: Type::Flag,
+                            op: IrOp::Unary {
+                                op: UnaryOp::Not,
+                                val: cond_val,
+                            },
+                        });
+                        ir_body.push(IrInstr::If {
+                            cond: IrValue::Temp(not_tmp),
+                            then_body: vec![IrInstr::Break(ir_label.clone())],
+                            else_body: Vec::new(),
+                        });
+                        self.lower_block(&body, &mut ir_body);
+                        self.loop_depth -= 1;
+                        self.pop_scope();
+                        out.push(IrInstr::Repeat {
+                            label: ir_label,
+                            kind: IrRepeatKind::Forever,
+                            body: ir_body,
+                        });
+                    }
+                    _ => {
+                        let ir_kind = match kind {
+                            RepeatKind::Forever => IrRepeatKind::Forever,
+                            RepeatKind::Times(count) => {
+                                IrRepeatKind::Times(self.lower_expr(count, out))
+                            }
+                            RepeatKind::While(_) => unreachable!(),
+                        };
+                        self.push_scope();
+                        self.loop_depth += 1;
+                        let mut ir_body = Vec::with_capacity(body.len());
+                        self.lower_block(&body, &mut ir_body);
+                        self.loop_depth -= 1;
+                        self.pop_scope();
+                        out.push(IrInstr::Repeat {
+                            label: ir_label,
+                            kind: ir_kind,
+                            body: ir_body,
+                        });
+                    }
+                }
+            }
+
+            StmtKind::EachRange {
+                label,
+                var,
+                start,
+                end,
+                body,
+                ..
+            } => {
+                let ir_label = label.map(|s| s.to_string());
+                let start_val = self.lower_expr(start, out);
+                let end_val = self.lower_expr(end, out);
+                let counter_name = format!("__range_i_{}", self.alloc_temp());
+                let init_tmp = self.alloc_temp();
+                out.push(IrInstr::AssignTemp {
+                    dst: init_tmp,
+                    ty: Type::Number,
+                    op: IrOp::Binary {
+                        op: BinOp::Sub,
+                        lhs: start_val,
+                        rhs: IrValue::ConstNum(1.0),
+                    },
+                });
+                self.register_var(&counter_name, Type::Number);
+                out.push(IrInstr::DeclVar {
+                    name: counter_name.clone(),
+                    ty: Type::Number,
+                    mutable: true,
+                    val: IrValue::Temp(init_tmp),
+                });
                 self.push_scope();
+                self.register_var(var, Type::Number);
                 self.loop_depth += 1;
-                let mut ir_body = Vec::with_capacity(body.len());
+                let mut ir_body = Vec::with_capacity(body.len() + 4);
+                ir_body.push(IrInstr::AssignVar {
+                    name: counter_name.clone(),
+                    ty: Type::Number,
+                    op: AssignOp::AddAssign,
+                    val: Some(IrValue::ConstNum(1.0)),
+                });
+                let done_tmp = self.alloc_temp();
+                ir_body.push(IrInstr::AssignTemp {
+                    dst: done_tmp,
+                    ty: Type::Flag,
+                    op: IrOp::Binary {
+                        op: BinOp::Ge,
+                        lhs: IrValue::Var(counter_name.clone()),
+                        rhs: end_val,
+                    },
+                });
+                ir_body.push(IrInstr::If {
+                    cond: IrValue::Temp(done_tmp),
+                    then_body: vec![IrInstr::Break(ir_label.clone())],
+                    else_body: Vec::new(),
+                });
+                ir_body.push(IrInstr::DeclVar {
+                    name: var.to_string(),
+                    ty: Type::Number,
+                    mutable: false,
+                    val: IrValue::Var(counter_name),
+                });
                 self.lower_block(&body, &mut ir_body);
                 self.loop_depth -= 1;
                 self.pop_scope();
                 out.push(IrInstr::Repeat {
-                    label: label.map(|s| s.to_string()),
-                    kind: ir_kind,
+                    label: ir_label,
+                    kind: IrRepeatKind::Forever,
                     body: ir_body,
                 });
             }
 
             StmtKind::Each {
                 label,
+                idx_var,
                 item,
                 list,
                 body,
                 ..
             } => {
                 let ir_label = label.map(|s| s.to_string());
+                let idx_counter = idx_var.map(|(idx_name, _)| {
+                    let cname = format!("__each_i_{}", self.alloc_temp());
+                    self.register_var(&cname, Type::Number);
+                    out.push(IrInstr::DeclVar {
+                        name: cname.clone(),
+                        ty: Type::Number,
+                        mutable: true,
+                        val: IrValue::ConstNum(-1.0),
+                    });
+                    (cname, idx_name)
+                });
+                let inject_idx =
+                    |this: &mut Self, ir_body: &mut Vec<IrInstr>| {
+                        if let Some((ref cname, idx_name)) = idx_counter {
+                            this.register_var(idx_name, Type::Number);
+                            ir_body.push(IrInstr::AssignVar {
+                                name: cname.clone(),
+                                ty: Type::Number,
+                                op: AssignOp::AddAssign,
+                                val: Some(IrValue::ConstNum(1.0)),
+                            });
+                            ir_body.push(IrInstr::DeclVar {
+                                name: idx_name.to_string(),
+                                ty: Type::Number,
+                                mutable: false,
+                                val: IrValue::Var(cname.clone()),
+                            });
+                        }
+                    };
                 match self.lookup_var(list).map(|v| v.ty) {
                     Some(Type::Slice | Type::Text) => {
                         self.push_scope();
                         self.register_var(item, Type::Slice);
                         self.loop_depth += 1;
-                        let mut ir_body = Vec::with_capacity(body.len());
+                        let mut ir_body = Vec::with_capacity(body.len() + 2);
+                        inject_idx(self, &mut ir_body);
                         self.lower_block(&body, &mut ir_body);
                         self.loop_depth -= 1;
                         self.pop_scope();
@@ -1038,7 +1182,8 @@ impl<'a, 'src> Lowerer<'a, 'src> {
                         self.push_scope();
                         self.register_var(item, Type::Text);
                         self.loop_depth += 1;
-                        let mut ir_body = Vec::with_capacity(body.len());
+                        let mut ir_body = Vec::with_capacity(body.len() + 2);
+                        inject_idx(self, &mut ir_body);
                         self.lower_block(&body, &mut ir_body);
                         self.loop_depth -= 1;
                         self.pop_scope();
@@ -1054,7 +1199,8 @@ impl<'a, 'src> Lowerer<'a, 'src> {
                         self.push_scope();
                         self.register_var(item, Type::Text);
                         self.loop_depth += 1;
-                        let mut ir_body = Vec::with_capacity(body.len());
+                        let mut ir_body = Vec::with_capacity(body.len() + 2);
+                        inject_idx(self, &mut ir_body);
                         self.lower_block(&body, &mut ir_body);
                         self.loop_depth -= 1;
                         self.pop_scope();
@@ -1080,7 +1226,8 @@ impl<'a, 'src> Lowerer<'a, 'src> {
                         self.push_scope();
                         self.register_var(item, item_ty.to_type());
                         self.loop_depth += 1;
-                        let mut ir_body = Vec::with_capacity(body.len());
+                        let mut ir_body = Vec::with_capacity(body.len() + 2);
+                        inject_idx(self, &mut ir_body);
                         self.lower_block(&body, &mut ir_body);
                         self.loop_depth -= 1;
                         self.pop_scope();
@@ -1266,7 +1413,7 @@ impl<'a, 'src> Lowerer<'a, 'src> {
                 let idx_val = self.lower_expr(index, out);
                 let def_ir = default_val.map(|d| self.lower_expr(d, out));
                 let target_is_decl = self.bind_target(target, Type::Text);
-                let ir_guard = self.lower_guard(guard);
+                let ir_guard = self.lower_guard_with_target(guard, Some((target, Type::Text)));
                 out.push(IrInstr::Arg {
                     index: idx_val,
                     target: target.to_string(),
@@ -1367,7 +1514,7 @@ impl<'a, 'src> Lowerer<'a, 'src> {
                         let guard_ir = if def_ir.is_some() {
                             None
                         } else {
-                            Some(self.lower_guard(guard))
+                            Some(self.lower_guard_with_target(guard, Some((target, elem_ty.to_type()))))
                         };
                         out.push(IrInstr::ListGet {
                             list: map.to_string(),
@@ -1388,7 +1535,7 @@ impl<'a, 'src> Lowerer<'a, 'src> {
                         let guard_ir = if def_ir.is_some() {
                             None
                         } else {
-                            Some(self.lower_guard(guard))
+                            Some(self.lower_guard_with_target(guard, Some((target, val_ty.to_type()))))
                         };
                         out.push(IrInstr::MapGet {
                             map: map.to_string(),
@@ -1473,6 +1620,14 @@ impl<'a, 'src> Lowerer<'a, 'src> {
     }
 
     fn lower_guard(&mut self, guard: Option<Guard>) -> IrGuard {
+        self.lower_guard_with_target(guard, None)
+    }
+
+    fn lower_guard_with_target(
+        &mut self,
+        guard: Option<Guard>,
+        target: Option<(&str, Type)>,
+    ) -> IrGuard {
         match guard {
             None => IrGuard::Skip,
             Some(Guard::Skip { .. }) => IrGuard::Skip,
@@ -1499,6 +1654,19 @@ impl<'a, 'src> Lowerer<'a, 'src> {
                 self.lower_block(&body, &mut ir_body);
                 self.pop_scope();
                 IrGuard::Block(ir_body)
+            }
+            Some(Guard::Expr { value, .. }) => {
+                let mut block = Vec::new();
+                if let Some((t_name, t_ty)) = target {
+                    let val = self.lower_expr_with_hint(value, Some(t_ty), &mut block);
+                    block.push(IrInstr::AssignVar {
+                        name: t_name.to_string(),
+                        ty: t_ty,
+                        op: AssignOp::Set,
+                        val: Some(val),
+                    });
+                }
+                IrGuard::Block(block)
             }
         }
     }
@@ -2234,18 +2402,19 @@ impl<'a, 'src> Lowerer<'a, 'src> {
                     ty: err_scalar.to_type(),
                     op: IrOp::ResultUnwrapErr(res_val.clone()),
                 });
+                let ret_ty = self.current_task_ret_ty.unwrap_or(in_ty);
                 let ret_res_tmp = self.alloc_temp();
                 early_body.push(IrInstr::AssignTemp {
                     dst: ret_res_tmp,
-                    ty: in_ty,
+                    ty: ret_ty,
                     op: IrOp::ResultErr {
                         val: IrValue::Temp(err_tmp),
-                        res_ty: in_ty,
+                        res_ty: ret_ty,
                     },
                 });
                 early_body.push(IrInstr::Return {
                     val: Some(IrValue::Temp(ret_res_tmp)),
-                    ty: Some(in_ty),
+                    ty: Some(ret_ty),
                 });
                 out.push(IrInstr::If {
                     cond: IrValue::Temp(not_ok_tmp),
@@ -2440,6 +2609,7 @@ fn format_op(op: &IrOp) -> String {
             let sym = match op {
                 UnaryOp::Neg => "-",
                 UnaryOp::Not => "not ",
+                UnaryOp::BitNot => "~",
                 UnaryOp::Trim => "trim ",
                 UnaryOp::Lower => "lower ",
                 UnaryOp::Upper => "upper ",
@@ -2453,6 +2623,11 @@ fn format_op(op: &IrOp) -> String {
                 BinOp::Mul => "*",
                 BinOp::Div => "/",
                 BinOp::Mod => "%",
+                BinOp::BitAnd => "&",
+                BinOp::BitOr => "|",
+                BinOp::BitXor => "^",
+                BinOp::Shl => "<<",
+                BinOp::Shr => ">>",
                 BinOp::Eq => "==",
                 BinOp::Ne => "!=",
                 BinOp::Lt => "<",

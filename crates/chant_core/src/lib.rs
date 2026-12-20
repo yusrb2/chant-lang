@@ -1692,4 +1692,88 @@ entry = "src/main.chs"
         assert_eq!(m.entry.as_deref(), Some("src/main.chs"));
         assert!(m.render().contains("entry = \"src/main.chs\""));
     }
+
+    #[test]
+    fn six_syntax_features_valid_and_diagnostics() {
+        let valid = r#"
+enum AppErr:
+    BAD
+
+task inner_ok() -> Result<NUMBER, AppErr>:
+    return Ok(7)
+
+task unit_fail() -> Result<(), AppErr>:
+    return Err(AppErr.BAD)
+
+task outer_ok() -> Result<TEXT, AppErr>:
+    defer show "cleanup"
+    n: call inner_ok()?
+    call unit_fail()?
+    return Ok("ok:[n]")
+
+sql: """
+    CREATE TABLE users (
+        id INTEGER PRIMARY KEY,
+        name TEXT NOT NULL
+    );
+"""
+
+flags: 1 | 4
+masked: [flags] & 255
+shifted: 1 << 4
+xored: [shifted] ^ 3
+rshift: [xored] >> 1
+inv: ~[masked]
+
+mut i: 0
+outer: repeat while [i] < 4:
+    i += 1
+    if [i] == 2:
+        skip outer
+
+each idx in 0..3:
+    show "[idx]"
+
+tasks: ["a", "b"]
+each pos, item in [tasks]:
+    show "[pos]:[item]"
+
+mut meta = map of TEXT
+set [meta]["started"] = "yes"
+get [meta]["missing"] -> [ts] or "unknown"
+arg 99 -> [port] or "8080"
+show "[sql] [rshift] [inv] [ts] [port]"
+"#;
+        let checked = compile_frontend(valid).expect("all 6 syntax features should compile");
+        let ir = ir::lower_to_ir(&checked);
+        assert!(!ir.tasks.is_empty());
+
+        // 1. repeat while with non-FLAG condition
+        let bad_while = "repeat while 123:\n    show \"x\"\n";
+        let errs = compile_frontend(bad_while).expect_err("non-FLAG repeat while should fail");
+        assert!(errs.iter().any(|d| d.code == "E001"));
+
+        // 2. ? outside Result task
+        let bad_try = "task f() -> NUMBER:\n    return Ok(1)?\n";
+        let errs = compile_frontend(bad_try).expect_err("? outside Result task should fail");
+        assert!(errs.iter().any(|d| d.code == "E001"));
+
+        // 3. inline or fallback type mismatch
+        let bad_or = "mut m = map of TEXT\nset [m][\"a\"] = \"b\"\nget [m][\"x\"] -> [v] or 42\n";
+        let errs = compile_frontend(bad_or).expect_err("mismatched inline or fallback should fail");
+        assert!(errs.iter().any(|d| d.code == "E001"));
+
+        // 4. bitwise on TEXT
+        let bad_bit = "x: \"abc\" & 1\n";
+        let errs = compile_frontend(bad_bit).expect_err("bitwise on TEXT should fail");
+        assert!(errs.iter().any(|d| d.code == "E001"));
+
+        // 5. accurate line tracking after multi-line string
+        let span_after_multiline = "s: \"\"\"\nline1\nline2\n\"\"\"\nx: \"abc\" & 1\n";
+        let errs = compile_frontend(span_after_multiline).expect_err("error on line 5");
+        assert!(
+            errs.iter().any(|d| d.span.line == 5),
+            "expected error on line 5 after multiline string, got: {errs:?}"
+        );
+    }
 }

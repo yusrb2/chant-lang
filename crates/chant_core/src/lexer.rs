@@ -13,6 +13,7 @@ pub struct Token<'src> {
 pub enum TokenKind<'src> {
     Ident(&'src str),
     Str(&'src str),
+    RawStr(&'src str),
     FStr(&'src str),
     Number(&'src str),
 
@@ -61,6 +62,12 @@ pub enum TokenKind<'src> {
     Slash,
     Percent,
     Pipe,
+    Amp,
+    BitOr,
+    Caret,
+    Shl,
+    Shr,
+    Tilde,
     Ge,
     Le,
     EqEq,
@@ -455,6 +462,60 @@ pub fn tokenize<'src>(source: &'src str) -> Result<Vec<Token<'src>>, Vec<Diagnos
                 continue;
             }
 
+            // Multi-line raw string literal (`""" ... """`)
+            if b == b'"'
+                && pos + 2 < len
+                && bytes[pos + 1] == b'"'
+                && bytes[pos + 2] == b'"'
+            {
+                let start_line = line_num;
+                let start_col = col;
+                pos += 3;
+                col += 3;
+                let str_start = pos;
+                let mut closed = false;
+                while pos < len {
+                    if bytes[pos] == b'"'
+                        && pos + 2 < len
+                        && bytes[pos + 1] == b'"'
+                        && bytes[pos + 2] == b'"'
+                    {
+                        let raw = &source[str_start..pos];
+                        pos += 3;
+                        col += 3;
+                        tokens.push(Token {
+                            kind: TokenKind::RawStr(raw),
+                            span: Span::new(start_line, start_col, col),
+                        });
+                        closed = true;
+                        break;
+                    }
+                    if bytes[pos] == b'\n' {
+                        pos += 1;
+                        line_num += 1;
+                        col = 1;
+                        continue;
+                    }
+                    let ch_len = source[pos..]
+                        .chars()
+                        .next()
+                        .map(|c| c.len_utf8())
+                        .unwrap_or(1);
+                    pos += ch_len;
+                    col = col.saturating_add(1);
+                }
+                if !closed {
+                    diags.push(Diagnostic::error(
+                        "L005",
+                        "Unterminated Multi-Line String Literal",
+                        "Reached the end of the file before finding the closing `\"\"\"`.",
+                        "Add a closing triple quote `\"\"\"` at the end of the string.",
+                        Span::new(start_line, start_col, start_col + 3),
+                    ));
+                }
+                continue;
+            }
+
             // f-string or String literal
             if (b == b'f' && pos + 1 < len && bytes[pos + 1] == b'"') || b == b'"' {
                 let is_fstr = b == b'f';
@@ -594,6 +655,8 @@ pub fn tokenize<'src>(source: &'src str) -> Result<Vec<Token<'src>>, Vec<Diagnos
                 (b'<', Some(b'=')) => Some(TokenKind::Le),
                 (b'=', Some(b'=')) => Some(TokenKind::EqEq),
                 (b'!', Some(b'=')) => Some(TokenKind::BangEq),
+                (b'<', Some(b'<')) => Some(TokenKind::Shl),
+                (b'>', Some(b'>')) => Some(TokenKind::Shr),
                 _ => None,
             };
             if let Some(kind) = two_char {
@@ -625,6 +688,10 @@ pub fn tokenize<'src>(source: &'src str) -> Result<Vec<Token<'src>>, Vec<Diagnos
                 b'>' => Some(TokenKind::Gt),
                 b'<' => Some(TokenKind::Lt),
                 b'=' => Some(TokenKind::Eq),
+                b'&' => Some(TokenKind::Amp),
+                b'|' => Some(TokenKind::BitOr),
+                b'^' => Some(TokenKind::Caret),
+                b'~' => Some(TokenKind::Tilde),
                 _ => None,
             };
             if let Some(kind) = one_char {

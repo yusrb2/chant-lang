@@ -1939,7 +1939,7 @@ fn block_is_pure<'a>(
                     return false;
                 }
             }
-            StmtKind::Each { body, .. } => {
+            StmtKind::Each { body, .. } | StmtKind::EachRange { body, .. } => {
                 if !block_is_pure(program, body, locals, visiting) {
                     return false;
                 }
@@ -4737,6 +4737,35 @@ impl<'a, 'src> DryRunner<'a, 'src> {
                     items.retain(|x| x != &v);
                 }
             }
+            StmtKind::EachRange {
+                var,
+                start,
+                end,
+                body,
+                ..
+            } => {
+                let s = match self.eval_expr(start) {
+                    SimVal::Number(v) => v as i64,
+                    _ => 0,
+                };
+                let e = match self.eval_expr(end) {
+                    SimVal::Number(v) => v as i64,
+                    _ => 0,
+                };
+                self.loop_depth += 1;
+                for i in s..e {
+                    self.env.insert(var, SimVal::Number(i as f64));
+                    match self.exec_block(&body) {
+                        SimFlow::Next | SimFlow::Continue => {}
+                        SimFlow::Break => break,
+                        other => {
+                            self.loop_depth -= 1;
+                            return other;
+                        }
+                    }
+                }
+                self.loop_depth -= 1;
+            }
             StmtKind::Each {
                 item, list, body, ..
             } => {
@@ -5152,6 +5181,23 @@ impl<'a, 'src> DryRunner<'a, 'src> {
                     }
                     self.loop_depth -= 1;
                 }
+                chant_core::ast::RepeatKind::While(cond_expr) => {
+                    self.loop_depth += 1;
+                    for _ in 0..10_000 {
+                        if !matches!(self.eval_expr(cond_expr), SimVal::Flag(true)) {
+                            break;
+                        }
+                        match self.exec_block(&body) {
+                            SimFlow::Next | SimFlow::Continue => {}
+                            SimFlow::Break => break,
+                            other => {
+                                self.loop_depth -= 1;
+                                return other;
+                            }
+                        }
+                    }
+                    self.loop_depth -= 1;
+                }
             },
             StmtKind::Test { .. } | StmtKind::Bench { .. } | StmtKind::Enum { .. } => {}
             StmtKind::Match { target, arms } => {
@@ -5243,7 +5289,7 @@ impl<'a, 'src> DryRunner<'a, 'src> {
                     SimFlow::Stop(self.eval_expr(*message).display())
                 }
             }
-            Some(Guard::Skip { .. }) | None => SimFlow::Next,
+            Some(Guard::Skip { .. }) | Some(Guard::Expr { .. }) | None => SimFlow::Next,
             Some(Guard::Block { body, .. }) => self.exec_block(body),
         }
     }

@@ -298,6 +298,7 @@ pub struct Expr<'src> {
 pub enum UnaryOp {
     Neg,
     Not,
+    BitNot,
     Trim,
     Lower,
     Upper,
@@ -311,6 +312,11 @@ pub enum BinOp {
     Mul,
     Div,
     Mod,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
     Eq,
     Ne,
     Lt,
@@ -658,6 +664,10 @@ pub enum Guard {
         body: Vec<StmtId>,
         span: Span,
     },
+    Expr {
+        value: ExprId,
+        span: Span,
+    },
 }
 
 /// Read/capture granularity mode.
@@ -679,6 +689,7 @@ pub enum SleepUnit {
 pub enum RepeatKind {
     Forever,
     Times(ExprId),
+    While(ExprId),
 }
 
 /// Statement variants.
@@ -754,10 +765,19 @@ pub enum StmtKind<'src> {
     },
     Each {
         label: Option<&'src str>,
+        idx_var: Option<(&'src str, Span)>,
         item: &'src str,
         item_span: Span,
         list: &'src str,
         list_span: Span,
+        body: Vec<StmtId>,
+    },
+    EachRange {
+        label: Option<&'src str>,
+        var: &'src str,
+        var_span: Span,
+        start: ExprId,
+        end: ExprId,
         body: Vec<StmtId>,
     },
     EachFileLine {

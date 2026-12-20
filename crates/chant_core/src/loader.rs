@@ -547,6 +547,10 @@ fn rebase_guard(guard: &Guard, expr_offset: u32, stmt_offset: u32) -> Guard {
             body: body.iter().map(|s| StmtId(s.0 + stmt_offset)).collect(),
             span: *span,
         },
+        Guard::Expr { value, span } => Guard::Expr {
+            value: ExprId(value.0 + expr_offset),
+            span: *span,
+        },
     }
 }
 
@@ -661,6 +665,7 @@ fn rebase_stmt<'src>(stmt: &Stmt<'src>, expr_offset: u32, stmt_offset: u32) -> S
         },
         StmtKind::Each {
             label,
+            idx_var,
             item,
             item_span,
             list,
@@ -668,10 +673,26 @@ fn rebase_stmt<'src>(stmt: &Stmt<'src>, expr_offset: u32, stmt_offset: u32) -> S
             body,
         } => StmtKind::Each {
             label: *label,
+            idx_var: *idx_var,
             item,
             item_span: *item_span,
             list,
             list_span: *list_span,
+            body: body.iter().copied().map(rs).collect(),
+        },
+        StmtKind::EachRange {
+            label,
+            var,
+            var_span,
+            start,
+            end,
+            body,
+        } => StmtKind::EachRange {
+            label: *label,
+            var,
+            var_span: *var_span,
+            start: re(*start),
+            end: re(*end),
             body: body.iter().copied().map(rs).collect(),
         },
         StmtKind::EachFileLine {
@@ -694,6 +715,7 @@ fn rebase_stmt<'src>(stmt: &Stmt<'src>, expr_offset: u32, stmt_offset: u32) -> S
             kind: match kind {
                 crate::ast::RepeatKind::Forever => crate::ast::RepeatKind::Forever,
                 crate::ast::RepeatKind::Times(c) => crate::ast::RepeatKind::Times(re(*c)),
+                crate::ast::RepeatKind::While(c) => crate::ast::RepeatKind::While(re(*c)),
             },
             body: body.iter().copied().map(rs).collect(),
         },
