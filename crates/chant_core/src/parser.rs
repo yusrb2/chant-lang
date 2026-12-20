@@ -524,7 +524,23 @@ impl<'a, 'src> Parser<'a, 'src> {
                     TokenKind::Eq | TokenKind::PlusEq | TokenKind::PlusPlus | TokenKind::LParen
                 ) =>
             {
-                self.parse_defer()
+                self.parse_defer(false)
+            }
+            TokenKind::Ident("errdefer")
+                if !matches!(
+                    self.peek(1).kind,
+                    TokenKind::Eq | TokenKind::PlusEq | TokenKind::PlusPlus | TokenKind::LParen
+                ) =>
+            {
+                self.parse_defer(true)
+            }
+            TokenKind::Ident("static_assert")
+                if !matches!(
+                    self.peek(1).kind,
+                    TokenKind::Colon | TokenKind::Eq | TokenKind::PlusEq | TokenKind::PlusPlus | TokenKind::LParen
+                ) =>
+            {
+                self.parse_static_assert()
             }
             TokenKind::Ident("import")
                 if !matches!(
@@ -1393,10 +1409,11 @@ impl<'a, 'src> Parser<'a, 'src> {
         }))
     }
 
-    fn parse_defer(&mut self) -> Option<StmtId> {
+    fn parse_defer(&mut self, is_err: bool) -> Option<StmtId> {
         let defer_tok = self.advance();
+        let ctx = if is_err { "`errdefer` block" } else { "`defer` block" };
         let body = if self.at(TokenKind::Colon) {
-            self.parse_block("`defer` block")?
+            self.parse_block(ctx)?
         } else {
             let inner = self.parse_stmt()?;
             vec![inner]
@@ -1406,8 +1423,52 @@ impl<'a, 'src> Parser<'a, 'src> {
             .map(|id| self.program.stmt(*id).span)
             .unwrap_or(defer_tok.span);
         Some(self.program.alloc_stmt(Stmt {
-            kind: StmtKind::Defer { body },
+            kind: if is_err {
+                StmtKind::ErrDefer { body }
+            } else {
+                StmtKind::Defer { body }
+            },
             span: defer_tok.span.merge(end_span),
+        }))
+    }
+
+    fn parse_static_assert(&mut self) -> Option<StmtId> {
+        let sa_tok = self.advance();
+        let cond = self.parse_expr(true)?;
+        if !self.at(TokenKind::Comma) {
+            let t = self.current();
+            self.diags.push(Diagnostic::error(
+                "P020",
+                "Expected `,` After `static_assert` Condition",
+                "Compile-time assertion syntax is `static_assert <cond>, \"message\"`.",
+                "Add `, \"message\"` after the condition.",
+                t.span,
+            ));
+            return None;
+        }
+        self.advance();
+        let msg_tok = self.current();
+        let TokenKind::Str(msg) = msg_tok.kind else {
+            self.diags.push(Diagnostic::error(
+                "P020",
+                "Expected String Literal Message in `static_assert`",
+                "`static_assert` requires a quoted message string after `,`.",
+                "Write e.g. `static_assert [MAX_POOL] > 0, \"Pool size must be positive\"`.",
+                msg_tok.span,
+            ));
+            return None;
+        };
+        self.advance();
+        if !self.expect_line_end("`static_assert` statement") {
+            return None;
+        }
+        Some(self.program.alloc_stmt(Stmt {
+            kind: StmtKind::StaticAssert {
+                cond,
+                msg,
+                msg_span: msg_tok.span,
+            },
+            span: sa_tok.span.merge(msg_tok.span),
         }))
     }
 
@@ -2704,12 +2765,33 @@ impl<'a, 'src> Parser<'a, 'src> {
     }
 
     fn parse_arg_list(&mut self, context: &str) -> Option<(Vec<ExprId>, Span)> {
+        let (args, _names, close) = self.parse_arg_list_named(context)?;
+        Some((args, close))
+    }
+
+    fn parse_arg_list_named(
+        &mut self,
+        context: &str,
+    ) -> Option<(Vec<ExprId>, Vec<Option<(&'src str, Span)>>, Span)> {
         self.advance(); // consume `(`
         let mut args = Vec::new();
+        let mut names = Vec::new();
         if !self.at(TokenKind::RParen) {
             loop {
+                let arg_name = if let TokenKind::Ident(n) = self.current().kind {
+                    if self.peek(1).kind == TokenKind::Colon {
+                        let tok = self.advance();
+                        self.advance(); // consume `:`
+                        Some((n, tok.span))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
                 let expr = self.parse_expr(true)?;
                 args.push(expr);
+                names.push(arg_name);
                 if self.at(TokenKind::Comma) {
                     self.advance();
                     if self.at(TokenKind::RParen) {
@@ -2732,7 +2814,7 @@ impl<'a, 'src> Parser<'a, 'src> {
             return None;
         }
         let close = self.advance();
-        Some((args, close.span))
+        Some((args, names, close.span))
     }
 
     fn parse_attributed_item(&mut self) -> Option<StmtId> {
@@ -3281,11 +3363,12 @@ impl<'a, 'src> Parser<'a, 'src> {
             return None;
         };
         self.advance();
-        let (args, mut end_span) = if self.at(TokenKind::LParen) {
-            self.parse_arg_list("`call` statement")?
+        let (args, arg_names, mut end_span) = if self.at(TokenKind::LParen) {
+            self.parse_arg_list_named("`call` statement")?
         } else {
-            (Vec::new(), name_tok.span)
+            (Vec::new(), Vec::new(), name_tok.span)
         };
+        let has_named = arg_names.iter().any(|n| n.is_some());
         if self.at(TokenKind::Question) {
             let q_tok = self.advance();
             end_span = q_tok.span;
@@ -3300,6 +3383,9 @@ impl<'a, 'src> Parser<'a, 'src> {
                 },
                 span: call_tok.span.merge(end_span),
             });
+            if has_named {
+                self.program.expr_arg_names.insert(call_expr.0, arg_names);
+            }
             let try_expr = self.program.alloc_expr(Expr {
                 kind: ExprKind::Try(call_expr),
                 span: call_tok.span.merge(q_tok.span),
@@ -3319,14 +3405,18 @@ impl<'a, 'src> Parser<'a, 'src> {
         if !self.expect_line_end("`call` statement") {
             return None;
         }
-        Some(self.program.alloc_stmt(Stmt {
+        let stmt_id = self.program.alloc_stmt(Stmt {
             kind: StmtKind::Call {
                 name,
                 name_span: name_tok.span,
                 args,
             },
             span: call_tok.span.merge(end_span),
-        }))
+        });
+        if has_named {
+            self.program.stmt_arg_names.insert(stmt_id.0, arg_names);
+        }
+        Some(stmt_id)
     }
 
     fn parse_test(&mut self) -> Option<StmtId> {
@@ -4575,27 +4665,61 @@ impl<'a, 'src> Parser<'a, 'src> {
         while self.at(TokenKind::Pipe) {
             self.advance();
             let fn_tok = self.current();
-            let op = match fn_tok.kind {
-                TokenKind::Ident("trim") => UnaryOp::Trim,
-                TokenKind::Ident("lower") => UnaryOp::Lower,
-                TokenKind::Ident("upper") => UnaryOp::Upper,
-                _ => {
-                    self.diags.push(Diagnostic::error(
-                        "P048",
-                        "Invalid Pipe Transform",
-                        "Pipe operator `|>` only supports pure side-effect-free text transforms: `trim`, `lower`, and `upper`.",
-                        "Write e.g. `trim [line] |> lower` or `[line] |> trim |> upper`.",
-                        fn_tok.span,
-                    ));
-                    return None;
+            if !self.peek(1).kind.eq(&TokenKind::LParen) {
+                let builtin = match fn_tok.kind {
+                    TokenKind::Ident("trim") => Some(UnaryOp::Trim),
+                    TokenKind::Ident("lower") => Some(UnaryOp::Lower),
+                    TokenKind::Ident("upper") => Some(UnaryOp::Upper),
+                    _ => None,
+                };
+                if let Some(op) = builtin {
+                    self.advance();
+                    let span = self.program.expr(current).span.merge(fn_tok.span);
+                    current = self.program.alloc_expr(Expr {
+                        kind: ExprKind::Unary { op, expr: current },
+                        span,
+                    });
+                    continue;
                 }
+            }
+            let Some(task_name) = token_as_task_name(fn_tok.kind) else {
+                self.diags.push(Diagnostic::error(
+                    "P048",
+                    "Invalid Pipe Transform",
+                    "Pipe operator `|>` only supports built-in text transforms (`trim`, `lower`, `upper`) or `[pure]` task calls.",
+                    "Write e.g. `[line] |> trim |> lower` or `[input] |> my_pure_task(16)`.",
+                    fn_tok.span,
+                ));
+                return None;
             };
             self.advance();
-            let span = self.program.expr(current).span.merge(fn_tok.span);
-            current = self.program.alloc_expr(Expr {
-                kind: ExprKind::Unary { op, expr: current },
+            let (args, arg_names, end_span) = if self.at(TokenKind::LParen) {
+                let (mut rest, mut rest_names, close_span) =
+                    self.parse_arg_list_named("pipe call")?;
+                let mut all = Vec::with_capacity(1 + rest.len());
+                all.push(current);
+                all.append(&mut rest);
+                let mut all_names = Vec::with_capacity(1 + rest_names.len());
+                all_names.push(None);
+                all_names.append(&mut rest_names);
+                (all, all_names, close_span)
+            } else {
+                (vec![current], vec![None], fn_tok.span)
+            };
+            let span = self.program.expr(current).span.merge(end_span);
+            let call_id = self.program.alloc_expr(Expr {
+                kind: ExprKind::Call {
+                    name: task_name,
+                    name_span: fn_tok.span,
+                    args,
+                },
                 span,
             });
+            self.program.pipe_calls.insert(call_id.0);
+            if arg_names.iter().any(|n| n.is_some()) {
+                self.program.expr_arg_names.insert(call_id.0, arg_names);
+            }
+            current = call_id;
         }
         Some(current)
     }
@@ -5123,19 +5247,23 @@ impl<'a, 'src> Parser<'a, 'src> {
                 let kw_tok = self.advance();
                 let name = token_as_task_name(self.current().kind).unwrap();
                 let name_tok = self.advance();
-                let (args, end_span) = if self.at(TokenKind::LParen) {
-                    self.parse_arg_list("task call")?
+                let (args, arg_names, end_span) = if self.at(TokenKind::LParen) {
+                    self.parse_arg_list_named("task call")?
                 } else {
-                    (Vec::new(), name_tok.span)
+                    (Vec::new(), Vec::new(), name_tok.span)
                 };
-                Some(self.program.alloc_expr(Expr {
+                let eid = self.program.alloc_expr(Expr {
                     kind: ExprKind::Call {
                         name,
                         name_span: name_tok.span,
                         args,
                     },
                     span: kw_tok.span.merge(end_span),
-                }))
+                });
+                if arg_names.iter().any(|n| n.is_some()) {
+                    self.program.expr_arg_names.insert(eid.0, arg_names);
+                }
+                Some(eid)
             }
             TokenKind::Ident("Ok") if self.peek(1).kind == TokenKind::LParen => {
                 let tok = self.advance();
@@ -5391,12 +5519,16 @@ impl<'a, 'src> Parser<'a, 'src> {
                 let m_tok = self.current();
                 let method_name = token_as_task_name(m_tok.kind).unwrap();
                 self.advance();
-                let (mut rest_args, close_span) = self.parse_arg_list("method call")?;
+                let (mut rest_args, mut rest_names, close_span) =
+                    self.parse_arg_list_named("method call")?;
                 let mut all_args = Vec::with_capacity(1 + rest_args.len());
                 all_args.push(expr_id);
                 all_args.append(&mut rest_args);
+                let mut all_names = Vec::with_capacity(1 + rest_names.len());
+                all_names.push(None);
+                all_names.append(&mut rest_names);
                 let recv_span = self.program.expr(expr_id).span;
-                expr_id = self.program.alloc_expr(Expr {
+                let eid = self.program.alloc_expr(Expr {
                     kind: ExprKind::Call {
                         name: method_name,
                         name_span: m_tok.span,
@@ -5404,6 +5536,10 @@ impl<'a, 'src> Parser<'a, 'src> {
                     },
                     span: recv_span.merge(close_span),
                 });
+                if all_names.iter().any(|n| n.is_some()) {
+                    self.program.expr_arg_names.insert(eid.0, all_names);
+                }
+                expr_id = eid;
             } else if self.at(TokenKind::LBracket) {
                 self.advance(); // `[`
                 let start = if self.at(TokenKind::DotDot) {

@@ -258,6 +258,7 @@ pub enum IrInstr {
         ty: Option<Type>,
     },
     Defer(Vec<IrInstr>),
+    ErrDefer(Vec<IrInstr>),
     Show {
         val: IrValue,
         ty: Type,
@@ -704,12 +705,15 @@ impl<'a, 'src> Lowerer<'a, 'src> {
 
             StmtKind::Decl {
                 mutable,
-                is_const: _,
+                is_const,
                 name,
                 name_span,
                 value,
                 ..
             } => {
+                if is_const && self.checked.const_values.contains_key(name) {
+                    return;
+                }
                 if let Some(v_id) = value {
                     let expr_ty = self.expr_type(v_id);
                     let ty = self.resolved_symbol_type(name, name_span, expr_ty);
@@ -1437,8 +1441,14 @@ impl<'a, 'src> Lowerer<'a, 'src> {
                     .get(&stmt_id.0)
                     .cloned()
                     .unwrap_or_else(|| name.to_string());
-                let mut ir_args = Vec::with_capacity(args.len());
-                for a in args {
+                let call_args = self
+                    .checked
+                    .reordered_stmt_calls
+                    .get(&stmt_id.0)
+                    .map(|v| v.as_slice())
+                    .unwrap_or(&args);
+                let mut ir_args = Vec::with_capacity(call_args.len());
+                for &a in call_args {
                     ir_args.push(self.lower_expr(a, out));
                 }
                 out.push(IrInstr::CallTask {
@@ -1463,6 +1473,14 @@ impl<'a, 'src> Lowerer<'a, 'src> {
                 self.lower_block(&body, &mut ir_body);
                 out.push(IrInstr::Defer(ir_body));
             }
+
+            StmtKind::ErrDefer { body } => {
+                let mut ir_body = Vec::with_capacity(body.len());
+                self.lower_block(&body, &mut ir_body);
+                out.push(IrInstr::ErrDefer(ir_body));
+            }
+
+            StmtKind::StaticAssert { .. } => {}
 
             StmtKind::Import { .. } => {}
 
@@ -1687,7 +1705,13 @@ impl<'a, 'src> Lowerer<'a, 'src> {
             ExprKind::Bool(b) => IrValue::ConstFlag(b),
             ExprKind::Unit => IrValue::ConstFlag(false),
             ExprKind::Var(name) => {
-                if name == "args" && self.lookup_var("args").is_none() {
+                if let Some(cv) = self.checked.const_values.get(name) {
+                    match cv {
+                        crate::checker::ConstVal::Num(n) => IrValue::ConstNum(*n),
+                        crate::checker::ConstVal::Flag(b) => IrValue::ConstFlag(*b),
+                        crate::checker::ConstVal::Text(s) => IrValue::ConstText(s.clone()),
+                    }
+                } else if name == "args" && self.lookup_var("args").is_none() {
                     IrValue::Args
                 } else {
                     IrValue::Var(name.to_string())
@@ -1970,6 +1994,13 @@ impl<'a, 'src> Lowerer<'a, 'src> {
                 IrValue::Temp(dst)
             }
             ExprKind::Call { name, args, .. } => {
+                let reordered_args = self
+                    .checked
+                    .reordered_expr_calls
+                    .get(&expr_id.0)
+                    .map(|v| v.as_slice())
+                    .unwrap_or(&args);
+                let args = reordered_args;
                 if name == "clone" && args.len() == 1 {
                     return self.lower_expr(args[0], out);
                 }
@@ -2015,7 +2046,7 @@ impl<'a, 'src> Lowerer<'a, 'src> {
                 }
                 let ty = self.expr_type(expr_id);
                 let mut ir_args = Vec::with_capacity(args.len());
-                for a in args {
+                for &a in args {
                     ir_args.push(self.lower_expr(a, out));
                 }
                 let target_name = self
@@ -2865,6 +2896,10 @@ fn format_instr(instr: &IrInstr, level: usize, out: &mut String) {
         },
         IrInstr::Defer(body) => {
             out.push_str("defer:\n");
+            format_block(body, level + 1, out);
+        }
+        IrInstr::ErrDefer(body) => {
+            out.push_str("errdefer:\n");
             format_block(body, level + 1, out);
         }
         IrInstr::Show { val, ty } => {

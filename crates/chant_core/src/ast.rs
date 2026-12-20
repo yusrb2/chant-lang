@@ -232,6 +232,9 @@ pub struct Program<'src> {
     pub root: Vec<StmtId>,
     pub embed_dirs: Vec<std::path::PathBuf>,
     pub project_root: Option<std::path::PathBuf>,
+    pub pipe_calls: std::collections::HashSet<u32>,
+    pub expr_arg_names: std::collections::HashMap<u32, Vec<Option<(&'src str, Span)>>>,
+    pub stmt_arg_names: std::collections::HashMap<u32, Vec<Option<(&'src str, Span)>>>,
 }
 
 impl<'src> Program<'src> {
@@ -248,6 +251,9 @@ impl<'src> Program<'src> {
             root: Vec::with_capacity(stmt_cap),
             embed_dirs: Vec::new(),
             project_root: None,
+            pipe_calls: std::collections::HashSet::new(),
+            expr_arg_names: std::collections::HashMap::new(),
+            stmt_arg_names: std::collections::HashMap::new(),
         }
     }
 
@@ -886,6 +892,14 @@ pub enum StmtKind<'src> {
     },
     Defer {
         body: Vec<StmtId>,
+    },
+    ErrDefer {
+        body: Vec<StmtId>,
+    },
+    StaticAssert {
+        cond: ExprId,
+        msg: &'src str,
+        msg_span: Span,
     },
     Import {
         path: &'src str,

@@ -18,6 +18,14 @@ pub struct Symbol<'src> {
     pub span: Span,
 }
 
+/// Compile-time constant value evaluated during static checking.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ConstVal {
+    Num(f64),
+    Flag(bool),
+    Text(String),
+}
+
 /// Validated Chant program with resolved expression types and symbol table.
 #[derive(Debug, Clone)]
 pub struct CheckedProgram<'src> {
@@ -31,6 +39,9 @@ pub struct CheckedProgram<'src> {
     pub mono_instantiations: Vec<(String, Vec<Type>)>,
     pub mono_call_targets: std::collections::HashMap<u32, String>,
     pub mono_stmt_call_targets: std::collections::HashMap<u32, String>,
+    pub const_values: std::collections::HashMap<String, ConstVal>,
+    pub reordered_expr_calls: std::collections::HashMap<u32, Vec<ExprId>>,
+    pub reordered_stmt_calls: std::collections::HashMap<u32, Vec<ExprId>>,
 }
 
 struct ExprEval {
@@ -98,6 +109,9 @@ struct Checker<'src> {
     scopes: Vec<Vec<usize>>,
     tasks: Vec<TaskSig<'src>>,
     const_vars: std::collections::HashSet<&'src str>,
+    const_values: std::collections::HashMap<&'src str, ConstVal>,
+    reordered_expr_calls: std::collections::HashMap<u32, Vec<ExprId>>,
+    reordered_stmt_calls: std::collections::HashMap<u32, Vec<ExprId>>,
     embedded_assets: Vec<Vec<u8>>,
     embedded_asset_ids: std::collections::HashMap<u32, u32>,
     expr_types: Vec<Type>,
@@ -146,6 +160,9 @@ pub fn check<'src>(program: Program<'src>) -> Result<CheckedProgram<'src>, Vec<D
         scopes: vec![Vec::with_capacity(sym_cap)],
         tasks: Vec::new(),
         const_vars: std::collections::HashSet::new(),
+        const_values: std::collections::HashMap::new(),
+        reordered_expr_calls: std::collections::HashMap::new(),
+        reordered_stmt_calls: std::collections::HashMap::new(),
         embedded_assets: Vec::new(),
         embedded_asset_ids: std::collections::HashMap::new(),
         expr_types: vec![Type::Text; expr_len],
@@ -297,6 +314,13 @@ pub fn check<'src>(program: Program<'src>) -> Result<CheckedProgram<'src>, Vec<D
             mono_instantiations: checker.mono_instantiations,
             mono_call_targets: checker.mono_call_targets,
             mono_stmt_call_targets: checker.mono_stmt_call_targets,
+            const_values: checker
+                .const_values
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v))
+                .collect(),
+            reordered_expr_calls: checker.reordered_expr_calls,
+            reordered_stmt_calls: checker.reordered_stmt_calls,
         })
     } else {
         Err(errors)
@@ -412,6 +436,156 @@ impl<'src> Checker<'src> {
                     expr.span,
                 ));
             }
+        }
+    }
+
+    fn eval_const_expr(
+        &mut self,
+        expr_id: ExprId,
+        visiting: &mut std::collections::HashSet<&'src str>,
+    ) -> Option<ConstVal> {
+        let expr = self.program.expr(expr_id).clone();
+        match expr.kind {
+            ExprKind::Num { value, .. } => Some(ConstVal::Num(value)),
+            ExprKind::Bool(b) => Some(ConstVal::Flag(b)),
+            ExprKind::Str { parts, .. } => {
+                let mut out = String::new();
+                for p in parts {
+                    match p {
+                        InterpPart::Lit(s) => out.push_str(s),
+                        InterpPart::Var(v, sp) => {
+                            if !visiting.insert(v) {
+                                self.diags.push(Diagnostic::error(
+                                    "E016",
+                                    "Cyclic `const` Dependency",
+                                    format!("Cyclic dependency detected while evaluating `const {v}`."),
+                                    "Break the cycle between `const` definitions.",
+                                    sp,
+                                ));
+                                return None;
+                            }
+                            let val = self.const_values.get(v).cloned();
+                            visiting.remove(v);
+                            match val {
+                                Some(ConstVal::Text(s)) => out.push_str(&s),
+                                Some(ConstVal::Num(n)) => out.push_str(&n.to_string()),
+                                Some(ConstVal::Flag(b)) => out.push_str(&b.to_string()),
+                                None => return None,
+                            }
+                        }
+                    }
+                }
+                Some(ConstVal::Text(out))
+            }
+            ExprKind::Var(v) => {
+                if !visiting.insert(v) {
+                    self.diags.push(Diagnostic::error(
+                        "E016",
+                        "Cyclic `const` Dependency",
+                        format!("Cyclic dependency detected while evaluating `const {v}`."),
+                        "Break the cycle between `const` definitions.",
+                        expr.span,
+                    ));
+                    return None;
+                }
+                let res = self.const_values.get(v).cloned();
+                visiting.remove(v);
+                res
+            }
+            ExprKind::Unary { op, expr: inner_id } => {
+                let val = self.eval_const_expr(inner_id, visiting)?;
+                match (op, val) {
+                    (UnaryOp::Neg, ConstVal::Num(n)) => Some(ConstVal::Num(-n)),
+                    (UnaryOp::Not, ConstVal::Flag(b)) => Some(ConstVal::Flag(!b)),
+                    (UnaryOp::BitNot, ConstVal::Num(n)) => Some(ConstVal::Num((!(n as i64)) as f64)),
+                    (UnaryOp::Trim, ConstVal::Text(s)) => Some(ConstVal::Text(s.trim().to_string())),
+                    (UnaryOp::Lower, ConstVal::Text(s)) => {
+                        Some(ConstVal::Text(s.to_ascii_lowercase()))
+                    }
+                    (UnaryOp::Upper, ConstVal::Text(s)) => {
+                        Some(ConstVal::Text(s.to_ascii_uppercase()))
+                    }
+                    _ => None,
+                }
+            }
+            ExprKind::Binary { op, lhs, rhs } => {
+                let lv = self.eval_const_expr(lhs, visiting)?;
+                let rv = self.eval_const_expr(rhs, visiting)?;
+                match (op, lv, rv) {
+                    (BinOp::Add, ConstVal::Num(a), ConstVal::Num(b)) => Some(ConstVal::Num(a + b)),
+                    (BinOp::Sub, ConstVal::Num(a), ConstVal::Num(b)) => Some(ConstVal::Num(a - b)),
+                    (BinOp::Mul, ConstVal::Num(a), ConstVal::Num(b)) => Some(ConstVal::Num(a * b)),
+                    (BinOp::Div, ConstVal::Num(a), ConstVal::Num(b)) => {
+                        if b == 0.0 {
+                            None
+                        } else {
+                            Some(ConstVal::Num(a / b))
+                        }
+                    }
+                    (BinOp::Mod, ConstVal::Num(a), ConstVal::Num(b)) => {
+                        if b == 0.0 {
+                            None
+                        } else {
+                            Some(ConstVal::Num(((a as i64) % (b as i64)) as f64))
+                        }
+                    }
+                    (BinOp::BitAnd, ConstVal::Num(a), ConstVal::Num(b)) => {
+                        Some(ConstVal::Num(((a as i64) & (b as i64)) as f64))
+                    }
+                    (BinOp::BitOr, ConstVal::Num(a), ConstVal::Num(b)) => {
+                        Some(ConstVal::Num(((a as i64) | (b as i64)) as f64))
+                    }
+                    (BinOp::BitXor, ConstVal::Num(a), ConstVal::Num(b)) => {
+                        Some(ConstVal::Num(((a as i64) ^ (b as i64)) as f64))
+                    }
+                    (BinOp::Shl, ConstVal::Num(a), ConstVal::Num(b)) => {
+                        let sh = b as i64;
+                        if !(0..64).contains(&sh) {
+                            Some(ConstVal::Num(0.0))
+                        } else {
+                            Some(ConstVal::Num((((a as i64 as u64) << (sh as u32)) as i64) as f64))
+                        }
+                    }
+                    (BinOp::Shr, ConstVal::Num(a), ConstVal::Num(b)) => {
+                        let sh = b as i64;
+                        if !(0..64).contains(&sh) {
+                            Some(ConstVal::Num(0.0))
+                        } else {
+                            Some(ConstVal::Num(((a as i64) >> (sh as u32)) as f64))
+                        }
+                    }
+                    (BinOp::Eq | BinOp::Is, ConstVal::Num(a), ConstVal::Num(b)) => {
+                        Some(ConstVal::Flag((a - b).abs() < 1e-12))
+                    }
+                    (BinOp::Eq | BinOp::Is, ConstVal::Flag(a), ConstVal::Flag(b)) => {
+                        Some(ConstVal::Flag(a == b))
+                    }
+                    (BinOp::Eq | BinOp::Is, ConstVal::Text(a), ConstVal::Text(b)) => {
+                        Some(ConstVal::Flag(a == b))
+                    }
+                    (BinOp::Ne, ConstVal::Num(a), ConstVal::Num(b)) => {
+                        Some(ConstVal::Flag((a - b).abs() >= 1e-12))
+                    }
+                    (BinOp::Ne, ConstVal::Flag(a), ConstVal::Flag(b)) => {
+                        Some(ConstVal::Flag(a != b))
+                    }
+                    (BinOp::Ne, ConstVal::Text(a), ConstVal::Text(b)) => {
+                        Some(ConstVal::Flag(a != b))
+                    }
+                    (BinOp::Lt, ConstVal::Num(a), ConstVal::Num(b)) => Some(ConstVal::Flag(a < b)),
+                    (BinOp::Le, ConstVal::Num(a), ConstVal::Num(b)) => Some(ConstVal::Flag(a <= b)),
+                    (BinOp::Gt, ConstVal::Num(a), ConstVal::Num(b)) => Some(ConstVal::Flag(a > b)),
+                    (BinOp::Ge, ConstVal::Num(a), ConstVal::Num(b)) => Some(ConstVal::Flag(a >= b)),
+                    (BinOp::And, ConstVal::Flag(a), ConstVal::Flag(b)) => {
+                        Some(ConstVal::Flag(a && b))
+                    }
+                    (BinOp::Or, ConstVal::Flag(a), ConstVal::Flag(b)) => {
+                        Some(ConstVal::Flag(a || b))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
         }
     }
 
@@ -1232,6 +1406,11 @@ impl<'src> Checker<'src> {
                     if is_const {
                         self.check_const_expr(val_id);
                         self.const_vars.insert(name);
+                        if let Some(cv) =
+                            self.eval_const_expr(val_id, &mut std::collections::HashSet::new())
+                        {
+                            self.const_values.insert(name, cv);
+                        }
                     }
                     let eval = self.check_expr(val_id);
                     if let Some(existing_idx) = self.lookup_in_current_scope(name) {
@@ -1685,6 +1864,16 @@ impl<'src> Checker<'src> {
             }
 
             StmtKind::Break { label } => {
+                if self.in_defer {
+                    self.diags.push(Diagnostic::error(
+                        "E019",
+                        "Control Flow Not Allowed in `defer`/`errdefer`",
+                        "`break` cannot jump out of a `defer` or `errdefer` block.",
+                        "Keep cleanup blocks linear without `return`, `break`, or `skip`.",
+                        stmt.span,
+                    ));
+                    return;
+                }
                 if self.loop_depth == 0 {
                     self.diags.push(Diagnostic::error(
                         "E009",
@@ -1707,6 +1896,16 @@ impl<'src> Checker<'src> {
             }
 
             StmtKind::Skip { label } => {
+                if self.in_defer {
+                    self.diags.push(Diagnostic::error(
+                        "E019",
+                        "Control Flow Not Allowed in `defer`/`errdefer`",
+                        "`skip` cannot jump out of a `defer` or `errdefer` block.",
+                        "Keep cleanup blocks linear without `return`, `break`, or `skip`.",
+                        stmt.span,
+                    ));
+                    return;
+                }
                 if self.loop_depth == 0 {
                     self.diags.push(Diagnostic::error(
                         "E009",
@@ -2812,6 +3011,19 @@ impl<'src> Checker<'src> {
             }
 
             StmtKind::Return { value } => {
+                if self.in_defer {
+                    self.diags.push(Diagnostic::error(
+                        "E019",
+                        "Control Flow Not Allowed in `defer`/`errdefer`",
+                        "`return` cannot exit from inside a `defer` or `errdefer` block.",
+                        "Keep cleanup blocks linear without `return`, `break`, or `skip`.",
+                        stmt.span,
+                    ));
+                    if let Some(v) = value {
+                        self.check_expr(v);
+                    }
+                    return;
+                }
                 let Some((expected_opt, task_span)) = self.current_task_return else {
                     self.diags.push(Diagnostic::error(
                         "E001",
@@ -2886,11 +3098,43 @@ impl<'src> Checker<'src> {
                 }
             }
 
-            StmtKind::Defer { body } => {
+            StmtKind::Defer { body } | StmtKind::ErrDefer { body } => {
                 let prev_defer = self.in_defer;
                 self.in_defer = true;
                 self.check_block(&body, depth);
                 self.in_defer = prev_defer;
+            }
+
+            StmtKind::StaticAssert {
+                cond,
+                msg,
+                msg_span,
+            } => {
+                self.check_const_expr(cond);
+                let eval = self.check_expr(cond);
+                if let Some(ty) = eval.ty {
+                    if ty != Type::Flag {
+                        self.diags.push(Diagnostic::error(
+                            "E001",
+                            "Strict Type Lock Violation",
+                            format!("`static_assert` condition must be FLAG, found {ty}."),
+                            "Provide a boolean FLAG condition, e.g. `static_assert [MAX_POOL] > 0, \"...\"`.",
+                            self.program.expr(cond).span,
+                        ));
+                        return;
+                    }
+                }
+                if let Some(ConstVal::Flag(false)) =
+                    self.eval_const_expr(cond, &mut std::collections::HashSet::new())
+                {
+                    self.diags.push(Diagnostic::error(
+                        "E016",
+                        "Static Assertion Failed",
+                        format!("`static_assert` failed: {msg}"),
+                        "Fix the compile-time constant expression or assertion condition.",
+                        msg_span,
+                    ));
+                }
             }
 
             StmtKind::Import { path_span, .. } => {
@@ -4938,6 +5182,123 @@ impl<'src> Checker<'src> {
             };
         };
 
+        if call_expr_id.is_some_and(|eid| self.program.pipe_calls.contains(&eid.0)) {
+            let mut visiting = std::collections::HashSet::new();
+            if !task_body_is_pure(&self.program, name, &mut visiting) {
+                self.diags.push(Diagnostic::error(
+                    "E014",
+                    "Pipe `|>` Requires `[pure]` Task",
+                    format!("Task `{name}` has side effects and cannot be used with `|>`."),
+                    format!("Ensure `{name}` performs no I/O or global mutation (pure), or call it with `call {name}(...)`."),
+                    name_span,
+                ));
+            }
+        }
+
+        let named_labels_opt = call_expr_id
+            .and_then(|eid| self.program.expr_arg_names.get(&eid.0).cloned())
+            .or_else(|| call_stmt_id.and_then(|sid| self.program.stmt_arg_names.get(&sid.0).cloned()));
+        if let Some(arg_names) = named_labels_opt {
+            let param_names: Vec<&'src str> = self.tasks[sig_idx]
+                .raw_params
+                .iter()
+                .map(|p| p.name)
+                .collect();
+            let mut slots: Vec<Option<usize>> = vec![None; param_names.len()];
+            let mut seen_named = false;
+            let mut had_err = false;
+            for (idx, label_opt) in arg_names.iter().enumerate() {
+                match label_opt {
+                    None => {
+                        if seen_named {
+                            self.diags.push(Diagnostic::error(
+                                "E001",
+                                "Positional Argument After Named Argument",
+                                format!("Positional argument #{} in call to `{name}` cannot follow a named argument.", idx + 1),
+                                "Place all positional arguments before named arguments.",
+                                self.program.expr(arg_evals[idx].0).span,
+                            ));
+                            had_err = true;
+                            break;
+                        }
+                        if idx < slots.len() {
+                            slots[idx] = Some(idx);
+                        } else {
+                            self.diags.push(Diagnostic::error(
+                                "E001",
+                                "Too Many Arguments",
+                                format!("Task `{name}` expects {} argument(s), got {}.", param_names.len(), arg_evals.len()),
+                                format!("Pass at most {} argument(s) to `{name}`.", param_names.len()),
+                                self.program.expr(arg_evals[idx].0).span,
+                            ));
+                            had_err = true;
+                            break;
+                        }
+                    }
+                    Some((arg_name, arg_span)) => {
+                        seen_named = true;
+                        let Some(p_idx) = param_names.iter().position(|&pn| pn == *arg_name) else {
+                            let valid_list = param_names.join(", ");
+                            self.diags.push(Diagnostic::error(
+                                "E001",
+                                "Unknown Named Argument",
+                                format!("Task `{name}` has no parameter named `{arg_name}`."),
+                                format!("Valid parameter(s) for `{name}`: {valid_list}."),
+                                *arg_span,
+                            ));
+                            had_err = true;
+                            continue;
+                        };
+                        if slots[p_idx].is_some() {
+                            self.diags.push(Diagnostic::error(
+                                "E001",
+                                "Duplicate Argument",
+                                format!("Parameter `{arg_name}` in call to `{name}` was provided more than once."),
+                                format!("Pass `{arg_name}` only once."),
+                                *arg_span,
+                            ));
+                            had_err = true;
+                            continue;
+                        }
+                        slots[p_idx] = Some(idx);
+                    }
+                }
+            }
+            if !had_err {
+                let missing: Vec<&str> = slots
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, s)| if s.is_none() { Some(param_names[i]) } else { None })
+                    .collect();
+                if !missing.is_empty() {
+                    self.diags.push(Diagnostic::error(
+                        "E001",
+                        "Missing Required Argument(s)",
+                        format!("Call to `{name}` is missing parameter(s): {}.", missing.join(", ")),
+                        format!("Provide all required parameter(s) for `{name}`."),
+                        name_span,
+                    ));
+                } else {
+                    let mut reordered_evals = Vec::with_capacity(slots.len());
+                    let mut reordered_ids = Vec::with_capacity(slots.len());
+                    for s in slots {
+                        let orig_idx = s.unwrap();
+                        reordered_ids.push(arg_evals[orig_idx].0);
+                        reordered_evals.push((arg_evals[orig_idx].0, ExprEval {
+                            ty: arg_evals[orig_idx].1.ty,
+                            tainted: arg_evals[orig_idx].1.tainted,
+                        }));
+                    }
+                    arg_evals = reordered_evals;
+                    if let Some(eid) = call_expr_id {
+                        self.reordered_expr_calls.insert(eid.0, reordered_ids);
+                    } else if let Some(sid) = call_stmt_id {
+                        self.reordered_stmt_calls.insert(sid.0, reordered_ids);
+                    }
+                }
+            }
+        }
+
         let (expected_params, return_ty, body_tainted, sink_mask) =
             if !self.tasks[sig_idx].generics.is_empty() {
                 let generics = self.tasks[sig_idx].generics.clone();
@@ -5417,9 +5778,11 @@ fn ast_block_is_pure<'src>(
                 && ast_block_is_pure(program, else_body, visiting)
         }
         StmtKind::Each { body, .. }
+        | StmtKind::EachRange { body, .. }
         | StmtKind::Repeat { body, .. }
-        | StmtKind::Defer { body } => ast_block_is_pure(program, body, visiting),
-        StmtKind::Break { .. } | StmtKind::Skip { .. } => true,
+        | StmtKind::Defer { body }
+        | StmtKind::ErrDefer { body } => ast_block_is_pure(program, body, visiting),
+        StmtKind::StaticAssert { .. } | StmtKind::Break { .. } | StmtKind::Skip { .. } => true,
         StmtKind::Call { name, args, .. } => {
             task_body_is_pure(program, name, visiting)
                 && args.iter().all(|&a| ast_expr_is_pure(program, a, visiting))

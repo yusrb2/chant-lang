@@ -1864,11 +1864,12 @@ fn block_is_pure<'a>(
                     }
                 }
             }
-            StmtKind::Defer { body } => {
+            StmtKind::Defer { body } | StmtKind::ErrDefer { body } => {
                 if !block_is_pure(program, body, locals, visiting) {
                     return false;
                 }
             }
+            StmtKind::StaticAssert { .. } => {}
             StmtKind::ToNumber { target, .. } => {
                 if !locals.contains(*target) {
                     return false;
@@ -4957,9 +4958,10 @@ impl<'a, 'src> DryRunner<'a, 'src> {
                 }
                 return SimFlow::Return(ret);
             }
-            StmtKind::Defer { .. } => {
+            StmtKind::Defer { .. } | StmtKind::ErrDefer { .. } => {
                 println!("[DRY-RUN] registered defer cleanup");
             }
+            StmtKind::StaticAssert { .. } => {}
             StmtKind::RunExec { args, .. } => {
                 let argv = match self.eval_expr(args) {
                     SimVal::List(items) => {

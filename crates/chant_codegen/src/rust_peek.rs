@@ -184,7 +184,7 @@ fn any_instr_matches(ir: &IrProgram, pred: &dyn Fn(&IrInstr) -> bool) -> bool {
                 IrInstr::Each { body, .. }
                 | IrInstr::EachFileLine { body, .. }
                 | IrInstr::Repeat { body, .. }
-                | IrInstr::Defer(body) => {
+                | IrInstr::Defer(body) | IrInstr::ErrDefer(body) => {
                     if walk(body, pred) {
                         return true;
                     }
@@ -404,7 +404,7 @@ fn any_val_matches(ir: &IrProgram, pred: &dyn Fn(&IrValue) -> bool) -> bool {
                 } => pred(text) || pred(sep) || walk_guard(guard, pred),
                 IrInstr::EachMap { body, .. }
                 | IrInstr::EachSlice { body, .. }
-                | IrInstr::Defer(body) => walk(body, pred),
+                | IrInstr::Defer(body) | IrInstr::ErrDefer(body) => walk(body, pred),
                 IrInstr::Extract { source, guard, .. } => pred(source) || walk_guard(guard, pred),
                 IrInstr::Assert { cond, .. } => pred(cond),
                 IrInstr::AssertEq { actual, expected, .. } => pred(actual) || pred(expected),
@@ -645,7 +645,7 @@ fn count_uses_block(instrs: &[IrInstr], uses: &mut HashMap<u32, usize>) {
             }
             IrInstr::EachMap { body, .. }
             | IrInstr::EachSlice { body, .. }
-            | IrInstr::Defer(body) => count_uses_block(body, uses),
+            | IrInstr::Defer(body) | IrInstr::ErrDefer(body) => count_uses_block(body, uses),
             IrInstr::Extract { source, guard, .. } => {
                 count_val(source, uses);
                 count_uses_guard(guard, uses);
@@ -1002,7 +1002,7 @@ impl RustEmitter {
                     self.out.push_str("return;\n");
                 }
             }
-            IrInstr::Defer(body) => {
+            IrInstr::Defer(body) | IrInstr::ErrDefer(body) => {
                 self.indent(level);
                 self.out.push_str("// defer:\n");
                 self.emit_block(body, level);

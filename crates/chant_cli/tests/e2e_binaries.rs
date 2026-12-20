@@ -1552,7 +1552,7 @@ test "sanitize six syntax features":
 
     let bin = tmp_dir.join("six_bin");
     let build = std::process::Command::new(CHANT_BIN)
-        .args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .args(["build", "--no-cache", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
         .output()
         .expect("chant build");
     assert!(
@@ -1575,6 +1575,100 @@ test "sanitize six syntax features":
     assert!(stdout.contains("idx:0=x") && stdout.contains("idx:2=z"), "stdout:\n{stdout}");
     assert!(stdout.contains("or:8080:prod"), "stdout:\n{stdout}");
     assert!(stdout.contains("defer-ran"), "stdout:\n{stdout}");
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn e2e_phase2_const_pipe_named_args_and_errdefer() {
+    let tmp_dir = std::env::temp_dir().join("chant_e2e_phase2");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let src = tmp_dir.join("phase2.chs");
+    std::fs::write(
+        &src,
+        r#"
+const POOL: 4
+const SZ: 64
+const TOT: [POOL] * [SZ]
+static_assert [TOT] == 256, "TOT must be 256"
+
+# @pure
+task tag(s: TEXT, prefix: TEXT) -> TEXT:
+    return "[prefix]:[s]"
+
+piped: "  abc  " |> trim |> upper |> tag("KEY")
+show "pipe=[piped]"
+
+task fmt_cfg(host: TEXT, port: NUMBER, tls: FLAG) -> TEXT:
+    return "[host]:[port]:[tls]"
+
+n1: call fmt_cfg(tls: true, port: 8443, host: "api.local")
+n2: call fmt_cfg("db.local", tls: false, port: 5432)
+show "named=[n1]|[n2]"
+
+enum TxErr:
+    ABORT
+
+task step_fail() -> Result<(), TxErr>:
+    return Err(TxErr.ABORT)
+
+task run_tx(should_fail: FLAG) -> Result<NUMBER, TxErr>:
+    defer:
+        show "defer-outer-1"
+        show "defer-outer-2"
+    errdefer:
+        show "errdefer-mid"
+    defer show "defer-inner"
+    if [should_fail]:
+        call step_fail()?
+    return Ok([TOT])
+
+r_ok: call run_tx(false)
+if not [r_ok].is_ok():
+    stop "expected ok"
+show "sep"
+r_err: call run_tx(true)
+if [r_err].is_ok():
+    stop "expected err"
+"#,
+    )
+    .unwrap();
+
+    let check = std::process::Command::new(CHANT_BIN)
+        .args(["check", "--strict", src.to_str().unwrap()])
+        .output()
+        .expect("chant check --strict");
+    assert!(
+        check.status.success(),
+        "check --strict failed: {}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+
+    let bin = tmp_dir.join("phase2_bin");
+    let build = std::process::Command::new(CHANT_BIN)
+        .args(["build", "--no-cache", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .output()
+        .expect("chant build");
+    assert!(
+        build.status.success(),
+        "build failed: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    let run = std::process::Command::new(&bin).output().expect("run phase2_bin");
+    assert!(run.status.success());
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(stdout.contains("pipe=KEY:ABC"), "stdout:\n{stdout}");
+    assert!(stdout.contains("named=api.local:8443:true|db.local:5432:false"), "stdout:\n{stdout}");
+    // Verify LIFO order: on ok path, defer-inner runs before defer-outer-1/2 and NO errdefer-mid
+    let parts: Vec<&str> = stdout.split("sep\n").collect();
+    assert_eq!(parts.len(), 2, "stdout:\n{stdout}");
+    assert!(parts[0].contains("defer-inner\ndefer-outer-1\ndefer-outer-2"), "ok part:\n{}", parts[0]);
+    assert!(!parts[0].contains("errdefer-mid"), "ok part should not run errdefer:\n{}", parts[0]);
+    // On error path (? propagation), LIFO: defer-inner -> errdefer-mid -> defer-outer-1 -> defer-outer-2
+    assert!(parts[1].contains("defer-inner\nerrdefer-mid\ndefer-outer-1\ndefer-outer-2"), "err part:\n{}", parts[1]);
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }

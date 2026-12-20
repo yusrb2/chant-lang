@@ -470,7 +470,7 @@ fn collect_temp_uses_block(
                 collect_temp_uses_val(sep, counts, exec_only, false);
                 collect_temp_uses_guard(guard, counts, exec_only);
             }
-            IrInstr::EachMap { body, .. } | IrInstr::Defer(body) => {
+            IrInstr::EachMap { body, .. } | IrInstr::Defer(body) | IrInstr::ErrDefer(body) => {
                 collect_temp_uses_block(body, counts, exec_only);
             }
             IrInstr::EachSlice { slice, body, .. } => {
@@ -904,7 +904,8 @@ fn find_stack_interp_temps(
                 | IrInstr::EachMap { body, .. }
                 | IrInstr::EachSlice { body, .. }
                 | IrInstr::Repeat { body, .. }
-                | IrInstr::Defer(body) => {
+                | IrInstr::Defer(body)
+                | IrInstr::ErrDefer(body) => {
                     scan_stack_block(
                         body,
                         inline_show_interp,
@@ -1029,7 +1030,8 @@ fn collect_regex_in_block(
             IrInstr::Each { body, .. }
             | IrInstr::EachMap { body, .. }
             | IrInstr::Repeat { body, .. }
-            | IrInstr::Defer(body) => {
+            | IrInstr::Defer(body)
+            | IrInstr::ErrDefer(body) => {
                 collect_regex_in_block(body, patterns, indices);
             }
             IrInstr::EachFileLine { guard, body, .. } => {
@@ -1845,7 +1847,7 @@ fn analyze_block_usage(
                 check_ir_val_args(actual, u);
                 check_ir_val_args(expected, u);
             }
-            IrInstr::Defer(body) => {
+            IrInstr::Defer(body) | IrInstr::ErrDefer(body) => {
                 analyze_block_usage(
                     body,
                     inline_exec_lists,
@@ -2231,7 +2233,7 @@ struct CEmitter {
     active_loop_marks: Vec<String>,
     active_loop_breaks: Vec<(Option<String>, usize)>,
     active_loop_targets: Vec<LoopTarget>,
-    active_defers: Vec<Vec<IrInstr>>,
+    active_defers: Vec<(bool, Vec<IrInstr>)>,
     switch_depth: usize,
     current_test_name: Option<String>,
     task_param_zst: HashMap<String, Vec<bool>>,
@@ -7337,7 +7339,20 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
                         let v_c = self.val_to_c(v);
                         let _ = writeln!(self.out, "{c_ty} {ret_var} = {v_c};");
                     }
-                    self.emit_defers(level);
+                    if matches!(ty, Some(Type::Result { .. }))
+                        && self.active_defers.iter().any(|(is_err, _)| *is_err)
+                    {
+                        self.indent(level);
+                        let _ = writeln!(self.out, "if (!({ret_var}).is_ok) {{");
+                        self.emit_defers_mode(level + 1, true);
+                        self.indent(level);
+                        self.out.push_str("} else {\n");
+                        self.emit_defers_mode(level + 1, false);
+                        self.indent(level);
+                        self.out.push_str("}\n");
+                    } else {
+                        self.emit_defers(level);
+                    }
                     self.emit_stream_cleanups(level);
                     let marks = self.active_loop_marks.clone();
                     for m in marks.iter().rev() {
@@ -7360,7 +7375,10 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
             }
 
             IrInstr::Defer(body) => {
-                self.active_defers.push(body.clone());
+                self.active_defers.push((false, body.clone()));
+            }
+            IrInstr::ErrDefer(body) => {
+                self.active_defers.push((true, body.clone()));
             }
 
             IrInstr::ListAdd { list, elem_ty, val } => {
@@ -9200,12 +9218,18 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
     }
 
     fn emit_defers(&mut self, level: usize) {
+        self.emit_defers_mode(level, false);
+    }
+
+    fn emit_defers_mode(&mut self, level: usize, include_err: bool) {
         if self.active_defers.is_empty() {
             return;
         }
         let saved = std::mem::take(&mut self.active_defers);
-        for body in saved.iter().rev() {
-            self.emit_block(body, level);
+        for (is_err, body) in saved.iter().rev() {
+            if !*is_err || include_err {
+                self.emit_block(body, level);
+            }
         }
         self.active_defers = saved;
     }
@@ -9780,7 +9804,7 @@ fn count_const_strs_block(block: &[IrInstr], counts: &mut HashMap<String, usize>
                 }
                 count_const_strs_block(body, counts);
             }
-            IrInstr::EachMap { body, .. } | IrInstr::Defer(body) => {
+            IrInstr::EachMap { body, .. } | IrInstr::Defer(body) | IrInstr::ErrDefer(body) => {
                 count_const_strs_block(body, counts);
             }
             IrInstr::CallTask { args, .. } => {
@@ -10236,6 +10260,33 @@ show "[sh] [inv]"
         assert!(c.contains("~(long long)"));
         assert!(c.contains("deferred"));
     }
+
+    #[test]
+    fn emits_const_inlined_no_static_assert_and_lifo_errdefer() {
+        let src = r#"
+const C_VAL: 10 + 20
+static_assert [C_VAL] == 30, "must be 30"
+enum E:
+    BAD
+task work(fail: FLAG) -> Result<NUMBER, E>:
+    defer:
+        show "d1"
+    errdefer:
+        show "e1"
+    if [fail]:
+        return Err(E.BAD)
+    return Ok([C_VAL])
+r: call work(true)
+if [r].is_ok():
+    show "ok"
+"#;
+        let checked = chant_core::compile_frontend(src).expect("compile");
+        let c = emit_c(&checked);
+        assert!(!c.contains("must be 30"));
+        assert!(c.contains("30"));
+        assert!(c.contains("if (!(") && c.contains(".is_ok)"), "C:\n{c}");
+        assert!(c.contains("e1") && c.contains("d1"));
+    }
 }
 
 fn temp_used_in_run_or_consumer(
@@ -10252,7 +10303,7 @@ fn temp_used_in_run_or_consumer(
 fn block_has_defer(instrs: &[IrInstr]) -> bool {
     for instr in instrs {
         match instr {
-            IrInstr::Defer(_) => return true,
+            IrInstr::Defer(_) | IrInstr::ErrDefer(_) => return true,
             IrInstr::If {
                 then_body,
                 else_body,

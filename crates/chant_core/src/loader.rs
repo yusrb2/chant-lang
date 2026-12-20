@@ -346,6 +346,15 @@ pub fn compile_loaded<'src>(
             span_origins.push((s.span, file_idx));
             merged.stmts.push(rebase_stmt(s, expr_offset, stmt_offset));
         }
+        for &pid in &prog.pipe_calls {
+            merged.pipe_calls.insert(pid + expr_offset);
+        }
+        for (eid, names) in &prog.expr_arg_names {
+            merged.expr_arg_names.insert(*eid + expr_offset, names.clone());
+        }
+        for (sid, names) in &prog.stmt_arg_names {
+            merged.stmt_arg_names.insert(*sid + stmt_offset, names.clone());
+        }
 
         for root_stmt in prog.root {
             let rebased_id = StmtId(root_stmt.0 + stmt_offset);
@@ -852,6 +861,18 @@ fn rebase_stmt<'src>(stmt: &Stmt<'src>, expr_offset: u32, stmt_offset: u32) -> S
         },
         StmtKind::Defer { body } => StmtKind::Defer {
             body: body.iter().copied().map(rs).collect(),
+        },
+        StmtKind::ErrDefer { body } => StmtKind::ErrDefer {
+            body: body.iter().copied().map(rs).collect(),
+        },
+        StmtKind::StaticAssert {
+            cond,
+            msg,
+            msg_span,
+        } => StmtKind::StaticAssert {
+            cond: re(*cond),
+            msg,
+            msg_span: *msg_span,
         },
         StmtKind::Import { path, path_span } => StmtKind::Import {
             path,

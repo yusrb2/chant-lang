@@ -1776,4 +1776,92 @@ show "[sql] [rshift] [inv] [ts] [port]"
             "expected error on line 5 after multiline string, got: {errs:?}"
         );
     }
+
+    #[test]
+    fn phase2_const_static_assert_pipe_named_args_and_defer_blocks() {
+        let valid = r#"
+const MAX_POOL: 16
+const PAGE_SIZE: 4096
+const TOTAL_BUF: [MAX_POOL] * [PAGE_SIZE]
+static_assert [MAX_POOL] > 0, "Pool size must be positive"
+static_assert [TOTAL_BUF] <= 1048576, "Buffer exceeds 1MB limit"
+
+# @pure
+task add_suffix(s: TEXT, suf: TEXT) -> TEXT:
+    return "[s][suf]"
+
+# @pure
+task exclaim(s: TEXT) -> TEXT:
+    return "[s]!"
+
+res: "  hello  " |> trim |> upper |> add_suffix("!") |> exclaim
+show "[res]"
+
+task connect(path: TEXT, wal: FLAG, timeout_ms: NUMBER) -> TEXT:
+    return "[path]:[wal]:[timeout_ms]"
+
+c1: call connect(timeout_ms: 5000, path: "app.db", wal: true)
+c2: call connect("app.db", timeout_ms: 1000, wal: false)
+show "[c1] [c2]"
+
+enum ErrK:
+    FAIL
+
+#[must_close]
+task open_res() -> NUMBER:
+    return 1
+
+task close_res(h: NUMBER):
+    _x: [h]
+
+task use_res(fail: FLAG) -> Result<TEXT, ErrK>:
+    h: call open_res()
+    defer:
+        call close_res([h])
+        show "closed"
+    errdefer:
+        show "err-rollback"
+    if [fail]:
+        return Err(ErrK.FAIL)
+    return Ok("ok")
+
+r: call use_res(false)
+if [r].is_ok():
+    show "done"
+"#;
+        let checked = compile_frontend(valid).expect("phase 2 valid program should compile");
+        let ir = ir::lower_to_ir(&checked);
+        assert!(ir.main.iter().all(|i| !matches!(i, ir::IrInstr::ErrDefer(_))));
+
+        // 1. static_assert false fails compilation with message
+        let bad_sa = "const N: 0\nstatic_assert [N] > 0, \"N must be positive\"\n";
+        let errs = compile_frontend(bad_sa).expect_err("false static_assert should fail");
+        assert!(
+            errs.iter().any(|d| d.code == "E016" && d.reason.contains("N must be positive")),
+            "got: {errs:?}"
+        );
+
+        // 2. runtime var in const fails
+        let bad_const = "x: 5\nconst Y: [x] + 1\n";
+        let errs = compile_frontend(bad_const).expect_err("runtime var in const should fail");
+        assert!(errs.iter().any(|d| d.code == "E016"));
+
+        // 3. non-pure task in pipe fails
+        let bad_pipe = "task noisy(s: TEXT) -> TEXT:\n    show \"[s]\"\n    return [s]\nx: \"a\" |> noisy\n";
+        let errs = compile_frontend(bad_pipe).expect_err("impure pipe should fail");
+        assert!(errs.iter().any(|d| d.code == "E014"));
+
+        // 4. named args errors: positional after named, unknown name, duplicate
+        let bad_named_pos = "task f(a: NUMBER, b: NUMBER) -> NUMBER:\n    return [a] + [b]\nx: call f(a: 1, 2)\n";
+        assert!(compile_frontend(bad_named_pos).is_err());
+        let bad_named_unk = "task f(a: NUMBER) -> NUMBER:\n    return [a]\nx: call f(z: 1)\n";
+        assert!(compile_frontend(bad_named_unk).is_err());
+        let bad_named_dup = "task f(a: NUMBER, b: NUMBER) -> NUMBER:\n    return [a] + [b]\nx: call f(1, a: 2)\n";
+        assert!(compile_frontend(bad_named_dup).is_err());
+
+        // 5. return inside defer/errdefer fails
+        let bad_defer_ret = "task f() -> NUMBER:\n    defer:\n        return 1\n    return 0\n";
+        let errs = compile_frontend(bad_defer_ret).expect_err("return in defer should fail");
+        assert!(errs.iter().any(|d| d.code == "E019"));
+    }
 }

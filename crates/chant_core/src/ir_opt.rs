@@ -73,7 +73,7 @@ fn block_is_pure(instrs: &[IrInstr], pure_tasks: &HashSet<String>) -> bool {
             | IrInstr::Each { body, .. }
             | IrInstr::EachMap { body, .. }
             | IrInstr::EachSlice { body, .. }
-            | IrInstr::Defer(body) => {
+            | IrInstr::Defer(body) | IrInstr::ErrDefer(body) => {
                 if !block_is_pure(body, pure_tasks) {
                     return false;
                 }
@@ -240,7 +240,7 @@ pub fn reachable_task_names(ir: &IrProgram, include_tests: bool) -> HashSet<Stri
                 | IrInstr::EachMap { body, .. }
                 | IrInstr::EachSlice { body, .. }
                 | IrInstr::Repeat { body, .. }
-                | IrInstr::Defer(body) => scan_block(body, out),
+                | IrInstr::Defer(body) | IrInstr::ErrDefer(body) => scan_block(body, out),
                 IrInstr::EachFileLine { guard, body, .. } => {
                     scan_guard(guard, out);
                     scan_block(body, out);
@@ -1033,6 +1033,18 @@ fn fold_block(
                 );
                 out.push(IrInstr::Defer(child_body));
             }
+            IrInstr::ErrDefer(body) => {
+                let mut child_body = Vec::with_capacity(body.len());
+                fold_block(
+                    body,
+                    &mut const_temps.clone(),
+                    &mut const_vars.clone(),
+                    &mut not_origins.clone(),
+                    &mut child_body,
+                    stats,
+                );
+                out.push(IrInstr::ErrDefer(child_body));
+            }
 
             IrInstr::Assert { cond, line } => {
                 let cond = resolve_val(&cond, const_temps, const_vars, stats);
@@ -1655,7 +1667,7 @@ fn fold_pure_calls_block(
             | IrInstr::EachSlice { body, .. }
             | IrInstr::EachFileLine { body, .. }
             | IrInstr::Repeat { body, .. }
-            | IrInstr::Defer(body) => {
+            | IrInstr::Defer(body) | IrInstr::ErrDefer(body) => {
                 fold_pure_calls_block(body, tasks, pure_tasks, folded);
             }
             _ => {}
@@ -1817,7 +1829,7 @@ fn count_instrs(instrs: &[IrInstr]) -> usize {
             | IrInstr::EachMap { body, .. }
             | IrInstr::EachSlice { body, .. }
             | IrInstr::Repeat { body, .. }
-            | IrInstr::Defer(body) => {
+            | IrInstr::Defer(body) | IrInstr::ErrDefer(body) => {
                 count += count_instrs(body);
             }
             _ => {}
@@ -2645,6 +2657,12 @@ fn dce_block(
                     kept_rev.push(IrInstr::Defer(body_dce));
                 }
             }
+            IrInstr::ErrDefer(body) => {
+                let body_dce = dce_block(body, live_temps, live_vars, pure_tasks, eliminated);
+                if !body_dce.is_empty() {
+                    kept_rev.push(IrInstr::ErrDefer(body_dce));
+                }
+            }
 
             IrInstr::Assert { cond, line } => {
                 mark_val_live(&cond, live_temps, live_vars);
@@ -2813,6 +2831,11 @@ fn cse_pure_block(
                 cache.clear();
                 let body_cse = cse_pure_block(body, pure_tasks, folded);
                 out.push(IrInstr::Defer(body_cse));
+            }
+            IrInstr::ErrDefer(body) => {
+                cache.clear();
+                let body_cse = cse_pure_block(body, pure_tasks, folded);
+                out.push(IrInstr::ErrDefer(body_cse));
             }
             other @ (IrInstr::DeclVar { .. }
             | IrInstr::Return { .. }
