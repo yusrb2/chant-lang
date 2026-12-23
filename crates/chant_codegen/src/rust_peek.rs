@@ -198,6 +198,10 @@ fn any_instr_matches(ir: &IrProgram, pred: &dyn Fn(&IrInstr) -> bool) -> bool {
                     guard: IrGuard::Block(b),
                     ..
                 }
+                | IrInstr::ToFlag {
+                    guard: IrGuard::Block(b),
+                    ..
+                }
                 | IrInstr::Read {
                     guard: IrGuard::Block(b),
                     ..
@@ -298,7 +302,15 @@ fn any_val_matches(ir: &IrProgram, pred: &dyn Fn(&IrValue) -> bool) -> bool {
             | IrOp::ResultIsOk(val)
             | IrOp::ResultUnwrap(val)
             | IrOp::ResultUnwrapErr(val)
-            | IrOp::EnumDebug { val, .. } => pred(val),
+            | IrOp::EnumDebug { val, .. }
+            | IrOp::FieldAccess { target: val, .. }
+            | IrOp::TupleIndex { target: val, .. }
+            | IrOp::OptionSome { val, .. }
+            | IrOp::OptionIsSome(val)
+            | IrOp::OptionUnwrap(val) => pred(val),
+            IrOp::OptionNone { .. } => false,
+            IrOp::RecordInit { fields, .. } => fields.iter().any(|(_, v)| pred(v)),
+            IrOp::TupleInit { elems, .. } => elems.iter().any(pred),
         }
     }
     fn walk_guard(g: &IrGuard, pred: &dyn Fn(&IrValue) -> bool) -> bool {
@@ -318,7 +330,9 @@ fn any_val_matches(ir: &IrProgram, pred: &dyn Fn(&IrValue) -> bool) -> bool {
                 | IrInstr::Sleep { duration: val, .. }
                 | IrInstr::ListAdd { val, .. }
                 | IrInstr::ListRemove { val, .. } => pred(val),
-                IrInstr::AssignVar { val, .. } => val.as_ref().is_some_and(pred),
+                IrInstr::AssignVar { val, .. } | IrInstr::FieldAssign { val, .. } => {
+                    val.as_ref().is_some_and(pred)
+                }
                 IrInstr::If {
                     cond,
                     then_body,
@@ -341,7 +355,9 @@ fn any_val_matches(ir: &IrProgram, pred: &dyn Fn(&IrValue) -> bool) -> bool {
                 }
                 IrInstr::Stop { message } => pred(message),
                 IrInstr::Ask { prompt, guard, .. } => pred(prompt) || walk_guard(guard, pred),
-                IrInstr::ToNumber { source, guard, .. } => pred(source) || walk_guard(guard, pred),
+                IrInstr::ToNumber { source, guard, .. }
+                | IrInstr::ToFlag { source, guard, .. } => pred(source) || walk_guard(guard, pred),
+                IrInstr::ToText { source, .. } => pred(source),
                 IrInstr::Read { path, guard, .. }
                 | IrInstr::Capture {
                     command: path,
@@ -499,7 +515,23 @@ fn count_uses_block(instrs: &[IrInstr], uses: &mut HashMap<u32, usize>) {
                 | IrOp::ResultIsOk(val)
                 | IrOp::ResultUnwrap(val)
                 | IrOp::ResultUnwrapErr(val)
-                | IrOp::EnumDebug { val, .. } => count_val(val, uses),
+                | IrOp::EnumDebug { val, .. }
+                | IrOp::FieldAccess { target: val, .. }
+                | IrOp::TupleIndex { target: val, .. }
+                | IrOp::OptionSome { val, .. }
+                | IrOp::OptionIsSome(val)
+                | IrOp::OptionUnwrap(val) => count_val(val, uses),
+                IrOp::OptionNone { .. } => {}
+                IrOp::RecordInit { fields, .. } => {
+                    for (_, v) in fields {
+                        count_val(v, uses);
+                    }
+                }
+                IrOp::TupleInit { elems, .. } => {
+                    for v in elems {
+                        count_val(v, uses);
+                    }
+                }
             },
             IrInstr::DeclVar { val, .. }
             | IrInstr::Show { val, .. }
@@ -507,7 +539,7 @@ fn count_uses_block(instrs: &[IrInstr], uses: &mut HashMap<u32, usize>) {
             | IrInstr::Sleep { duration: val, .. }
             | IrInstr::ListAdd { val, .. }
             | IrInstr::ListRemove { val, .. } => count_val(val, uses),
-            IrInstr::AssignVar { val, .. } => {
+            IrInstr::AssignVar { val, .. } | IrInstr::FieldAssign { val, .. } => {
                 if let Some(v) = val {
                     count_val(v, uses);
                 }
@@ -552,9 +584,13 @@ fn count_uses_block(instrs: &[IrInstr], uses: &mut HashMap<u32, usize>) {
                 count_val(prompt, uses);
                 count_uses_guard(guard, uses);
             }
-            IrInstr::ToNumber { source, guard, .. } => {
+            IrInstr::ToNumber { source, guard, .. }
+            | IrInstr::ToFlag { source, guard, .. } => {
                 count_val(source, uses);
                 count_uses_guard(guard, uses);
+            }
+            IrInstr::ToText { source, .. } => {
+                count_val(source, uses);
             }
             IrInstr::Read { path, guard, .. }
             | IrInstr::Capture {
@@ -742,6 +778,7 @@ impl RustEmitter {
             } => format!("Enum{enum_id}::V{variant_id}"),
             IrValue::EmbeddedAsset { id, len } => format!("CHANT_ASSET_{id} /* {len} bytes */"),
             IrValue::Var(name) => name.clone(),
+            IrValue::MutRef(name) => format!("&mut {name}"),
             IrValue::Args => "args".to_string(),
             IrValue::Temp(id) => {
                 if let Some(inlined) = self.inlined_exprs.remove(id) {
@@ -759,6 +796,7 @@ impl RustEmitter {
         match val {
             IrValue::ConstText(s) => format!("\"{}\"", escape_rust_str(s)),
             IrValue::Var(name) => format!("&{name}"),
+            IrValue::MutRef(name) => format!("&mut {name}"),
             _ => format!("&{}", self.val_to_rust(val)),
         }
     }
@@ -840,6 +878,28 @@ impl RustEmitter {
                     }
                 }
             }
+            IrInstr::FieldAssign {
+                target,
+                field,
+                op,
+                val,
+                ..
+            } => {
+                self.indent(level);
+                match op {
+                    AssignOp::Inc => {
+                        let _ = writeln!(self.out, "{target}.{field} += 1.0;");
+                    }
+                    AssignOp::AddAssign => {
+                        let rhs = self.val_to_rust(val.as_ref().expect("AddAssign value"));
+                        let _ = writeln!(self.out, "{target}.{field} += {rhs};");
+                    }
+                    AssignOp::Set => {
+                        let rhs = self.val_to_rust(val.as_ref().expect("Set value"));
+                        let _ = writeln!(self.out, "{target}.{field} = {rhs};");
+                    }
+                }
+            }
 
             IrInstr::Ask {
                 prompt,
@@ -870,6 +930,32 @@ impl RustEmitter {
                     guard,
                     level,
                     "0.0",
+                );
+            }
+
+            IrInstr::ToText {
+                source,
+                target,
+                ..
+            } => {
+                let src_rs = self.val_to_rust(source);
+                self.indent(level);
+                let _ = writeln!(self.out, "let {target} = ({src_rs}).to_string();");
+            }
+
+            IrInstr::ToFlag {
+                source,
+                target,
+                guard,
+                ..
+            } => {
+                let src_rs = self.val_to_rust(source);
+                self.emit_fallible_bind(
+                    target,
+                    &format!("match {src_rs}.trim().to_ascii_lowercase().as_str() {{ \"true\" | \"1\" | \"yes\" => Some(true), \"false\" | \"0\" | \"no\" => Some(false), _ => None }}"),
+                    guard,
+                    level,
+                    "false",
                 );
             }
 
@@ -1620,6 +1706,27 @@ impl RustEmitter {
             IrOp::ResultUnwrap(val) => format!("{}.unwrap()", self.val_to_rust(val)),
             IrOp::ResultUnwrapErr(val) => format!("{}.unwrap_err()", self.val_to_rust(val)),
             IrOp::EnumDebug { val, .. } => format!("format!(\"{{:?}}\", {})", self.val_to_rust(val)),
+            IrOp::RecordInit { rec_id, fields } => {
+                let fs: Vec<String> = fields
+                    .iter()
+                    .map(|(k, v)| format!("{k}: {}", self.val_to_rust(v)))
+                    .collect();
+                format!("Record#{rec_id} {{ {} }}", fs.join(", "))
+            }
+            IrOp::FieldAccess { target, field, .. } => {
+                format!("{}.{field}", self.val_to_rust(target))
+            }
+            IrOp::TupleInit { elems, .. } => {
+                let es: Vec<String> = elems.iter().map(|v| self.val_to_rust(v)).collect();
+                format!("({})", es.join(", "))
+            }
+            IrOp::TupleIndex { target, index, .. } => {
+                format!("{}.{index}", self.val_to_rust(target))
+            }
+            IrOp::OptionSome { val, .. } => format!("Some({})", self.val_to_rust(val)),
+            IrOp::OptionNone { .. } => "None".to_string(),
+            IrOp::OptionIsSome(v) => format!("{}.is_some()", self.val_to_rust(v)),
+            IrOp::OptionUnwrap(v) => format!("{}.unwrap()", self.val_to_rust(v)),
         }
     }
 
@@ -1730,6 +1837,9 @@ fn rust_type_name(ty: Type) -> &'static str {
         Type::Slice => "&str",
         Type::Unit => "()",
         Type::Result { .. } => "Result<_, _>",
+        Type::Option(_) => "Option<_>",
+        Type::Record(_) => "Record",
+        Type::Tuple(_) => "Tuple",
     }
 }
 

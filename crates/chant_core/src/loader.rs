@@ -13,6 +13,7 @@ use crate::span::Span;
 #[derive(Debug, Clone)]
 pub struct LoadedFile {
     pub path: PathBuf,
+    pub canon_path: PathBuf,
     pub source: String,
 }
 
@@ -142,7 +143,12 @@ fn visit_module(
     };
 
     for &stmt_id in &program.root {
-        if let StmtKind::Import { path, path_span } = program.stmt(stmt_id).kind {
+        if let StmtKind::Import {
+            path,
+            path_span,
+            ..
+        } = program.stmt(stmt_id).kind
+        {
             let joined = if let Some(std_rel) = path.strip_prefix("std/") {
                 resolve_stdlib_import(std_rel, state.project_root.as_deref(), &base_dir)
                     .unwrap_or_else(|| base_dir.join(path))
@@ -236,9 +242,10 @@ fn visit_module(
     }
 
     state.visiting.pop();
-    state.visited.insert(canon_key);
+    state.visited.insert(canon_key.clone());
     state.files.push(LoadedFile {
         path: display_path,
+        canon_path: canon_key,
         source,
     });
 }
@@ -324,6 +331,16 @@ pub fn compile_loaded<'src>(
     let mut span_origins: Vec<(Span, usize)> = Vec::with_capacity(total_stmts + total_exprs);
     let mut module_errors = Vec::new();
 
+    let mut canon_to_idx: std::collections::HashMap<PathBuf, usize> =
+        std::collections::HashMap::with_capacity(loaded.files.len());
+    for (idx, f) in loaded.files.iter().enumerate() {
+        canon_to_idx.insert(f.canon_path.clone(), idx);
+    }
+    let cache_root = crate::pkg::resolve_pkg_cache_dir();
+    let vendor_root = crate::pkg::find_vendor_root(entry_path);
+    let mut flat_imported: HashSet<usize> = HashSet::new();
+    let mut used_prefixes: HashSet<String> = HashSet::new();
+
     let last_idx = parsed_programs.len().saturating_sub(1);
     for (file_idx, prog) in parsed_programs.into_iter().enumerate() {
         let is_entry = file_idx == last_idx;
@@ -334,17 +351,84 @@ pub fn compile_loaded<'src>(
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("."));
         let dir_idx = merged.embed_dirs.len() as u32;
-        merged.embed_dirs.push(file_dir);
+        merged.embed_dirs.push(file_dir.clone());
         let expr_offset = merged.exprs.len() as u32;
         let stmt_offset = merged.stmts.len() as u32;
+        let tuple_offset = merged.tuple_type_specs.len() as u32;
 
-        for e in &prog.exprs {
+        for tspec in &prog.tuple_type_specs {
+            let rebased_spec: Vec<_> = tspec
+                .iter()
+                .map(|&ts| rebase_type_spec(ts, tuple_offset))
+                .collect();
+            merged.tuple_type_specs.push(rebased_spec);
+        }
+
+        let mut exports = std::collections::HashMap::new();
+        for &root_stmt in &prog.root {
+            match &prog.stmt(root_stmt).kind {
+                StmtKind::Task { is_pub, name, .. }
+                | StmtKind::Enum { is_pub, name, .. }
+                | StmtKind::Record { is_pub, name, .. } => {
+                    exports.insert((*name).to_string(), *is_pub);
+                }
+                StmtKind::Decl {
+                    is_pub,
+                    mutable: false,
+                    name,
+                    ..
+                } => {
+                    exports.insert((*name).to_string(), *is_pub);
+                }
+                StmtKind::Import { path, alias, .. } => {
+                    let joined = if let Some(std_rel) = path.strip_prefix("std/") {
+                        resolve_stdlib_import(std_rel, merged.project_root.as_deref(), &file_dir)
+                            .unwrap_or_else(|| file_dir.join(path))
+                    } else if let Ok(Some(resolved)) = crate::pkg::resolve_package_import(
+                        path,
+                        merged.project_root.as_deref(),
+                        vendor_root.as_deref(),
+                        &cache_root,
+                    ) {
+                        resolved
+                    } else {
+                        file_dir.join(path)
+                    };
+                    if let Ok(canon) = fs::canonicalize(&joined) {
+                        if let Some(&target_idx) = canon_to_idx.get(&canon) {
+                            if let Some(al) = alias {
+                                let prefix = if let Some(existing) = merged.module_mangle_prefixes.get(&target_idx) {
+                                    existing.clone()
+                                } else {
+                                    let mut cand = format!("mod_{al}__");
+                                    if !used_prefixes.insert(cand.clone()) {
+                                        cand = format!("mod_{al}_{target_idx}__");
+                                        used_prefixes.insert(cand.clone());
+                                    }
+                                    merged.module_mangle_prefixes.insert(target_idx, cand.clone());
+                                    cand
+                                };
+                                merged.namespaces.insert((file_idx, (*al).to_string()), (target_idx, prefix));
+                            } else {
+                                flat_imported.insert(target_idx);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        merged.module_exports.insert(file_idx, exports);
+
+        for (i, e) in prog.exprs.iter().enumerate() {
             span_origins.push((e.span, file_idx));
+            merged.expr_owner.insert(expr_offset + i as u32, file_idx);
             merged.exprs.push(rebase_expr(e, expr_offset, dir_idx));
         }
-        for s in &prog.stmts {
+        for (i, s) in prog.stmts.iter().enumerate() {
             span_origins.push((s.span, file_idx));
-            merged.stmts.push(rebase_stmt(s, expr_offset, stmt_offset));
+            merged.stmt_owner.insert(stmt_offset + i as u32, file_idx);
+            merged.stmts.push(rebase_stmt(s, expr_offset, stmt_offset, tuple_offset));
         }
         for &pid in &prog.pipe_calls {
             merged.pipe_calls.insert(pid + expr_offset);
@@ -368,6 +452,7 @@ pub fn compile_loaded<'src>(
                 }
                 StmtKind::Task { .. }
                 | StmtKind::Enum { .. }
+                | StmtKind::Record { .. }
                 | StmtKind::Contract { .. }
                 | StmtKind::Decl { mutable: false, .. }
                 | StmtKind::Calc { .. } => {
@@ -396,6 +481,10 @@ pub fn compile_loaded<'src>(
 
     if !module_errors.is_empty() {
         return Err(module_errors);
+    }
+
+    for flat_idx in flat_imported {
+        merged.module_mangle_prefixes.remove(&flat_idx);
     }
 
     checker::check(merged).map_err(|diags| {
@@ -460,13 +549,26 @@ fn rebase_expr<'src>(expr: &Expr<'src>, expr_offset: u32, dir_idx: u32) -> Expr<
         ExprKind::Exists(id) => ExprKind::Exists(reb(*id)),
         ExprKind::NotExists(id) => ExprKind::NotExists(reb(*id)),
         ExprKind::Call {
+            namespace,
             name,
             name_span,
             args,
         } => ExprKind::Call {
+            namespace: *namespace,
             name,
             name_span: *name_span,
             args: args.iter().copied().map(reb).collect(),
+        },
+        ExprKind::NamespaceConst {
+            namespace,
+            ns_span,
+            name,
+            name_span,
+        } => ExprKind::NamespaceConst {
+            namespace: *namespace,
+            ns_span: *ns_span,
+            name: *name,
+            name_span: *name_span,
         },
         ExprKind::Now => ExprKind::Now,
         ExprKind::Timestamp => ExprKind::Timestamp,
@@ -510,11 +612,13 @@ fn rebase_expr<'src>(expr: &Expr<'src>, expr_offset: u32, dir_idx: u32) -> Expr<
             dir_idx: existing_dir.or(Some(dir_idx)),
         },
         ExprKind::EnumVariant {
+            namespace,
             enum_name,
             enum_span,
             variant_name,
             variant_span,
         } => ExprKind::EnumVariant {
+            namespace: *namespace,
             enum_name,
             enum_span: *enum_span,
             variant_name,
@@ -532,6 +636,47 @@ fn rebase_expr<'src>(expr: &Expr<'src>, expr_offset: u32, dir_idx: u32) -> Expr<
             expr: reb(*expr),
             mapper: *mapper,
             mapper_span: *mapper_span,
+        },
+        ExprKind::RecordInit {
+            namespace,
+            name,
+            name_span,
+            fields,
+        } => ExprKind::RecordInit {
+            namespace: *namespace,
+            name,
+            name_span: *name_span,
+            fields: fields.iter().map(|&(f, sp, e)| (f, sp, reb(e))).collect(),
+        },
+        ExprKind::FieldAccess {
+            target,
+            field,
+            field_span,
+        } => ExprKind::FieldAccess {
+            target: reb(*target),
+            field,
+            field_span: *field_span,
+        },
+        ExprKind::MutRef(inner) => ExprKind::MutRef(reb(*inner)),
+        ExprKind::Tuple(elems) => ExprKind::Tuple(elems.iter().map(|&e| reb(e)).collect()),
+        ExprKind::TupleIndex {
+            target,
+            index,
+            index_span,
+        } => ExprKind::TupleIndex {
+            target: reb(*target),
+            index: *index,
+            index_span: *index_span,
+        },
+        ExprKind::OptionSome(inner) => ExprKind::OptionSome(reb(*inner)),
+        ExprKind::OptionNone => ExprKind::OptionNone,
+        ExprKind::OptionUnwrapOr { expr, default } => ExprKind::OptionUnwrapOr {
+            expr: reb(*expr),
+            default: reb(*default),
+        },
+        ExprKind::OrReturn { expr, ret_val } => ExprKind::OrReturn {
+            expr: reb(*expr),
+            ret_val: ret_val.map(reb),
         },
     };
     Expr {
@@ -563,7 +708,22 @@ fn rebase_guard(guard: &Guard, expr_offset: u32, stmt_offset: u32) -> Guard {
     }
 }
 
-fn rebase_stmt<'src>(stmt: &Stmt<'src>, expr_offset: u32, stmt_offset: u32) -> Stmt<'src> {
+fn rebase_type_spec<'src>(
+    ts: crate::ast::TypeSpec<'src>,
+    tuple_offset: u32,
+) -> crate::ast::TypeSpec<'src> {
+    match ts {
+        crate::ast::TypeSpec::Tuple(id) => crate::ast::TypeSpec::Tuple(id + tuple_offset),
+        other => other,
+    }
+}
+
+fn rebase_stmt<'src>(
+    stmt: &Stmt<'src>,
+    expr_offset: u32,
+    stmt_offset: u32,
+    tuple_offset: u32,
+) -> Stmt<'src> {
     let re = |id: ExprId| ExprId(id.0 + expr_offset);
     let rs = |id: StmtId| StmtId(id.0 + stmt_offset);
     let rg = |g: &Option<Guard>| g.as_ref().map(|inner| rebase_guard(inner, expr_offset, stmt_offset));
@@ -572,6 +732,7 @@ fn rebase_stmt<'src>(stmt: &Stmt<'src>, expr_offset: u32, stmt_offset: u32) -> S
         StmtKind::Decl {
             mutable,
             is_const,
+            is_pub,
             name,
             name_span,
             declared_ty,
@@ -579,9 +740,10 @@ fn rebase_stmt<'src>(stmt: &Stmt<'src>, expr_offset: u32, stmt_offset: u32) -> S
         } => StmtKind::Decl {
             mutable: *mutable,
             is_const: *is_const,
+            is_pub: *is_pub,
             name,
             name_span: *name_span,
-            declared_ty: *declared_ty,
+            declared_ty: declared_ty.map(|(ts, sp)| (rebase_type_spec(ts, tuple_offset), sp)),
             value: value.map(&re),
         },
         StmtKind::Assign {
@@ -613,6 +775,30 @@ fn rebase_stmt<'src>(stmt: &Stmt<'src>, expr_offset: u32, stmt_offset: u32) -> S
             target_span,
             guard,
         } => StmtKind::ToNumber {
+            source,
+            source_span: *source_span,
+            target,
+            target_span: *target_span,
+            guard: rg(guard),
+        },
+        StmtKind::ToText {
+            source,
+            source_span,
+            target,
+            target_span,
+        } => StmtKind::ToText {
+            source,
+            source_span: *source_span,
+            target,
+            target_span: *target_span,
+        },
+        StmtKind::ToFlag {
+            source,
+            source_span,
+            target,
+            target_span,
+            guard,
+        } => StmtKind::ToFlag {
             source,
             source_span: *source_span,
             target,
@@ -679,6 +865,7 @@ fn rebase_stmt<'src>(stmt: &Stmt<'src>, expr_offset: u32, stmt_offset: u32) -> S
             item_span,
             list,
             list_span,
+            list_expr,
             body,
         } => StmtKind::Each {
             label: *label,
@@ -687,6 +874,7 @@ fn rebase_stmt<'src>(stmt: &Stmt<'src>, expr_offset: u32, stmt_offset: u32) -> S
             item_span: *item_span,
             list,
             list_span: *list_span,
+            list_expr: list_expr.map(re),
             body: body.iter().copied().map(rs).collect(),
         },
         StmtKind::EachRange {
@@ -695,6 +883,7 @@ fn rebase_stmt<'src>(stmt: &Stmt<'src>, expr_offset: u32, stmt_offset: u32) -> S
             var_span,
             start,
             end,
+            inclusive,
             body,
         } => StmtKind::EachRange {
             label: *label,
@@ -702,6 +891,7 @@ fn rebase_stmt<'src>(stmt: &Stmt<'src>, expr_offset: u32, stmt_offset: u32) -> S
             var_span: *var_span,
             start: re(*start),
             end: re(*end),
+            inclusive: *inclusive,
             body: body.iter().copied().map(rs).collect(),
         },
         StmtKind::EachFileLine {
@@ -828,6 +1018,7 @@ fn rebase_stmt<'src>(stmt: &Stmt<'src>, expr_offset: u32, stmt_offset: u32) -> S
         },
         StmtKind::Task {
             attrs,
+            is_pub,
             name,
             name_span,
             generics,
@@ -837,11 +1028,20 @@ fn rebase_stmt<'src>(stmt: &Stmt<'src>, expr_offset: u32, stmt_offset: u32) -> S
             body,
         } => StmtKind::Task {
             attrs: *attrs,
+            is_pub: *is_pub,
             name,
             name_span: *name_span,
             generics: generics.clone(),
-            params: params.clone(),
-            return_ty: *return_ty,
+            params: params
+                .iter()
+                .map(|p| {
+                    let mut np = p.clone();
+                    np.ty = rebase_type_spec(np.ty, tuple_offset);
+                    np.default = np.default.map(re);
+                    np
+                })
+                .collect(),
+            return_ty: return_ty.map(|rt| rebase_type_spec(rt, tuple_offset)),
             return_span: *return_span,
             body: body.iter().copied().map(rs).collect(),
         },
@@ -854,15 +1054,22 @@ fn rebase_stmt<'src>(stmt: &Stmt<'src>, expr_offset: u32, stmt_offset: u32) -> S
             name_span: *name_span,
             methods: methods.clone(),
         },
-        StmtKind::Do { name, name_span } => StmtKind::Do {
+        StmtKind::Do {
+            namespace,
+            name,
+            name_span,
+        } => StmtKind::Do {
+            namespace: *namespace,
             name,
             name_span: *name_span,
         },
         StmtKind::Call {
+            namespace,
             name,
             name_span,
             args,
         } => StmtKind::Call {
+            namespace: *namespace,
             name,
             name_span: *name_span,
             args: args.iter().copied().map(re).collect(),
@@ -885,9 +1092,16 @@ fn rebase_stmt<'src>(stmt: &Stmt<'src>, expr_offset: u32, stmt_offset: u32) -> S
             msg,
             msg_span: *msg_span,
         },
-        StmtKind::Import { path, path_span } => StmtKind::Import {
+        StmtKind::Import {
+            path,
+            path_span,
+            alias,
+            alias_span,
+        } => StmtKind::Import {
             path,
             path_span: *path_span,
+            alias: *alias,
+            alias_span: *alias_span,
         },
         StmtKind::MapSet {
             map,
@@ -988,15 +1202,54 @@ fn rebase_stmt<'src>(stmt: &Stmt<'src>, expr_offset: u32, stmt_offset: u32) -> S
             line: *line,
         },
         StmtKind::Enum {
+            is_pub,
             name,
             name_span,
             variants,
             derive,
         } => StmtKind::Enum {
+            is_pub: *is_pub,
             name,
             name_span: *name_span,
             variants: variants.clone(),
             derive: *derive,
+        },
+        StmtKind::Record {
+            is_pub,
+            name,
+            name_span,
+            fields,
+        } => StmtKind::Record {
+            is_pub: *is_pub,
+            name,
+            name_span: *name_span,
+            fields: fields
+                .iter()
+                .map(|f| {
+                    let mut nf = f.clone();
+                    nf.ty = rebase_type_spec(nf.ty, tuple_offset);
+                    nf
+                })
+                .collect(),
+        },
+        StmtKind::FieldAssign {
+            target,
+            target_span,
+            field,
+            field_span,
+            op,
+            value,
+        } => StmtKind::FieldAssign {
+            target,
+            target_span: *target_span,
+            field,
+            field_span: *field_span,
+            op: *op,
+            value: value.map(re),
+        },
+        StmtKind::TupleDestruct { targets, value } => StmtKind::TupleDestruct {
+            targets: targets.clone(),
+            value: re(*value),
         },
         StmtKind::Match { target, arms } => StmtKind::Match {
             target: re(*target),
@@ -1005,11 +1258,13 @@ fn rebase_stmt<'src>(stmt: &Stmt<'src>, expr_offset: u32, stmt_offset: u32) -> S
                 .map(|arm| MatchArm {
                     pattern: match &arm.pattern {
                         MatchPattern::EnumVariant {
+                            namespace,
                             enum_name,
                             enum_span,
                             variant_name,
                             variant_span,
                         } => MatchPattern::EnumVariant {
+                            namespace: *namespace,
                             enum_name,
                             enum_span: *enum_span,
                             variant_name,
@@ -1024,6 +1279,11 @@ fn rebase_stmt<'src>(stmt: &Stmt<'src>, expr_offset: u32, stmt_offset: u32) -> S
                             span: *span,
                         },
                         MatchPattern::Wildcard(span) => MatchPattern::Wildcard(*span),
+                        MatchPattern::OptionSome { bind, bind_span } => MatchPattern::OptionSome {
+                            bind,
+                            bind_span: *bind_span,
+                        },
+                        MatchPattern::OptionNone(span) => MatchPattern::OptionNone(*span),
                     },
                     body: arm.body.iter().map(|s| rs(*s)).collect(),
                     span: arm.span,

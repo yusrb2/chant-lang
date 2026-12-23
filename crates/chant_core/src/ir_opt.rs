@@ -91,6 +91,8 @@ fn block_is_pure(instrs: &[IrInstr], pure_tasks: &HashSet<String>) -> bool {
             | IrInstr::Sleep { .. }
             | IrInstr::Ask { .. }
             | IrInstr::ToNumber { .. }
+            | IrInstr::ToText { .. }
+            | IrInstr::ToFlag { .. }
             | IrInstr::Read { .. }
             | IrInstr::Write { .. }
             | IrInstr::Capture { .. }
@@ -108,7 +110,8 @@ fn block_is_pure(instrs: &[IrInstr], pure_tasks: &HashSet<String>) -> bool {
             | IrInstr::SplitDestruct { .. }
             | IrInstr::Extract { .. }
             | IrInstr::Assert { .. }
-            | IrInstr::AssertEq { .. } => return false,
+            | IrInstr::AssertEq { .. }
+            | IrInstr::FieldAssign { .. } => return false,
         }
     }
     true
@@ -249,6 +252,7 @@ pub fn reachable_task_names(ir: &IrProgram, include_tests: bool) -> HashSet<Stri
                 }
                 IrInstr::Ask { guard, .. }
                 | IrInstr::ToNumber { guard, .. }
+                | IrInstr::ToFlag { guard, .. }
                 | IrInstr::Read { guard, .. }
                 | IrInstr::Write { guard, .. }
                 | IrInstr::Capture { guard, .. }
@@ -470,6 +474,24 @@ fn fold_block(
                 let val = val.map(|v| resolve_val(&v, const_temps, const_vars, stats));
                 const_vars.remove(&name);
                 out.push(IrInstr::AssignVar { name, ty, op, val });
+            }
+
+            IrInstr::FieldAssign {
+                target,
+                rec_id,
+                field,
+                op,
+                val,
+            } => {
+                let val = val.map(|v| resolve_val(&v, const_temps, const_vars, stats));
+                const_vars.remove(&target);
+                out.push(IrInstr::FieldAssign {
+                    target,
+                    rec_id,
+                    field,
+                    op,
+                    val,
+                });
             }
 
             IrInstr::If {
@@ -712,6 +734,39 @@ fn fold_block(
                 let guard = fold_guard(guard, const_temps, const_vars, not_origins, stats);
                 const_vars.remove(&target);
                 out.push(IrInstr::ToNumber {
+                    source,
+                    target,
+                    target_is_decl,
+                    guard,
+                });
+            }
+
+            IrInstr::ToText {
+                source,
+                src_ty,
+                target,
+                target_is_decl,
+            } => {
+                let source = resolve_val(&source, const_temps, const_vars, stats);
+                const_vars.remove(&target);
+                out.push(IrInstr::ToText {
+                    source,
+                    src_ty,
+                    target,
+                    target_is_decl,
+                });
+            }
+
+            IrInstr::ToFlag {
+                source,
+                target,
+                target_is_decl,
+                guard,
+            } => {
+                let source = resolve_val(&source, const_temps, const_vars, stats);
+                let guard = fold_guard(guard, const_temps, const_vars, not_origins, stats);
+                const_vars.remove(&target);
+                out.push(IrInstr::ToFlag {
                     source,
                     target,
                     target_is_decl,
@@ -1166,6 +1221,66 @@ fn fold_op(
                 val: resolve_val(&val, const_temps, const_vars, stats),
                 enum_id,
             },
+            false,
+        ),
+        IrOp::RecordInit { rec_id, fields } => (
+            IrOp::RecordInit {
+                rec_id,
+                fields: fields
+                    .into_iter()
+                    .map(|(k, v)| (k, resolve_val(&v, const_temps, const_vars, stats)))
+                    .collect(),
+            },
+            false,
+        ),
+        IrOp::FieldAccess {
+            target,
+            rec_id,
+            field,
+        } => (
+            IrOp::FieldAccess {
+                target: resolve_val(&target, const_temps, const_vars, stats),
+                rec_id,
+                field,
+            },
+            false,
+        ),
+        IrOp::TupleInit { tup_id, elems } => (
+            IrOp::TupleInit {
+                tup_id,
+                elems: elems
+                    .into_iter()
+                    .map(|v| resolve_val(&v, const_temps, const_vars, stats))
+                    .collect(),
+            },
+            false,
+        ),
+        IrOp::TupleIndex {
+            target,
+            tup_id,
+            index,
+        } => (
+            IrOp::TupleIndex {
+                target: resolve_val(&target, const_temps, const_vars, stats),
+                tup_id,
+                index,
+            },
+            false,
+        ),
+        IrOp::OptionSome { val, opt_ty } => (
+            IrOp::OptionSome {
+                val: resolve_val(&val, const_temps, const_vars, stats),
+                opt_ty,
+            },
+            false,
+        ),
+        IrOp::OptionNone { opt_ty } => (IrOp::OptionNone { opt_ty }, false),
+        IrOp::OptionIsSome(v) => (
+            IrOp::OptionIsSome(resolve_val(&v, const_temps, const_vars, stats)),
+            false,
+        ),
+        IrOp::OptionUnwrap(v) => (
+            IrOp::OptionUnwrap(resolve_val(&v, const_temps, const_vars, stats)),
             false,
         ),
 
@@ -1869,7 +1984,7 @@ fn mark_val_live(
         IrValue::Temp(id) => {
             live_temps.insert(*id);
         }
-        IrValue::Var(name) => {
+        IrValue::Var(name) | IrValue::MutRef(name) => {
             live_vars.insert(name.clone());
         }
         IrValue::ConstNum(_)
@@ -1895,7 +2010,23 @@ fn mark_op_live(op: &IrOp, live_temps: &mut HashSet<u32>, live_vars: &mut HashSe
         | IrOp::ResultIsOk(v)
         | IrOp::ResultUnwrap(v)
         | IrOp::ResultUnwrapErr(v)
-        | IrOp::EnumDebug { val: v, .. } => mark_val_live(v, live_temps, live_vars),
+        | IrOp::EnumDebug { val: v, .. }
+        | IrOp::FieldAccess { target: v, .. }
+        | IrOp::TupleIndex { target: v, .. }
+        | IrOp::OptionSome { val: v, .. }
+        | IrOp::OptionIsSome(v)
+        | IrOp::OptionUnwrap(v) => mark_val_live(v, live_temps, live_vars),
+        IrOp::OptionNone { .. } => {}
+        IrOp::RecordInit { fields, .. } => {
+            for (_, v) in fields {
+                mark_val_live(v, live_temps, live_vars);
+            }
+        }
+        IrOp::TupleInit { elems, .. } => {
+            for v in elems {
+                mark_val_live(v, live_temps, live_vars);
+            }
+        }
         IrOp::Binary { lhs, rhs, .. } => {
             mark_val_live(lhs, live_temps, live_vars);
             mark_val_live(rhs, live_temps, live_vars);
@@ -2042,6 +2173,26 @@ fn dce_block(
                     mark_val_live(v, live_temps, live_vars);
                 }
                 kept_rev.push(IrInstr::AssignVar { name, ty, op, val });
+            }
+
+            IrInstr::FieldAssign {
+                target,
+                rec_id,
+                field,
+                op,
+                val,
+            } => {
+                live_vars.insert(target.clone());
+                if let Some(ref v) = val {
+                    mark_val_live(v, live_temps, live_vars);
+                }
+                kept_rev.push(IrInstr::FieldAssign {
+                    target,
+                    rec_id,
+                    field,
+                    op,
+                    val,
+                });
             }
 
             IrInstr::If {
@@ -2318,6 +2469,43 @@ fn dce_block(
                 }
                 mark_val_live(&source, live_temps, live_vars);
                 kept_rev.push(IrInstr::ToNumber {
+                    source,
+                    target,
+                    target_is_decl,
+                    guard,
+                });
+            }
+
+            IrInstr::ToText {
+                source,
+                src_ty,
+                target,
+                target_is_decl,
+            } => {
+                if target_is_decl {
+                    live_vars.remove(&target);
+                }
+                mark_val_live(&source, live_temps, live_vars);
+                kept_rev.push(IrInstr::ToText {
+                    source,
+                    src_ty,
+                    target,
+                    target_is_decl,
+                });
+            }
+
+            IrInstr::ToFlag {
+                source,
+                target,
+                target_is_decl,
+                guard,
+            } => {
+                let guard = dce_guard(guard, live_temps, live_vars, pure_tasks, eliminated);
+                if target_is_decl {
+                    live_vars.remove(&target);
+                }
+                mark_val_live(&source, live_temps, live_vars);
+                kept_rev.push(IrInstr::ToFlag {
                     source,
                     target,
                     target_is_decl,

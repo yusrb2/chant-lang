@@ -46,6 +46,7 @@ pub enum TokenKind<'src> {
     Comma,
     Dot,
     DotDot,
+    DotDotEq,
     Question,
     At,
     HashBracket,
@@ -252,7 +253,7 @@ pub fn parse_interpolation<'src>(
             }
             if let Some(end) = close_pos {
                 let inner = &raw[open_pos + 1..end];
-                if is_valid_ident(inner) {
+                if is_valid_interp_target(inner) {
                     if open_pos > lit_start {
                         parts.push(InterpPart::Lit(&raw[lit_start..open_pos]));
                     }
@@ -288,6 +289,18 @@ fn is_valid_ident(s: &str) -> bool {
         _ => return false,
     }
     chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+#[inline]
+fn is_valid_interp_target(s: &str) -> bool {
+    let mut parts = s.split('.');
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    if !is_valid_ident(first) {
+        return false;
+    }
+    parts.all(|seg| is_valid_ident(seg) || (!seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit())))
 }
 
 fn keyword_or_ident<'src>(word: &'src str) -> TokenKind<'src> {
@@ -641,6 +654,17 @@ pub fn tokenize<'src>(source: &'src str) -> Result<Vec<Token<'src>>, Vec<Diagnos
                 ));
                 pos += 2;
                 col += 2;
+                continue;
+            }
+
+            // Three-character operator `..=`
+            if b == b'.' && next_b == Some(b'.') && bytes.get(pos + 2) == Some(&b'=') {
+                tokens.push(Token {
+                    kind: TokenKind::DotDotEq,
+                    span: Span::new(line_num, col, col.saturating_add(3)),
+                });
+                pos += 3;
+                col += 3;
                 continue;
             }
 

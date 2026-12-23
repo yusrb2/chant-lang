@@ -1876,3 +1876,934 @@ each line in stdin:
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn e2e_phase1_capture_get_fallback_and_empty_list_inference() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "chant_e2e_p1_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let src = tmp_dir.join("p1_test.chs");
+
+    std::fs::write(
+        &src,
+        r#"
+task get_text_rows(empty_flag: FLAG) -> LIST<TEXT>:
+    if [empty_flag]:
+        return []
+    return ["ok"]
+
+task get_num_rows(empty_flag: FLAG) -> LIST<NUMBER>:
+    if [empty_flag]:
+        return []
+    return [42]
+
+task db_query_params(sql: TEXT, params: LIST<TEXT>) -> LIST<TEXT>:
+    if [sql] is empty:
+        return []
+    return [params]
+
+task run_checks():
+    gcc_bin: capture exec ["sh", "-c", "printf hello"] or ""
+    bad_bin: capture exec ["chant_nonexistent_cmd_999"] or "fallback_cmd"
+    dparts: split "sqlite\x1fapp.db" by "\x1f"
+    driver: get [dparts][0] or "unknown"
+    missing: get [dparts][9] or "fallback_idx"
+
+    mut ssl_bin: ""
+    capture exec ["chant_nonexistent_cmd_999"] -> [ssl_bin] or:
+        ssl_bin = "or_block_fallback"
+
+    t_rows: call get_text_rows(true)
+    n_rows: call get_num_rows(true)
+    q_rows: call db_query_params("SELECT 1", [])
+    c1: count of [t_rows]
+    c2: count of [n_rows]
+    c3: count of [q_rows]
+    show "cap=[gcc_bin]|[bad_bin]|[ssl_bin]"
+    show "get=[driver]|[missing]"
+    show "lists=[c1]:[c2]:[c3]"
+
+do run_checks
+"#,
+    )
+    .unwrap();
+
+    let check = std::process::Command::new(CHANT_BIN)
+        .args(["check", "--strict", src.to_str().unwrap()])
+        .output()
+        .expect("chant check --strict");
+    assert!(
+        check.status.success(),
+        "check --strict failed: {}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+
+    let bin = tmp_dir.join("p1_bin");
+    let build = std::process::Command::new(CHANT_BIN)
+        .args(["build", "--no-cache", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .output()
+        .expect("chant build");
+    assert!(
+        build.status.success(),
+        "build failed: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    let out = std::process::Command::new(&bin).output().unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("cap=hello|fallback_cmd|or_block_fallback"), "stdout:\n{stdout}");
+    assert!(stdout.contains("get=sqlite|fallback_idx"), "stdout:\n{stdout}");
+    assert!(stdout.contains("lists=0:0:0"), "stdout:\n{stdout}");
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn e2e_phase1_namespaces_pub_c99_and_sanitize() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "chant_e2e_ns_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let models = tmp_dir.join("models");
+    std::fs::create_dir_all(&models).unwrap();
+
+    std::fs::write(
+        models.join("user.chs"),
+        r#"
+pub const LIMIT: 10
+pub enum Role:
+    ADMIN
+    GUEST
+task internal_fmt(s: TEXT) -> TEXT:
+    return "U:[s]"
+pub task create(name: TEXT, r: Role) -> TEXT:
+    f: call internal_fmt([name])
+    match [r]:
+        Role.ADMIN -> return "admin([f]):[LIMIT]"
+        Role.GUEST -> return "guest([f]):[LIMIT]"
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        models.join("item.chs"),
+        r#"
+pub const LIMIT: 99
+pub enum Role:
+    ADMIN
+    GUEST
+task internal_fmt(s: TEXT) -> TEXT:
+    return "I:[s]"
+pub task create(name: TEXT, r: Role) -> TEXT:
+    f: call internal_fmt([name])
+    match [r]:
+        Role.ADMIN -> return "itemA([f]):[LIMIT]"
+        Role.GUEST -> return "itemG([f]):[LIMIT]"
+"#,
+    )
+    .unwrap();
+
+    let src = tmp_dir.join("main.chs");
+    std::fs::write(
+        &src,
+        r#"
+import "./models/user.chs" as user
+import "./models/item.chs" as item
+
+ur: user.Role.ADMIN
+ir: item.Role.GUEST
+u_out: call user.create("alice", [ur])
+i_out: call item.create("book", [ir])
+u_lim: user.LIMIT
+i_lim: item.LIMIT
+show "[u_out]|[i_out]|[u_lim]|[i_lim]"
+"#,
+    )
+    .unwrap();
+
+    let check = std::process::Command::new(CHANT_BIN)
+        .args(["check", "--strict", src.to_str().unwrap()])
+        .output()
+        .expect("chant check --strict");
+    assert!(
+        check.status.success(),
+        "check --strict failed: {}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+
+    let bin = tmp_dir.join("ns_bin");
+    let build = std::process::Command::new(CHANT_BIN)
+        .args(["build", "--no-cache", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .output()
+        .expect("chant build");
+    assert!(
+        build.status.success(),
+        "build failed: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    let out = std::process::Command::new(&bin).output().unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("admin(U:alice):10|itemG(I:book):99|10|99"),
+        "stdout:\n{stdout}"
+    );
+
+    // Emit C and verify ASan/UBSan + -Wall -Wextra -Werror
+    let emit_c = std::process::Command::new(CHANT_BIN)
+        .current_dir(&tmp_dir)
+        .args(["build", "--no-cache", "--emit-c", src.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(emit_c.status.success());
+    let c_path = tmp_dir.join("main.c");
+    let c_src = std::fs::read_to_string(&c_path).unwrap();
+    assert!(c_src.contains("chant_task_mod_user__create"), "missing mangled user.create");
+    assert!(c_src.contains("chant_task_mod_item__create"), "missing mangled item.create");
+
+    let bin_san = tmp_dir.join("ns_bin_san");
+    let cc = std::process::Command::new("gcc")
+        .args([
+            "-std=c99",
+            "-O1",
+            "-g",
+            "-fsanitize=address,undefined",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+        ])
+        .arg(&c_path)
+        .arg("-o")
+        .arg(&bin_san)
+        .output()
+        .unwrap();
+    assert!(
+        cc.status.success(),
+        "gcc -std=c99 asan/ubsan failed: {}",
+        String::from_utf8_lossy(&cc.stderr)
+    );
+    let out_san = std::process::Command::new(&bin_san).output().unwrap();
+    assert!(out_san.status.success());
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn e2e_phase1_primitives_short_circuit_conversions_and_assert_eq() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "chant_e2e_p1_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let src = tmp_dir.join("main.chs");
+    std::fs::write(
+        &src,
+        r#"
+task parse_flag_or_false(raw: TEXT) -> FLAG:
+    to flag [raw] -> [f] or return false
+    return [f]
+
+task main_check() -> TEXT:
+    d: 0
+    mut guard_hit: false
+    if [d] != 0 and 10 / [d] > 1:
+        guard_hit = true
+    mut or_hit: false
+    if [d] == 0 or 10 / [d] > 1:
+        or_hit = true
+
+    n: 42
+    b: true
+    to text [n] -> [ns]
+    to text [b] -> [bs]
+
+    f_yes: call parse_flag_or_false("YES")
+    f_bad: call parse_flag_or_false("maybe")
+
+    calc 2 + 3 * 4 % 5 -> [p1]
+    calc (2 + 3) * 4 % 6 -> [p2]
+    return "[guard_hit]|[or_hit]|[ns]|[bs]|[f_yes]|[f_bad]|[p1]|[p2]"
+
+res: call main_check()
+show "[res]"
+
+test "phase1 passing assertions":
+    assert_eq 2 + 3 * 4 % 5, 4
+    assert_eq (2 + 3) * 4 % 6, 2
+    n: 7
+    to text [n] -> [s]
+    assert_eq [s], "7"
+    raw: "true"
+    to flag [raw] -> [ok] or false
+    assert_eq [ok], true
+"#,
+    )
+    .unwrap();
+
+    let test_run = std::process::Command::new(CHANT_BIN)
+        .args(["test", "--sanitize", src.to_str().unwrap()])
+        .output()
+        .expect("chant test --sanitize");
+    assert!(
+        test_run.status.success(),
+        "chant test --sanitize failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&test_run.stdout),
+        String::from_utf8_lossy(&test_run.stderr)
+    );
+
+    let bin = tmp_dir.join("p1_bin");
+    let build = std::process::Command::new(CHANT_BIN)
+        .args(["build", "--no-cache", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .output()
+        .expect("chant build");
+    assert!(
+        build.status.success(),
+        "build failed: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let out = std::process::Command::new(&bin).output().unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("false|true|42|true|true|false|4|2"),
+        "stdout:\n{stdout}"
+    );
+
+    // Also verify failing assert_eq prints expected and actual with line number
+    let fail_src = tmp_dir.join("fail_test.chs");
+    std::fs::write(
+        &fail_src,
+        "test \"failing eq\":\n    assert_eq 2 + 2, 5\n",
+    )
+    .unwrap();
+    let fail_run = std::process::Command::new(CHANT_BIN)
+        .args(["test", fail_src.to_str().unwrap()])
+        .output()
+        .expect("chant test failing");
+    assert!(!fail_run.status.success());
+    let fail_out = String::from_utf8_lossy(&fail_run.stdout);
+    assert!(
+        fail_out.contains("assert_eq failed: expected 5, got 4") && fail_out.contains("line 2"),
+        "fail_out:\n{fail_out}"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn e2e_phase3_records_mut_params_c99_and_sanitize() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "chant_e2e_p3_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let models = tmp_dir.join("models");
+    std::fs::create_dir_all(&models).unwrap();
+
+    std::fs::write(
+        models.join("item.chs"),
+        r#"
+pub record ItemData:
+    id: NUMBER
+    sku: TEXT
+    name: TEXT
+    stock: NUMBER
+    price: NUMBER
+
+pub task restock(mut item: ItemData, delta: NUMBER):
+    item.stock += [delta]
+"#,
+    )
+    .unwrap();
+
+    let src = tmp_dir.join("main.chs");
+    std::fs::write(
+        &src,
+        r#"
+import "./models/item.chs" as item_mod
+
+record DbPair:
+    driver: TEXT
+    target: TEXT
+
+task fmt_pair(p: DbPair) -> TEXT:
+    return "[p.driver]->[p.target]"
+
+pair: DbPair(driver: "sqlite", target: "app.db")
+mut it: item_mod.ItemData(id: 1, sku: "SKU-01", name: "Buku", stock: 10, price: 25000)
+it.stock = 12
+call item_mod.restock(mut [it], 5)
+p_str: call fmt_pair([pair])
+show "[p_str]|[it.sku]|[it.stock]"
+
+test "record mut ref":
+    mut local_it: item_mod.ItemData(id: 2, sku: "SKU-02", name: "Pena", stock: 3, price: 5000)
+    call item_mod.restock(mut [local_it], 7)
+    assert_eq [local_it.stock], 10
+"#,
+    )
+    .unwrap();
+
+    let test_run = std::process::Command::new(CHANT_BIN)
+        .args(["test", "--sanitize", src.to_str().unwrap()])
+        .output()
+        .expect("chant test --sanitize");
+    assert!(
+        test_run.status.success(),
+        "chant test --sanitize failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&test_run.stdout),
+        String::from_utf8_lossy(&test_run.stderr)
+    );
+
+    let emit_c = std::process::Command::new(CHANT_BIN)
+        .current_dir(&tmp_dir)
+        .args(["build", "--no-cache", "--emit-c", src.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        emit_c.status.success(),
+        "emit-c failed: {}",
+        String::from_utf8_lossy(&emit_c.stderr)
+    );
+    let c_path = tmp_dir.join("main.c");
+    let c_src = std::fs::read_to_string(&c_path).unwrap();
+    assert!(c_src.contains("typedef struct {"), "missing typedef struct:\n{c_src}");
+    assert!(c_src.contains("chant_rec_DbPair"), "missing chant_rec_DbPair");
+    assert!(c_src.contains("chant_rec_mod_item_mod__ItemData"), "missing mangled ItemData");
+    assert!(c_src.contains("* CHANT_RESTRICT v_item"), "missing pointer mut param");
+
+    let bin_san = tmp_dir.join("p3_bin_san");
+    let cc = std::process::Command::new("gcc")
+        .args([
+            "-std=c99",
+            "-O1",
+            "-g",
+            "-fsanitize=address,undefined",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+        ])
+        .arg(&c_path)
+        .arg("-o")
+        .arg(&bin_san)
+        .output()
+        .unwrap();
+    assert!(
+        cc.status.success(),
+        "gcc -std=c99 asan/ubsan failed: {}",
+        String::from_utf8_lossy(&cc.stderr)
+    );
+    let out = std::process::Command::new(&bin_san).output().unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("sqlite->app.db|SKU-01|17"),
+        "stdout:\n{stdout}"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn e2e_phase4_tuples_destructuring_c99_and_sanitize() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "chant_e2e_p4_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let src = tmp_dir.join("main.chs");
+    std::fs::write(
+        &src,
+        r#"
+task read_db_pair() -> (TEXT, TEXT):
+    return ("sqlite", "app.db")
+
+task parse_line(raw: TEXT) -> (FLAG, NUMBER):
+    return (true, 99)
+
+pair: call read_db_pair()
+(driver, target): call read_db_pair()
+(ok, _): call parse_line("row")
+show "[pair.0]|[pair.1]|[driver]|[target]|[ok]"
+
+test "tuple destructuring and indexing":
+    (d, t): call read_db_pair()
+    assert_eq [d], "sqlite"
+    assert_eq [t], "app.db"
+    p: (10, "hi", false)
+    assert_eq [p.0], 10
+    assert_eq [p.1], "hi"
+    assert_eq [p.2], false
+"#,
+    )
+    .unwrap();
+
+    let test_run = std::process::Command::new(CHANT_BIN)
+        .args(["test", "--sanitize", src.to_str().unwrap()])
+        .output()
+        .expect("chant test --sanitize");
+    assert!(
+        test_run.status.success(),
+        "chant test --sanitize failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&test_run.stdout),
+        String::from_utf8_lossy(&test_run.stderr)
+    );
+
+    let emit_c = std::process::Command::new(CHANT_BIN)
+        .current_dir(&tmp_dir)
+        .args(["build", "--no-cache", "--emit-c", src.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        emit_c.status.success(),
+        "emit-c failed: {}",
+        String::from_utf8_lossy(&emit_c.stderr)
+    );
+    let c_path = tmp_dir.join("main.c");
+    let c_src = std::fs::read_to_string(&c_path).unwrap();
+    assert!(c_src.contains("chs_tup_TEXT_TEXT"), "missing chs_tup_TEXT_TEXT:\n{c_src}");
+    assert!(c_src.contains("chs_tup_FLAG_NUMBER"), "missing chs_tup_FLAG_NUMBER");
+
+    let bin_san = tmp_dir.join("p4_bin_san");
+    let cc = std::process::Command::new("gcc")
+        .args([
+            "-std=c99",
+            "-O1",
+            "-g",
+            "-fsanitize=address,undefined",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+        ])
+        .arg(&c_path)
+        .arg("-o")
+        .arg(&bin_san)
+        .output()
+        .unwrap();
+    assert!(
+        cc.status.success(),
+        "gcc -std=c99 asan/ubsan failed: {}",
+        String::from_utf8_lossy(&cc.stderr)
+    );
+    let out = std::process::Command::new(&bin_san).output().unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("sqlite|app.db|sqlite|app.db|true"),
+        "stdout:\n{stdout}"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn e2e_phase5_default_parameters_c99_and_sanitize() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "chant_e2e_p5_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let src = tmp_dir.join("main.chs");
+    std::fs::write(
+        &src,
+        r#"
+pub task render_page(
+    status: NUMBER,
+    view: TEXT,
+    title: TEXT,
+    content: TEXT,
+    escape: FLAG = true,
+    cache_policy: TEXT = "no-store"
+) -> TEXT:
+    return "[status]|[view]|[title]|[content]|[escape]|[cache_policy]"
+
+p1: call render_page(200, "home", "Home", "body")
+p2: call render_page(404, "err", "Not Found", "missing", false)
+p3: call render_page(
+    status: 201,
+    view: "item",
+    title: "Created",
+    content: "ok",
+    cache_policy: "max-age=60"
+)
+show "[p1]"
+show "[p2]"
+show "[p3]"
+
+test "default parameters":
+    r1: call render_page(200, "v", "t", "c")
+    assert_eq [r1], "200|v|t|c|true|no-store"
+    r2: call render_page(status: 200, view: "v", title: "t", content: "c", cache_policy: "public")
+    assert_eq [r2], "200|v|t|c|true|public"
+"#,
+    )
+    .unwrap();
+
+    let test_run = std::process::Command::new(CHANT_BIN)
+        .args(["test", "--sanitize", src.to_str().unwrap()])
+        .output()
+        .expect("chant test --sanitize");
+    assert!(
+        test_run.status.success(),
+        "chant test --sanitize failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&test_run.stdout),
+        String::from_utf8_lossy(&test_run.stderr)
+    );
+
+    let emit_c = std::process::Command::new(CHANT_BIN)
+        .current_dir(&tmp_dir)
+        .args(["build", "--no-cache", "--emit-c", src.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        emit_c.status.success(),
+        "emit-c failed: {}",
+        String::from_utf8_lossy(&emit_c.stderr)
+    );
+    let c_path = tmp_dir.join("main.c");
+
+    let bin_san = tmp_dir.join("p5_bin_san");
+    let cc = std::process::Command::new("gcc")
+        .args([
+            "-std=c99",
+            "-O1",
+            "-g",
+            "-fsanitize=address,undefined",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+        ])
+        .arg(&c_path)
+        .arg("-o")
+        .arg(&bin_san)
+        .output()
+        .unwrap();
+    assert!(
+        cc.status.success(),
+        "gcc -std=c99 asan/ubsan failed: {}",
+        String::from_utf8_lossy(&cc.stderr)
+    );
+    let out = std::process::Command::new(&bin_san).output().unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("200|home|Home|body|true|no-store")
+            && stdout.contains("404|err|Not Found|missing|false|no-store")
+            && stdout.contains("201|item|Created|ok|true|max-age=60"),
+        "stdout:\n{stdout}"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn e2e_phase6_option_or_return_c99_and_sanitize() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "chant_e2e_p6_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let src = tmp_dir.join("main.chs");
+    std::fs::write(
+        &src,
+        r#"
+enum AppErr:
+    BAD_REQUEST
+
+task find_user_email(id: NUMBER) -> Option<TEXT>:
+    if [id] == 1:
+        return Some("alice@example.com")
+    return None
+
+task parse_and_greet(raw_id: TEXT) -> Result<TEXT, AppErr>:
+    defer:
+        show "cleanup_ran"
+    to number [raw_id] -> [num_id] or return Err(AppErr.BAD_REQUEST)
+    email: call find_user_email([num_id]) or "anon@example.com"
+    return Ok([email])
+
+task unwrap_test(id: NUMBER) -> TEXT:
+    e: call find_user_email([id]) or return "none"
+    return "ok:[e]"
+
+r1: call parse_and_greet("1")
+r2: call parse_and_greet("bad")
+r3: call parse_and_greet("9")
+u1: call unwrap_test(1)
+u2: call unwrap_test(2)
+
+opt1: call find_user_email(1)
+opt2: call find_user_email(2)
+m1: [opt1].unwrap_or("fallback")
+m2: [opt2].unwrap_or("fallback")
+
+match [opt1]:
+    Some(v) -> show "matched:[v]"
+    None -> show "matched:none"
+
+show "[u1]|[u2]|[m1]|[m2]"
+ok1: [r1].is_ok()
+ok2: [r2].is_ok()
+show "[ok1]|[ok2]"
+
+test "Option and or return":
+    o1: call find_user_email(1)
+    o2: call find_user_email(2)
+    assert_eq [o1].unwrap_or("x"), "alice@example.com"
+    assert_eq [o2].unwrap_or("x"), "x"
+    g1: call unwrap_test(1)
+    g2: call unwrap_test(2)
+    assert_eq [g1], "ok:alice@example.com"
+    assert_eq [g2], "none"
+"#,
+    )
+    .unwrap();
+
+    let test_run = std::process::Command::new(CHANT_BIN)
+        .args(["test", "--sanitize", src.to_str().unwrap()])
+        .output()
+        .expect("chant test --sanitize");
+    assert!(
+        test_run.status.success(),
+        "chant test --sanitize failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&test_run.stdout),
+        String::from_utf8_lossy(&test_run.stderr)
+    );
+
+    let emit_c = std::process::Command::new(CHANT_BIN)
+        .current_dir(&tmp_dir)
+        .args(["build", "--no-cache", "--emit-c", src.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        emit_c.status.success(),
+        "emit-c failed: {}",
+        String::from_utf8_lossy(&emit_c.stderr)
+    );
+    let c_path = tmp_dir.join("main.c");
+    let c_src = std::fs::read_to_string(&c_path).unwrap();
+    assert!(c_src.contains("chant_opt_t"), "missing chant_opt_t:\n{c_src}");
+
+    let bin_san = tmp_dir.join("p6_bin_san");
+    let cc = std::process::Command::new("gcc")
+        .args([
+            "-std=c99",
+            "-O1",
+            "-g",
+            "-fsanitize=address,undefined",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+        ])
+        .arg(&c_path)
+        .arg("-o")
+        .arg(&bin_san)
+        .output()
+        .unwrap();
+    assert!(
+        cc.status.success(),
+        "gcc -std=c99 asan/ubsan failed: {}",
+        String::from_utf8_lossy(&cc.stderr)
+    );
+    let out = std::process::Command::new(&bin_san).output().unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("cleanup_ran")
+            && stdout.contains("matched:alice@example.com")
+            && stdout.contains("ok:alice@example.com|none|alice@example.com|fallback")
+            && stdout.contains("true|false"),
+        "stdout:\n{stdout}"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn e2e_phase7_loops_slice_and_recursion_c99_and_sanitize() {
+    let tmp_dir = std::env::temp_dir().join(format!("chant_e2e_p7_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let src = tmp_dir.join("main.chs");
+    let code = r#"
+task is_even(n: NUMBER) -> FLAG:
+    if [n] == 0:
+        return true
+    return call is_odd([n] - 1)
+
+task is_odd(n: NUMBER) -> FLAG:
+    if [n] == 0:
+        return false
+    return call is_even([n] - 1)
+
+task run_phase7() -> TEXT:
+    mut log_buf: ""
+    mut i: 0
+    while [i] < 5:
+        i += 1
+        defer:
+            log_buf = "[log_buf]d[i];"
+        if [i] == 2:
+            continue
+        if [i] == 4:
+            break
+        log_buf = "[log_buf]b[i];"
+
+    mut rng_sum: 0
+    each page in 1..5:
+        rng_sum += [page]
+
+    mut inc_sum: 0
+    each k in 0..=4:
+        inc_sum += [k]
+
+    word: "abcdef"
+    mut sliced: ""
+    each ch in word[1..4]:
+        sliced = "[sliced][ch]"
+    mut sliced2: ""
+    each ch2 in [word][1..4]:
+        sliced2 = "[sliced2][ch2]"
+
+    ev: call is_even(8)
+    od: call is_odd(8)
+    return "[log_buf]|[rng_sum]|[inc_sum]|[sliced]|[sliced2]|[ev]|[od]"
+
+res: call run_phase7()
+show "[res]"
+
+test "phase7 loops, slices, and mutual recursion":
+    assert_eq call run_phase7(), "b1;d1;d2;b3;d3;d4;|10|10|bcd|bcd|true|false"
+    assert_eq call is_even(8), true
+    assert_eq call is_odd(8), false
+"#;
+    std::fs::write(&src, code).unwrap();
+
+    let test_run = std::process::Command::new(CHANT_BIN)
+        .current_dir(&tmp_dir)
+        .args(["test", "--sanitize", src.to_str().unwrap()])
+        .output()
+        .expect("chant test --sanitize");
+    assert!(
+        test_run.status.success(),
+        "chant test --sanitize failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&test_run.stdout),
+        String::from_utf8_lossy(&test_run.stderr)
+    );
+
+    let emit_c = std::process::Command::new(CHANT_BIN)
+        .current_dir(&tmp_dir)
+        .args(["build", "--no-cache", "--emit-c", src.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        emit_c.status.success(),
+        "emit-c failed: {}",
+        String::from_utf8_lossy(&emit_c.stderr)
+    );
+    let c_path = tmp_dir.join("main.c");
+
+    let bin_san = tmp_dir.join("p7_bin_san");
+    let cc = std::process::Command::new("gcc")
+        .args([
+            "-std=c99",
+            "-O1",
+            "-g",
+            "-DCHANT_CHECKED_MATH",
+            "-fsanitize=address,undefined",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+        ])
+        .arg(&c_path)
+        .arg("-o")
+        .arg(&bin_san)
+        .output()
+        .unwrap();
+    assert!(
+        cc.status.success(),
+        "gcc -std=c99 asan/ubsan failed: {}",
+        String::from_utf8_lossy(&cc.stderr)
+    );
+    let out = std::process::Command::new(&bin_san).output().unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("b1;d1;d2;b3;d3;d4;|10|10|bcd|bcd|true|false"),
+        "stdout:\n{stdout}"
+    );
+
+    // Verify recursion depth guard in debug build prints "Recursion depth exceeded"
+    let rec_src = tmp_dir.join("rec.chs");
+    let rec_code = r#"
+task a(n: NUMBER) -> NUMBER:
+    if [n] < 0:
+        return 0
+    return call b([n] + 1)
+
+task b(n: NUMBER) -> NUMBER:
+    if [n] < 0:
+        return 0
+    return call a([n] + 1)
+
+r: call a(0)
+show "[r]"
+"#;
+    std::fs::write(&rec_src, rec_code).unwrap();
+    let rec_bin = tmp_dir.join("rec_bin");
+    let build_rec = std::process::Command::new(CHANT_BIN)
+        .current_dir(&tmp_dir)
+        .args(["build", "--no-cache", rec_src.to_str().unwrap(), "-o", rec_bin.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        build_rec.status.success(),
+        "build rec failed: {}",
+        String::from_utf8_lossy(&build_rec.stderr)
+    );
+    let rec_out = std::process::Command::new(&rec_bin).output().unwrap();
+    assert!(!rec_out.status.success(), "expected recursion guard exit");
+    let rec_err = String::from_utf8_lossy(&rec_out.stderr);
+    assert!(
+        rec_err.contains("Recursion depth exceeded"),
+        "expected 'Recursion depth exceeded', got stderr:\n{rec_err}"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

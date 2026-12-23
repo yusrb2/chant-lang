@@ -1572,7 +1572,9 @@ fn block_is_pure<'a>(
                 }
             }
             StmtKind::StaticAssert { .. } => {}
-            StmtKind::ToNumber { target, .. } => {
+            StmtKind::ToNumber { target, .. }
+            | StmtKind::ToText { target, .. }
+            | StmtKind::ToFlag { target, .. } => {
                 if !locals.contains(*target) {
                     return false;
                 }
@@ -1684,6 +1686,9 @@ fn block_is_pure<'a>(
             StmtKind::Break { .. } | StmtKind::Skip { .. } => {}
             StmtKind::Task { .. }
             | StmtKind::Enum { .. }
+            | StmtKind::Record { .. }
+            | StmtKind::FieldAssign { .. }
+            | StmtKind::TupleDestruct { .. }
             | StmtKind::Contract { .. }
             | StmtKind::Import { .. }
             | StmtKind::Test { .. }
@@ -1701,7 +1706,8 @@ fn expr_is_pure<'a>(
     visiting: &mut HashSet<&'a str>,
 ) -> bool {
     match &program.exprs[id.0 as usize].kind {
-        ExprKind::Exists(_) | ExprKind::NotExists(_) | ExprKind::FilesIn(_) => false,
+        | ExprKind::Exists(_) | ExprKind::NotExists(_) | ExprKind::FilesIn(_) => false,
+        ExprKind::NamespaceConst { .. } => true,
         ExprKind::Call { name, args, .. } => {
             task_is_pure(program, name, visiting)
                 && args.iter().all(|&a| expr_is_pure(program, a, visiting))
@@ -1758,7 +1764,25 @@ fn expr_is_pure<'a>(
         | ExprKind::ResultErr(inner)
         | ExprKind::ResultIsOk(inner)
         | ExprKind::Try(inner)
-        | ExprKind::MapErr { expr: inner, .. } => expr_is_pure(program, *inner, visiting),
+        | ExprKind::MapErr { expr: inner, .. }
+        | ExprKind::FieldAccess { target: inner, .. }
+        | ExprKind::MutRef(inner)
+        | ExprKind::TupleIndex { target: inner, .. }
+        | ExprKind::OptionSome(inner) => expr_is_pure(program, *inner, visiting),
+        ExprKind::OptionNone => true,
+        ExprKind::OptionUnwrapOr { expr, default } => {
+            expr_is_pure(program, *expr, visiting) && expr_is_pure(program, *default, visiting)
+        }
+        ExprKind::OrReturn { expr, ret_val } => {
+            expr_is_pure(program, *expr, visiting)
+                && ret_val.is_none_or(|rv| expr_is_pure(program, rv, visiting))
+        }
+        ExprKind::RecordInit { fields, .. } => fields
+            .iter()
+            .all(|(_, _, eid)| expr_is_pure(program, *eid, visiting)),
+        ExprKind::Tuple(elems) => elems
+            .iter()
+            .all(|&eid| expr_is_pure(program, eid, visiting)),
     }
 }
 
@@ -3198,6 +3222,7 @@ fn fnv1a_64_chant(source: &str) -> u64 {
     let loaded = LoadedSources {
         files: vec![chant_core::LoadedFile {
             path: PathBuf::from("<input>"),
+            canon_path: PathBuf::from("<input>"),
             source: source.to_string(),
         }],
     };
@@ -4386,6 +4411,38 @@ impl<'a, 'src> DryRunner<'a, 'src> {
                     Err(_) => return self.exec_guard(guard.as_ref()),
                 }
             }
+            StmtKind::ToText { source, target, .. } => {
+                let raw = self
+                    .env
+                    .get(source)
+                    .map(SimVal::display)
+                    .unwrap_or_default();
+                println!("[DRY-RUN] to text [{source}] -> [{target}] = {raw}");
+                self.env.insert(target, SimVal::Text(raw));
+            }
+            StmtKind::ToFlag {
+                source,
+                target,
+                guard,
+                ..
+            } => {
+                let raw = self
+                    .env
+                    .get(source)
+                    .map(SimVal::display)
+                    .unwrap_or_default();
+                match raw.trim().to_ascii_lowercase().as_str() {
+                    "true" | "1" | "yes" => {
+                        println!("[DRY-RUN] to flag [{source}] -> [{target}] = true");
+                        self.env.insert(target, SimVal::Flag(true));
+                    }
+                    "false" | "0" | "no" => {
+                        println!("[DRY-RUN] to flag [{source}] -> [{target}] = false");
+                        self.env.insert(target, SimVal::Flag(false));
+                    }
+                    _ => return self.exec_guard(guard.as_ref()),
+                }
+            }
             StmtKind::Show { value } => {
                 let val = self.eval_expr(value).display();
                 println!("[DRY-RUN] show: {val}");
@@ -4445,6 +4502,7 @@ impl<'a, 'src> DryRunner<'a, 'src> {
                 var,
                 start,
                 end,
+                inclusive,
                 body,
                 ..
             } => {
@@ -4457,7 +4515,8 @@ impl<'a, 'src> DryRunner<'a, 'src> {
                     _ => 0,
                 };
                 self.loop_depth += 1;
-                for i in s..e {
+                let end_excl = if inclusive { e.saturating_add(1) } else { e };
+                for i in s..end_excl {
                     self.env.insert(var, SimVal::Number(i as f64));
                     match self.exec_block(&body) {
                         SimFlow::Next | SimFlow::Continue => {}
@@ -4967,7 +5026,11 @@ impl<'a, 'src> DryRunner<'a, 'src> {
                     return SimFlow::Stop(format!("line {line}: assertion failed"));
                 }
             }
-            StmtKind::AssertEq { .. } | StmtKind::Contract { .. } => {}
+            StmtKind::AssertEq { .. }
+            | StmtKind::Contract { .. }
+            | StmtKind::Record { .. }
+            | StmtKind::FieldAssign { .. }
+            | StmtKind::TupleDestruct { .. } => {}
         }
         if let Some(msg) = self.stopped.take() {
             return SimFlow::Stop(msg);
@@ -5294,7 +5357,17 @@ impl<'a, 'src> DryRunner<'a, 'src> {
             | ExprKind::ResultErr(_)
             | ExprKind::ResultIsOk(_)
             | ExprKind::Try(_)
-            | ExprKind::MapErr { .. } => SimVal::Flag(false),
+            | ExprKind::MapErr { .. }
+            | ExprKind::NamespaceConst { .. }
+            | ExprKind::RecordInit { .. }
+            | ExprKind::FieldAccess { .. }
+            | ExprKind::MutRef(_)
+            | ExprKind::Tuple(_)
+            | ExprKind::TupleIndex { .. }
+            | ExprKind::OptionSome(_)
+            | ExprKind::OptionNone
+            | ExprKind::OptionUnwrapOr { .. }
+            | ExprKind::OrReturn { .. } => SimVal::Flag(false),
         }
     }
 }

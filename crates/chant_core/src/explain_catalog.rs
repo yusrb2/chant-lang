@@ -840,6 +840,32 @@ Right:
 contract Printable:
     fmt_user",
     },
+    ExplainEntry {
+        code: "P062",
+        category: ExplainCategory::Parser,
+        title: "Invalid `record` Definition or Literal Syntax",
+        doc: "\
+[P062] Invalid `record` Definition or Literal Syntax
+Why: Records require `record Name:` with indented `field: TYPE` lines, and record literals use `Name(field: value)`.
+Wrong:
+record Item
+    stock NUMBER
+Right:
+record Item:
+    stock: NUMBER",
+    },
+    ExplainEntry {
+        code: "P063",
+        category: ExplainCategory::Parser,
+        title: "Invalid Tuple Type, Literal, or Destructuring Syntax",
+        doc: "\
+[P063] Invalid Tuple Type, Literal, or Destructuring Syntax
+Why: Tuples require 2 or more elements, e.g. `(TEXT, NUMBER)` for types, `(\"a\", 1)` for literals, and `(a, b): expr` for destructuring.
+Wrong:
+(only_one): call f()
+Right:
+(a, _): call f()",
+    },
 
     // -------------------------------------------------------------------------
     // Semantic / Guardrail Errors (E)

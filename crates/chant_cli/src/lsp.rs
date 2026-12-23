@@ -925,7 +925,16 @@ fn resolve_type_spec(spec: chant_core::ast::TypeSpec<'_>, enums: &[chant_core::a
             .iter()
             .position(|e| e.name == name)
             .map(|idx| chant_core::ast::Type::Enum(idx as u16)),
-        chant_core::ast::TypeSpec::Result(_, _) => None,
+        chant_core::ast::TypeSpec::Namespaced(ns, name) => {
+            let cand = format!("mod_{ns}__{name}");
+            enums
+                .iter()
+                .position(|e| e.name == cand || e.name.ends_with(&format!("__{name}")))
+                .map(|idx| chant_core::ast::Type::Enum(idx as u16))
+        }
+        chant_core::ast::TypeSpec::Result(_, _)
+        | chant_core::ast::TypeSpec::Option(_)
+        | chant_core::ast::TypeSpec::Tuple(_) => None,
     }
 }
 

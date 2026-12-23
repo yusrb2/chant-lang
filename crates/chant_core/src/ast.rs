@@ -42,8 +42,11 @@ impl ElemType {
             | Type::MapText
             | Type::MapNumber
             | Type::Enum(_)
+            | Type::Record(_)
+            | Type::Tuple(_)
             | Type::Slice
             | Type::Unit
+            | Type::Option(_)
             | Type::Result { .. } => None,
         }
     }
@@ -77,19 +80,24 @@ pub enum Type {
     MapText,
     MapNumber,
     Enum(u16),
+    Record(u16),
+    Tuple(u16),
     Slice,
     Unit,
+    Option(ScalarType),
     Result { ok: ScalarType, err: ScalarType },
 }
 
 /// Compact scalar/enum/slice/unit type usable inside `Result<T, E>` while keeping `Type: Copy`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ScalarType {
     Text,
     Number,
     Flag,
     Slice,
     Enum(u16),
+    Record(u16),
+    Tuple(u16),
     Unit,
 }
 
@@ -102,6 +110,8 @@ impl ScalarType {
             ScalarType::Flag => Type::Flag,
             ScalarType::Slice => Type::Slice,
             ScalarType::Enum(id) => Type::Enum(id),
+            ScalarType::Record(id) => Type::Record(id),
+            ScalarType::Tuple(id) => Type::Tuple(id),
             ScalarType::Unit => Type::Unit,
         }
     }
@@ -114,8 +124,10 @@ impl ScalarType {
             Type::Flag => Some(ScalarType::Flag),
             Type::Slice => Some(ScalarType::Slice),
             Type::Enum(id) => Some(ScalarType::Enum(id)),
+            Type::Record(id) => Some(ScalarType::Record(id)),
+            Type::Tuple(id) => Some(ScalarType::Tuple(id)),
             Type::Unit => Some(ScalarType::Unit),
-            Type::List(_) | Type::MapText | Type::MapNumber | Type::Result { .. } => None,
+            Type::List(_) | Type::MapText | Type::MapNumber | Type::Option(_) | Type::Result { .. } => None,
         }
     }
 }
@@ -125,6 +137,7 @@ impl ScalarType {
 pub enum ScalarTypeSpec<'src> {
     Known(Type),
     Named(&'src str),
+    Namespaced(&'src str, &'src str),
 }
 
 impl<'src> fmt::Display for ScalarTypeSpec<'src> {
@@ -132,6 +145,7 @@ impl<'src> fmt::Display for ScalarTypeSpec<'src> {
         match self {
             ScalarTypeSpec::Known(ty) => fmt::Display::fmt(ty, f),
             ScalarTypeSpec::Named(name) => f.write_str(name),
+            ScalarTypeSpec::Namespaced(ns, name) => write!(f, "{ns}.{name}"),
         }
     }
 }
@@ -141,7 +155,10 @@ impl<'src> fmt::Display for ScalarTypeSpec<'src> {
 pub enum TypeSpec<'src> {
     Known(Type),
     Named(&'src str),
+    Namespaced(&'src str, &'src str),
+    Option(ScalarTypeSpec<'src>),
     Result(ScalarTypeSpec<'src>, ScalarTypeSpec<'src>),
+    Tuple(u32),
 }
 
 impl<'src> fmt::Display for TypeSpec<'src> {
@@ -149,7 +166,10 @@ impl<'src> fmt::Display for TypeSpec<'src> {
         match self {
             TypeSpec::Known(ty) => fmt::Display::fmt(ty, f),
             TypeSpec::Named(name) => f.write_str(name),
+            TypeSpec::Namespaced(ns, name) => write!(f, "{ns}.{name}"),
+            TypeSpec::Option(inner) => write!(f, "Option<{inner}>"),
             TypeSpec::Result(ok, err) => write!(f, "Result<{ok}, {err}>"),
+            TypeSpec::Tuple(id) => write!(f, "Tuple#{id}"),
         }
     }
 }
@@ -160,6 +180,29 @@ pub struct EnumDef {
     pub name: String,
     pub variants: Vec<String>,
     pub derive: DeriveFlags,
+}
+
+/// Resolved field in a nominal `record` definition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordField {
+    pub name: String,
+    pub ty: Type,
+}
+
+/// Resolved nominal `record` definition carried from checker through IR to C codegen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordDef {
+    pub name: String,
+    pub fields: Vec<RecordField>,
+}
+
+/// Field declaration inside an AST `record` statement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordFieldDecl<'src> {
+    pub name: &'src str,
+    pub name_span: Span,
+    pub ty: TypeSpec<'src>,
+    pub ty_span: Span,
 }
 
 impl Type {
@@ -173,8 +216,11 @@ impl Type {
             Type::Flag => "[FLAG]",
             Type::MapText | Type::MapNumber => "[MAP]",
             Type::Enum(_) => "[ENUM]",
+            Type::Record(_) => "[RECORD]",
+            Type::Tuple(_) => "[TUPLE]",
             Type::Slice => "[SLICE]",
             Type::Unit => "[UNIT]",
+            Type::Option(_) => "[OPTION]",
             Type::Result { .. } => "[RESULT]",
         }
     }
@@ -215,8 +261,11 @@ impl fmt::Display for Type {
             Type::MapText => f.write_str("MAP<TEXT, TEXT>"),
             Type::MapNumber => f.write_str("MAP<TEXT, NUMBER>"),
             Type::Enum(_) => f.write_str("ENUM"),
+            Type::Record(_) => f.write_str("RECORD"),
+            Type::Tuple(_) => f.write_str("TUPLE"),
             Type::Slice => f.write_str("SLICE"),
             Type::Unit => f.write_str("()"),
+            Type::Option(inner) => write!(f, "Option<{}>", inner.to_type()),
             Type::Result { ok, err } => {
                 write!(f, "Result<{}, {}>", ok.to_type(), err.to_type())
             }
@@ -235,6 +284,12 @@ pub struct Program<'src> {
     pub pipe_calls: std::collections::HashSet<u32>,
     pub expr_arg_names: std::collections::HashMap<u32, Vec<Option<(&'src str, Span)>>>,
     pub stmt_arg_names: std::collections::HashMap<u32, Vec<Option<(&'src str, Span)>>>,
+    pub stmt_owner: std::collections::HashMap<u32, usize>,
+    pub expr_owner: std::collections::HashMap<u32, usize>,
+    pub namespaces: std::collections::HashMap<(usize, String), (usize, String)>,
+    pub module_mangle_prefixes: std::collections::HashMap<usize, String>,
+    pub module_exports: std::collections::HashMap<usize, std::collections::HashMap<String, bool>>,
+    pub tuple_type_specs: Vec<Vec<TypeSpec<'src>>>,
 }
 
 impl<'src> Program<'src> {
@@ -254,6 +309,12 @@ impl<'src> Program<'src> {
             pipe_calls: std::collections::HashSet::new(),
             expr_arg_names: std::collections::HashMap::new(),
             stmt_arg_names: std::collections::HashMap::new(),
+            stmt_owner: std::collections::HashMap::new(),
+            expr_owner: std::collections::HashMap::new(),
+            namespaces: std::collections::HashMap::new(),
+            module_mangle_prefixes: std::collections::HashMap::new(),
+            module_exports: std::collections::HashMap::new(),
+            tuple_type_specs: Vec::new(),
         }
     }
 
@@ -381,9 +442,16 @@ pub enum ExprKind<'src> {
     Exists(ExprId),
     NotExists(ExprId),
     Call {
+        namespace: Option<&'src str>,
         name: &'src str,
         name_span: Span,
         args: Vec<ExprId>,
+    },
+    NamespaceConst {
+        namespace: &'src str,
+        ns_span: Span,
+        name: &'src str,
+        name_span: Span,
     },
     Now,
     Timestamp,
@@ -419,6 +487,7 @@ pub enum ExprKind<'src> {
         dir_idx: Option<u32>,
     },
     EnumVariant {
+        namespace: Option<&'src str>,
         enum_name: &'src str,
         enum_span: Span,
         variant_name: &'src str,
@@ -432,6 +501,34 @@ pub enum ExprKind<'src> {
         expr: ExprId,
         mapper: MapErrTarget<'src>,
         mapper_span: Span,
+    },
+    RecordInit {
+        namespace: Option<&'src str>,
+        name: &'src str,
+        name_span: Span,
+        fields: Vec<(&'src str, Span, ExprId)>,
+    },
+    FieldAccess {
+        target: ExprId,
+        field: &'src str,
+        field_span: Span,
+    },
+    MutRef(ExprId),
+    Tuple(Vec<ExprId>),
+    TupleIndex {
+        target: ExprId,
+        index: usize,
+        index_span: Span,
+    },
+    OptionSome(ExprId),
+    OptionNone,
+    OptionUnwrapOr {
+        expr: ExprId,
+        default: ExprId,
+    },
+    OrReturn {
+        expr: ExprId,
+        ret_val: Option<ExprId>,
     },
 }
 
@@ -602,6 +699,8 @@ pub struct TaskParam<'src> {
     pub name_span: Span,
     pub ty: TypeSpec<'src>,
     pub ty_span: Span,
+    pub is_mut: bool,
+    pub default: Option<ExprId>,
 }
 
 /// Generic type parameter on a `task` (e.g. `<T>` or `<R: Reader>`).
@@ -624,6 +723,7 @@ pub struct MatchArm<'src> {
 #[derive(Debug, Clone)]
 pub enum MatchPattern<'src> {
     EnumVariant {
+        namespace: Option<&'src str>,
         enum_name: &'src str,
         enum_span: Span,
         variant_name: &'src str,
@@ -638,6 +738,11 @@ pub enum MatchPattern<'src> {
         span: Span,
     },
     Wildcard(Span),
+    OptionSome {
+        bind: &'src str,
+        bind_span: Span,
+    },
+    OptionNone(Span),
 }
 
 /// Statement AST node.
@@ -704,6 +809,7 @@ pub enum StmtKind<'src> {
     Decl {
         mutable: bool,
         is_const: bool,
+        is_pub: bool,
         name: &'src str,
         name_span: Span,
         declared_ty: Option<(TypeSpec<'src>, Span)>,
@@ -722,6 +828,19 @@ pub enum StmtKind<'src> {
         guard: Option<Guard>,
     },
     ToNumber {
+        source: &'src str,
+        source_span: Span,
+        target: &'src str,
+        target_span: Span,
+        guard: Option<Guard>,
+    },
+    ToText {
+        source: &'src str,
+        source_span: Span,
+        target: &'src str,
+        target_span: Span,
+    },
+    ToFlag {
         source: &'src str,
         source_span: Span,
         target: &'src str,
@@ -759,6 +878,20 @@ pub enum StmtKind<'src> {
     Skip {
         label: Option<&'src str>,
     },
+    Record {
+        is_pub: bool,
+        name: &'src str,
+        name_span: Span,
+        fields: Vec<RecordFieldDecl<'src>>,
+    },
+    FieldAssign {
+        target: &'src str,
+        target_span: Span,
+        field: &'src str,
+        field_span: Span,
+        op: AssignOp,
+        value: Option<ExprId>,
+    },
     Add {
         value: ExprId,
         list: &'src str,
@@ -776,6 +909,7 @@ pub enum StmtKind<'src> {
         item_span: Span,
         list: &'src str,
         list_span: Span,
+        list_expr: Option<ExprId>,
         body: Vec<StmtId>,
     },
     EachRange {
@@ -784,6 +918,7 @@ pub enum StmtKind<'src> {
         var_span: Span,
         start: ExprId,
         end: ExprId,
+        inclusive: bool,
         body: Vec<StmtId>,
     },
     EachFileLine {
@@ -856,6 +991,7 @@ pub enum StmtKind<'src> {
     },
     Task {
         attrs: TaskAttrs,
+        is_pub: bool,
         name: &'src str,
         name_span: Span,
         generics: Vec<GenericParam<'src>>,
@@ -870,6 +1006,7 @@ pub enum StmtKind<'src> {
         methods: Vec<(&'src str, Span)>,
     },
     Enum {
+        is_pub: bool,
         name: &'src str,
         name_span: Span,
         variants: Vec<(&'src str, Span)>,
@@ -885,10 +1022,12 @@ pub enum StmtKind<'src> {
         else_body: Vec<StmtId>,
     },
     Do {
+        namespace: Option<&'src str>,
         name: &'src str,
         name_span: Span,
     },
     Call {
+        namespace: Option<&'src str>,
         name: &'src str,
         name_span: Span,
         args: Vec<ExprId>,
@@ -910,6 +1049,8 @@ pub enum StmtKind<'src> {
     Import {
         path: &'src str,
         path_span: Span,
+        alias: Option<&'src str>,
+        alias_span: Option<Span>,
     },
     MapSet {
         map: &'src str,
@@ -965,6 +1106,10 @@ pub enum StmtKind<'src> {
         actual: ExprId,
         expected: ExprId,
         line: u32,
+    },
+    TupleDestruct {
+        targets: Vec<(&'src str, Span)>,
+        value: ExprId,
     },
 }
 

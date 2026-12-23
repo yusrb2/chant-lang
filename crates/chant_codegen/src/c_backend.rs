@@ -32,6 +32,7 @@ struct UsageFlags {
     uses_stop: bool,
     uses_ask: bool,
     uses_to_number: bool,
+    uses_to_flag: bool,
     uses_run: bool,
     uses_run_capture: bool,
     uses_exec: bool,
@@ -100,6 +101,7 @@ struct UsageFlags {
     used_enums: HashSet<u16>,
     used_enum_names: HashSet<u16>,
     used_results: Vec<(chant_core::ast::ScalarType, chant_core::ast::ScalarType)>,
+    used_options: std::collections::BTreeSet<chant_core::ast::ScalarType>,
 }
 
 impl UsageFlags {
@@ -248,6 +250,10 @@ fn mark_list_type(ty: Type, u: &mut UsageFlags) {
         Type::Enum(eid) => {
             u.used_enums.insert(eid);
         }
+        Type::Option(inner) => {
+            mark_list_type(inner.to_type(), u);
+            u.used_options.insert(inner);
+        }
         Type::Result { ok, err } => {
             mark_list_type(ok.to_type(), u);
             mark_list_type(err.to_type(), u);
@@ -342,7 +348,23 @@ fn collect_temp_uses_op(
         | IrOp::ResultIsOk(v)
         | IrOp::ResultUnwrap(v)
         | IrOp::ResultUnwrapErr(v)
-        | IrOp::EnumDebug { val: v, .. } => collect_temp_uses_val(v, counts, exec_only, false),
+        | IrOp::EnumDebug { val: v, .. }
+        | IrOp::FieldAccess { target: v, .. }
+        | IrOp::TupleIndex { target: v, .. }
+        | IrOp::OptionSome { val: v, .. }
+        | IrOp::OptionIsSome(v)
+        | IrOp::OptionUnwrap(v) => collect_temp_uses_val(v, counts, exec_only, false),
+        IrOp::OptionNone { .. } => {}
+        IrOp::RecordInit { fields, .. } => {
+            for (_, v) in fields {
+                collect_temp_uses_val(v, counts, exec_only, false);
+            }
+        }
+        IrOp::TupleInit { elems, .. } => {
+            for v in elems {
+                collect_temp_uses_val(v, counts, exec_only, false);
+            }
+        }
         IrOp::Binary { lhs, rhs, .. }
         | IrOp::Split { text: lhs, sep: rhs }
         | IrOp::Join { list: lhs, sep: rhs } => {
@@ -427,7 +449,7 @@ fn collect_temp_uses_block(
             | IrInstr::ListRemove { val, .. } => {
                 collect_temp_uses_val(val, counts, exec_only, false);
             }
-            IrInstr::AssignVar { val, .. } => {
+            IrInstr::AssignVar { val, .. } | IrInstr::FieldAssign { val, .. } => {
                 if let Some(v) = val {
                     collect_temp_uses_val(v, counts, exec_only, false);
                 }
@@ -526,6 +548,13 @@ fn collect_temp_uses_block(
                 collect_temp_uses_guard(guard, counts, exec_only);
             }
             IrInstr::ToNumber { source, guard, .. } => {
+                collect_temp_uses_val(source, counts, exec_only, false);
+                collect_temp_uses_guard(guard, counts, exec_only);
+            }
+            IrInstr::ToText { source, .. } => {
+                collect_temp_uses_val(source, counts, exec_only, false);
+            }
+            IrInstr::ToFlag { source, guard, .. } => {
                 collect_temp_uses_val(source, counts, exec_only, false);
                 collect_temp_uses_guard(guard, counts, exec_only);
             }
@@ -645,6 +674,10 @@ fn find_inline_exec_lists_blocks<'a>(
                     guard: IrGuard::Block(b),
                     ..
                 }
+                | IrInstr::ToFlag {
+                    guard: IrGuard::Block(b),
+                    ..
+                }
                 | IrInstr::Read {
                     guard: IrGuard::Block(b),
                     ..
@@ -760,6 +793,10 @@ fn find_inline_show_interps(ir: &IrProgram) -> HashSet<u32> {
                     ..
                 }
                 | IrInstr::ToNumber {
+                    guard: IrGuard::Block(b),
+                    ..
+                }
+                | IrInstr::ToFlag {
                     guard: IrGuard::Block(b),
                     ..
                 }
@@ -892,7 +929,8 @@ fn find_stack_interp_temps(
                         decl_sources.push((name.clone(), *id));
                     }
                 }
-                IrInstr::AssignVar { val: Some(v), .. } => {
+                IrInstr::AssignVar { val: Some(v), .. }
+                | IrInstr::FieldAssign { val: Some(v), .. } => {
                     if let IrValue::Temp(id) = v {
                         unsafe_temps.insert(*id);
                     }
@@ -959,6 +997,7 @@ fn find_stack_interp_temps(
                 }
                 IrInstr::Ask { guard, .. }
                 | IrInstr::ToNumber { guard, .. }
+                | IrInstr::ToFlag { guard, .. }
                 | IrInstr::Read { guard, .. }
                 | IrInstr::Write { guard, .. }
                 | IrInstr::Capture { guard, .. }
@@ -1169,11 +1208,28 @@ fn analyze_block_usage(
                     | IrOp::ResultErr { val: v, .. }
                     | IrOp::ResultIsOk(v)
                     | IrOp::ResultUnwrap(v)
-                    | IrOp::ResultUnwrapErr(v) => check_ir_val_args(v, u),
+                    | IrOp::ResultUnwrapErr(v)
+                    | IrOp::OptionSome { val: v, .. }
+                    | IrOp::OptionIsSome(v)
+                    | IrOp::OptionUnwrap(v) => check_ir_val_args(v, u),
+                    IrOp::OptionNone { .. } => {}
                     IrOp::EnumDebug { val: v, enum_id } => {
                         u.used_enums.insert(*enum_id);
                         u.used_enum_names.insert(*enum_id);
                         check_ir_val_args(v, u);
+                    }
+                    IrOp::RecordInit { fields, .. } => {
+                        for (_, v) in fields {
+                            check_ir_val_args(v, u);
+                        }
+                    }
+                    IrOp::FieldAccess { target, .. } | IrOp::TupleIndex { target, .. } => {
+                        check_ir_val_args(target, u);
+                    }
+                    IrOp::TupleInit { elems, .. } => {
+                        for v in elems {
+                            check_ir_val_args(v, u);
+                        }
                     }
                     IrOp::Unary {
                         op: UnaryOp::Trim,
@@ -1478,7 +1534,7 @@ fn analyze_block_usage(
                     check_ir_val_args(v, u);
                 }
             }
-            IrInstr::AssignVar { val, .. } => {
+            IrInstr::AssignVar { val, .. } | IrInstr::FieldAssign { val, .. } => {
                 if let Some(v) = val {
                     check_ir_val_args(v, u);
                 }
@@ -1634,6 +1690,26 @@ fn analyze_block_usage(
             }
             IrInstr::ToNumber { source, guard, .. } => {
                 u.uses_to_number = true;
+                check_ir_val_args(source, u);
+                check_ir_guard(
+                    guard,
+                    inline_exec_lists,
+                    inline_show_interp,
+                    stack_interp_temps,
+                    loop_depth,
+                    u,
+                );
+            }
+            IrInstr::ToText { source, src_ty, .. } => {
+                match src_ty {
+                    Type::Number => u.uses_fmt_num = true,
+                    Type::Slice => u.uses_slice = true,
+                    _ => {}
+                }
+                check_ir_val_args(source, u);
+            }
+            IrInstr::ToFlag { source, guard, .. } => {
+                u.uses_to_flag = true;
                 check_ir_val_args(source, u);
                 check_ir_guard(
                     guard,
@@ -2379,6 +2455,7 @@ fn mutates_enclosing_loop_state(
     false
 }
 
+#[derive(Clone)]
 struct LoopTarget {
     user_label: Option<String>,
     brk_c: Option<String>,
@@ -2386,10 +2463,13 @@ struct LoopTarget {
     brk_stream_len: usize,
     cont_stream_len: usize,
     loop_marks_len: usize,
+    defer_len: usize,
 }
 
 struct CEmitter {
     enums: Vec<EnumDef>,
+    records: Vec<chant_core::ast::RecordDef>,
+    tuples: Vec<Vec<Type>>,
     task_param_types: HashMap<String, Vec<Type>>,
     usage: UsageFlags,
     inline_exec_lists: HashSet<u32>,
@@ -2409,6 +2489,7 @@ struct CEmitter {
     slice_temps: HashSet<u32>,
     cstr_lens: Vec<HashMap<String, String>>,
     immutable_vars: Vec<HashSet<String>>,
+    mut_param_vars: HashSet<String>,
     global_vars: HashSet<String>,
     temp_types: HashMap<u32, Type>,
     tmp_counter: usize,
@@ -2419,6 +2500,7 @@ struct CEmitter {
     active_loop_targets: Vec<LoopTarget>,
     active_defers: Vec<(bool, Vec<IrInstr>)>,
     switch_depth: usize,
+    in_task_fn: bool,
     current_test_name: Option<String>,
     task_param_zst: HashMap<String, Vec<bool>>,
     current_tail_task: Option<(String, Vec<(String, Type)>)>,
@@ -2452,7 +2534,23 @@ fn collect_vars_in_block(instrs: &[IrInstr], out: &mut HashSet<String>) {
                 | IrOp::ResultIsOk(v)
                 | IrOp::ResultUnwrap(v)
                 | IrOp::ResultUnwrapErr(v)
-                | IrOp::EnumDebug { val: v, .. } => collect_vars_in_val(v, out),
+                | IrOp::EnumDebug { val: v, .. }
+                | IrOp::FieldAccess { target: v, .. }
+                | IrOp::TupleIndex { target: v, .. }
+                | IrOp::OptionSome { val: v, .. }
+                | IrOp::OptionIsSome(v)
+                | IrOp::OptionUnwrap(v) => collect_vars_in_val(v, out),
+                IrOp::OptionNone { .. } => {}
+                IrOp::RecordInit { fields, .. } => {
+                    for (_, v) in fields {
+                        collect_vars_in_val(v, out);
+                    }
+                }
+                IrOp::TupleInit { elems, .. } => {
+                    for v in elems {
+                        collect_vars_in_val(v, out);
+                    }
+                }
                 IrOp::Binary { lhs, rhs, .. }
                 | IrOp::Split { text: lhs, sep: rhs }
                 | IrOp::Join { list: lhs, sep: rhs } => {
@@ -2506,7 +2604,9 @@ fn collect_vars_in_block(instrs: &[IrInstr], out: &mut HashSet<String>) {
                 IrOp::BlackBox { val, .. } => collect_vars_in_val(val, out),
             },
             IrInstr::DeclVar { val, .. } => collect_vars_in_val(val, out),
-            IrInstr::AssignVar { val: Some(v), .. } | IrInstr::Return { val: Some(v), .. } => {
+            IrInstr::AssignVar { val: Some(v), .. }
+            | IrInstr::FieldAssign { val: Some(v), .. }
+            | IrInstr::Return { val: Some(v), .. } => {
                 collect_vars_in_val(v, out);
             }
             IrInstr::Show { val, .. }
@@ -2703,7 +2803,23 @@ fn find_shared_globals(ir: &IrProgram, include_tests: bool) -> Vec<(String, Type
                 | IrOp::ResultIsOk(v)
                 | IrOp::ResultUnwrap(v)
                 | IrOp::ResultUnwrapErr(v)
-                | IrOp::EnumDebug { val: v, .. } => collect_vars_in_val(v, &mut vs),
+                | IrOp::EnumDebug { val: v, .. }
+                | IrOp::FieldAccess { target: v, .. }
+                | IrOp::TupleIndex { target: v, .. }
+                | IrOp::OptionSome { val: v, .. }
+                | IrOp::OptionIsSome(v)
+                | IrOp::OptionUnwrap(v) => collect_vars_in_val(v, &mut vs),
+                IrOp::OptionNone { .. } => {}
+                IrOp::RecordInit { fields, .. } => {
+                    for (_, v) in fields {
+                        collect_vars_in_val(v, &mut vs);
+                    }
+                }
+                IrOp::TupleInit { elems, .. } => {
+                    for v in elems {
+                        collect_vars_in_val(v, &mut vs);
+                    }
+                }
                 IrOp::Binary { lhs, rhs, .. }
                 | IrOp::Split { text: lhs, sep: rhs }
                 | IrOp::Join { list: lhs, sep: rhs } => {
@@ -2870,6 +2986,8 @@ pub fn emit_c_modules_from_ir(
     let ir: &IrProgram = if reachable.len() < ir.tasks.len() {
         filtered_ir = IrProgram {
             enums: ir.enums.clone(),
+            records: ir.records.clone(),
+            tuples: ir.tuples.clone(),
             embedded_assets: ir.embedded_assets.clone(),
             tasks: ir
                 .tasks
@@ -2936,6 +3054,8 @@ pub fn emit_c_modules_from_ir(
 
     let mut emitter = CEmitter {
         enums: ir.enums.clone(),
+        records: ir.records.clone(),
+        tuples: ir.tuples.clone(),
         task_param_types,
         usage,
         inline_exec_lists,
@@ -2961,6 +3081,7 @@ pub fn emit_c_modules_from_ir(
         slice_temps: HashSet::new(),
         cstr_lens: vec![HashMap::new()],
         immutable_vars: vec![HashSet::new()],
+        mut_param_vars: HashSet::new(),
         global_vars: HashSet::new(),
         temp_types: HashMap::new(),
         tmp_counter: 0,
@@ -2971,6 +3092,7 @@ pub fn emit_c_modules_from_ir(
         active_loop_targets: Vec::new(),
         active_defers: Vec::new(),
         switch_depth: 0,
+        in_task_fn: false,
         current_test_name: None,
         emit_line_directives: opts.emit_line_directives,
         source_filename: opts
@@ -3039,7 +3161,7 @@ pub fn emit_c_modules_from_ir(
         emitter.declared_vars[0].insert(g_name.clone(), (c_name.clone(), *g_ty, 0));
         emitter.immutable_vars[0].insert(g_name.clone());
         emitter.global_vars.insert(g_name.clone());
-        let ty_str = c_value_type(*g_ty, &ir.enums);
+        let ty_str = c_value_type(*g_ty, &ir.enums, &ir.records, &ir.tuples);
         if *g_ty == Type::Unit {
             continue;
         }
@@ -3047,7 +3169,7 @@ pub fn emit_c_modules_from_ir(
     }
 
     for task in &ir.tasks {
-        let sig = c_task_signature(task, &ir.enums);
+        let sig = c_task_signature(task, &ir.enums, &ir.records, &ir.tuples);
         let _ = writeln!(emitter.out, "{sig};");
     }
     emitter.out.push_str("\n#endif /* CHANT_SHARED_H */\n");
@@ -3070,6 +3192,7 @@ pub fn emit_c_modules_from_ir(
             if emitter.usage.uses_cli_args {
                 emitter.out.push_str("ChantTextList chant_cli_args = NULL;\n");
             }
+            emitter.out.push_str("#if !defined(CHANT_FAST_MATH) || defined(CHANT_CHECKED_MATH)\nsize_t chant_recursion_depth = 0;\n#endif\n");
             for (g_name, g_ty) in &shared_globals {
                 let c_name = format!("v_{g_name}");
                 match g_ty {
@@ -3099,6 +3222,18 @@ pub fn emit_c_modules_from_ir(
                             emitter.out,
                             "chant_enum_{ename} {c_name} = CHANT_ENUM_{ename}_{first_var};"
                         );
+                    }
+                    Type::Record(rid) => {
+                        let rname = &ir.records[*rid as usize].name;
+                        let _ = writeln!(emitter.out, "chant_rec_{rname} {c_name} = {{ 0 }};");
+                    }
+                    Type::Tuple(tid) => {
+                        let tname = c_tuple_name(*tid, &ir.tuples);
+                        let _ = writeln!(emitter.out, "{tname} {c_name} = {{ 0 }};");
+                    }
+                    Type::Option(inner) => {
+                        let o_ty = c_option_typedef_name(*inner);
+                        let _ = writeln!(emitter.out, "{o_ty} {c_name} = {{ false, 0 }};");
                     }
                     Type::Slice => {
                         let _ = writeln!(emitter.out, "ChantSlice {c_name} = {{ \"\", 0u }};");
@@ -3168,6 +3303,8 @@ fn emit_c_internal(ir: &IrProgram, test_mode: bool, bench_mode: bool, opts: &Emi
     let ir: &IrProgram = if !bench_mode && reachable.len() < ir.tasks.len() {
         filtered_ir = IrProgram {
             enums: ir.enums.clone(),
+            records: ir.records.clone(),
+            tuples: ir.tuples.clone(),
             embedded_assets: ir.embedded_assets.clone(),
             tasks: ir
                 .tasks
@@ -3221,6 +3358,8 @@ fn emit_c_internal(ir: &IrProgram, test_mode: bool, bench_mode: bool, opts: &Emi
     let ir_view: &IrProgram = if test_mode || bench_mode {
         test_ir_overlay = IrProgram {
             enums: ir.enums.clone(),
+            records: ir.records.clone(),
+            tuples: ir.tuples.clone(),
             embedded_assets: ir.embedded_assets.clone(),
             tasks: ir.tasks.clone(),
             tests: Vec::new(),
@@ -3307,6 +3446,8 @@ fn emit_c_internal(ir: &IrProgram, test_mode: bool, bench_mode: bool, opts: &Emi
         .collect();
     let mut emitter = CEmitter {
         enums: ir.enums.clone(),
+        records: ir.records.clone(),
+        tuples: ir.tuples.clone(),
         task_param_types,
         usage,
         inline_exec_lists,
@@ -3332,6 +3473,7 @@ fn emit_c_internal(ir: &IrProgram, test_mode: bool, bench_mode: bool, opts: &Emi
         slice_temps: HashSet::new(),
         cstr_lens: vec![HashMap::new()],
         immutable_vars: vec![HashSet::new()],
+        mut_param_vars: HashSet::new(),
         global_vars: HashSet::new(),
         temp_types: HashMap::new(),
         tmp_counter: 0,
@@ -3342,6 +3484,7 @@ fn emit_c_internal(ir: &IrProgram, test_mode: bool, bench_mode: bool, opts: &Emi
         active_loop_targets: Vec::new(),
         active_defers: Vec::new(),
         switch_depth: 0,
+        in_task_fn: false,
         current_test_name: None,
         emit_line_directives: opts.emit_line_directives,
         source_filename: opts
@@ -3416,6 +3559,33 @@ fn emit_c_internal(ir: &IrProgram, test_mode: bool, bench_mode: bool, opts: &Emi
         }
         emitter.out.push('\n');
     }
+    if !ir.records.is_empty() {
+        for rec in &ir.records {
+            let _ = writeln!(emitter.out, "typedef struct {{");
+            if rec.fields.is_empty() {
+                let _ = writeln!(emitter.out, "    uint8_t _zst;");
+            } else {
+                for f in &rec.fields {
+                    let fty = c_value_type(f.ty, &ir.enums, &ir.records, &ir.tuples);
+                    let _ = writeln!(emitter.out, "    {fty} {};", f.name);
+                }
+            }
+            let _ = writeln!(emitter.out, "}} chant_rec_{};", rec.name);
+        }
+        emitter.out.push('\n');
+    }
+    if !ir.tuples.is_empty() {
+        for (tid, elems) in ir.tuples.iter().enumerate() {
+            let tname = c_tuple_name(tid as u16, &ir.tuples);
+            let _ = writeln!(emitter.out, "typedef struct {{");
+            for (idx, &ety) in elems.iter().enumerate() {
+                let fty = c_value_type(ety, &ir.enums, &ir.records, &ir.tuples);
+                let _ = writeln!(emitter.out, "    {fty} f{idx};");
+            }
+            let _ = writeln!(emitter.out, "}} {tname};");
+        }
+        emitter.out.push('\n');
+    }
     emitter.emit_result_typedefs();
     emitter.emit_sys_helpers();
 
@@ -3458,6 +3628,27 @@ fn emit_c_internal(ir: &IrProgram, test_mode: bool, bench_mode: bool, opts: &Emi
                     "CHANT_UNUSED static chant_enum_{ename} {c_name} = CHANT_ENUM_{ename}_{first_var};"
                 );
             }
+            Type::Record(rid) => {
+                let rname = &ir.records[*rid as usize].name;
+                let _ = writeln!(
+                    emitter.out,
+                    "CHANT_UNUSED static chant_rec_{rname} {c_name} = {{ 0 }};"
+                );
+            }
+            Type::Tuple(tid) => {
+                let tname = c_tuple_name(*tid, &ir.tuples);
+                let _ = writeln!(
+                    emitter.out,
+                    "CHANT_UNUSED static {tname} {c_name} = {{ 0 }};"
+                );
+            }
+            Type::Option(inner) => {
+                let o_ty = c_option_typedef_name(*inner);
+                let _ = writeln!(
+                    emitter.out,
+                    "CHANT_UNUSED static {o_ty} {c_name} = {{ false, 0 }};"
+                );
+            }
             Type::Slice => {
                 let _ = writeln!(
                     emitter.out,
@@ -3479,7 +3670,7 @@ fn emit_c_internal(ir: &IrProgram, test_mode: bool, bench_mode: bool, opts: &Emi
     }
 
     for task in &ir.tasks {
-        let sig = c_task_signature(task, &ir.enums);
+        let sig = c_task_signature(task, &ir.enums, &ir.records, &ir.tuples);
         let attr_kw = c_task_attr_prefix(task);
         let _ = writeln!(emitter.out, "CHANT_UNUSED static {attr_kw}{sig};");
     }
@@ -3623,14 +3814,26 @@ fn emit_c_internal(ir: &IrProgram, test_mode: bool, bench_mode: bool, opts: &Emi
 
 impl CEmitter {
     fn emit_result_typedefs(&mut self) {
+        if !self.usage.used_options.is_empty() {
+            let opts: Vec<_> = self.usage.used_options.iter().copied().collect();
+            for inner in opts {
+                let name = c_option_typedef_name(inner);
+                let inner_c = c_scalar_type(inner, &self.enums, &self.records, &self.tuples);
+                let _ = writeln!(
+                    self.out,
+                    "typedef struct {{ bool is_some; {inner_c} val; }} {name};"
+                );
+            }
+            self.out.push('\n');
+        }
         if self.usage.used_results.is_empty() {
             return;
         }
         let pairs = self.usage.used_results.clone();
         for (ok, err) in pairs {
             let name = c_result_typedef_name(ok, err, &self.enums);
-            let ok_c = c_scalar_type(ok, &self.enums);
-            let err_c = c_scalar_type(err, &self.enums);
+            let ok_c = c_scalar_type(ok, &self.enums, &self.records, &self.tuples);
+            let err_c = c_scalar_type(err, &self.enums, &self.records, &self.tuples);
             let _ = writeln!(
                 self.out,
                 "typedef struct {{ bool is_ok; union {{ {ok_c} ok; {err_c} err; }} data; }} {name};"
@@ -4494,15 +4697,18 @@ CHANT_UNUSED static inline bool chant_signal_interrupted(void) {
 
     fn emit_task(&mut self, task: &IrTask) {
         self.dyn_text_vars.clear();
+        self.mut_param_vars.clear();
         self.active_stream_cleanups.clear();
         self.active_loop_marks.clear();
         self.active_loop_breaks.clear();
         self.active_loop_targets.clear();
         self.active_defers.clear();
         self.switch_depth = 0;
+        let saved_in_task = self.in_task_fn;
+        self.in_task_fn = true;
         let saved_loop_depth = self.loop_depth;
         self.loop_depth = 0;
-        let sig = c_task_signature(task, &self.enums);
+        let sig = c_task_signature(task, &self.enums, &self.records, &self.tuples);
         let attr_kw = c_task_attr_prefix(task);
         if self.emit_line_directives {
             let line = self.task_lines.get(&task.name).copied().unwrap_or(1);
@@ -4524,9 +4730,12 @@ CHANT_UNUSED static inline bool chant_signal_interrupted(void) {
         } else {
             None
         };
-        for (p_name, p_ty) in &task.params {
+        for (p_idx, (p_name, p_ty)) in task.params.iter().enumerate() {
+            let is_mut_param = task.mut_params.get(p_idx).copied().unwrap_or(false);
             let c_name = self.declare_c_var(p_name, *p_ty);
-            if let Some(imm) = self.immutable_vars.last_mut() {
+            if is_mut_param {
+                self.mut_param_vars.insert(p_name.clone());
+            } else if let Some(imm) = self.immutable_vars.last_mut() {
                 imm.insert(p_name.clone());
             }
             if *p_ty == Type::Text {
@@ -4537,6 +4746,8 @@ CHANT_UNUSED static inline bool chant_signal_interrupted(void) {
                 let _ = writeln!(self.out, "(void){c_name};");
             }
         }
+        self.indent(1);
+        self.out.push_str("chant_recursion_enter();\n");
         if can_tail {
             self.indent(1);
             if self.readable_comments {
@@ -4549,6 +4760,8 @@ CHANT_UNUSED static inline bool chant_signal_interrupted(void) {
         self.current_tail_task = None;
         if !matches!(task.body.last(), Some(IrInstr::Return { .. })) {
             self.emit_defers(1);
+            self.indent(1);
+            self.out.push_str("chant_recursion_exit();\n");
         }
         self.active_defers.clear();
         if let Some(ret_ty) = task.return_ty {
@@ -4569,6 +4782,18 @@ CHANT_UNUSED static inline bool chant_signal_interrupted(void) {
                             def.name, def.variants[0]
                         );
                     }
+                    Type::Record(rid) => {
+                        let rname = &self.records[rid as usize].name;
+                        let _ = writeln!(self.out, "return (chant_rec_{rname}){{ 0 }};");
+                    }
+                    Type::Tuple(tid) => {
+                        let tname = c_tuple_name(tid, &self.tuples);
+                        let _ = writeln!(self.out, "return ({tname}){{ 0 }};");
+                    }
+                    Type::Option(inner) => {
+                        let o_ty = c_option_typedef_name(inner);
+                        let _ = writeln!(self.out, "return ({o_ty}){{ .is_some = false }};");
+                    }
                     Type::Slice => self.out.push_str("return (ChantSlice){ \"\", 0u };\n"),
                     Type::Result { ok, err } => {
                         let r_ty = c_result_typedef_name(ok, err, &self.enums);
@@ -4580,11 +4805,13 @@ CHANT_UNUSED static inline bool chant_signal_interrupted(void) {
         }
         self.pop_scope();
         self.out.push_str("}\n\n");
+        self.in_task_fn = saved_in_task;
         self.loop_depth = saved_loop_depth;
     }
 
     fn emit_test_fn(&mut self, idx: usize, test: &chant_core::ir::IrTest) {
         self.dyn_text_vars.clear();
+        self.mut_param_vars.clear();
         self.active_stream_cleanups.clear();
         self.active_loop_marks.clear();
         self.active_defers.clear();
@@ -4734,7 +4961,7 @@ CHANT_UNUSED static inline bool chant_signal_interrupted(void) {
             IrValue::EmbeddedAsset { .. } => Type::Slice,
             IrValue::Args => Type::List(Some(ElemType::Text)),
             IrValue::Temp(id) => self.temp_types.get(id).copied().unwrap_or(Type::Text),
-            IrValue::Var(name) => self.lookup_var_type(name),
+            IrValue::Var(name) | IrValue::MutRef(name) => self.lookup_var_type(name),
         }
     }
 
@@ -4771,10 +4998,21 @@ CHANT_UNUSED static inline bool chant_signal_interrupted(void) {
             }
             IrValue::Var(name) => {
                 let c_name = self.lookup_c_var(name);
+                if self.mut_param_vars.contains(name) {
+                    return format!("(*{c_name})");
+                }
                 if self.is_slice_var(&c_name) {
                     format!("chant_slice_cstr({c_name})")
                 } else {
                     c_name
+                }
+            }
+            IrValue::MutRef(name) => {
+                let c_name = self.lookup_c_var(name);
+                if self.mut_param_vars.contains(name) {
+                    c_name
+                } else {
+                    format!("(&{c_name})")
                 }
             }
             IrValue::Args => "chant_cli_args".to_string(),
@@ -4871,6 +5109,7 @@ CHANT_UNUSED static inline bool chant_signal_interrupted(void) {
             || self.usage.uses_fmt_double
             || self.usage.uses_ask
             || self.usage.uses_to_number
+            || self.usage.uses_to_flag
             || self.usage.uses_text_list
             || self.usage.uses_num_list
             || self.usage.uses_flag_list
@@ -5070,11 +5309,9 @@ static inline bool chant_buf_writer_write_id(double id_num, ChantSlice s) {
             );
         }
 
-        if self.usage.uses_stop {
-            self.out.push_str(
-                "CHANT_UNUSED CHANT_COLD static void chant_stop(const char *msg) {\n    chant_write_fd(2, \"Error: \", 7u);\n    if (msg) chant_write_fd(2, msg, strlen(msg));\n    chant_write_fd(2, \"\\n\", 1u);\n    exit(1);\n}\n\n",
-            );
-        }
+        self.out.push_str(
+            "CHANT_UNUSED CHANT_COLD static void chant_stop(const char *msg) {\n    chant_write_fd(2, \"Error: \", 7u);\n    if (msg) chant_write_fd(2, msg, strlen(msg));\n    chant_write_fd(2, \"\\n\", 1u);\n    exit(1);\n}\n\n",
+        );
 
         if self.usage.needs_arena() {
             self.out.push_str(
@@ -5774,6 +6011,34 @@ CHANT_UNUSED static inline double chant_checked_mul(double a, double b) {
             );
         }
 
+        self.out.push_str(
+            r#"#if !defined(CHANT_FAST_MATH) || defined(CHANT_CHECKED_MATH)
+#ifndef CHANT_MAX_RECURSION_DEPTH
+#define CHANT_MAX_RECURSION_DEPTH 1024u
+#endif
+"#,
+        );
+        if self.multi_tu {
+            self.out.push_str("extern size_t chant_recursion_depth;\n");
+        } else {
+            self.out.push_str("CHANT_UNUSED static size_t chant_recursion_depth = 0;\n");
+        }
+        self.out.push_str(
+            r#"CHANT_UNUSED static inline void chant_recursion_enter(void) {
+    if (CHANT_UNLIKELY(++chant_recursion_depth > CHANT_MAX_RECURSION_DEPTH)) {
+        chant_stop("Recursion depth exceeded");
+    }
+}
+CHANT_UNUSED static inline void chant_recursion_exit(void) {
+    if (chant_recursion_depth > 0u) chant_recursion_depth--;
+}
+#else
+#define chant_recursion_enter() ((void)0)
+#define chant_recursion_exit() ((void)0)
+#endif
+"#,
+        );
+
         if self.usage.uses_sleep {
             self.out.push_str(
                 r#"static void chant_sleep(double duration, int is_ms) {
@@ -6088,6 +6353,33 @@ static ChantTextList chant_files_in(const char * restrict dir, bool persist) {
     free(buf);
     *out = abuf;
     return 1;
+}
+
+"#,
+            );
+        }
+
+        if self.usage.uses_to_flag {
+            self.out.push_str(
+                r#"static int chant_to_flag_len(const char * restrict s, size_t len, bool * restrict out) {
+    if (CHANT_UNLIKELY(!s || len == 0)) return 0;
+    const char *p = s;
+    const char *e = s + len;
+    while (p < e && (*p == ' ' || *p == '\t')) p++;
+    while (e > p && (e[-1] == ' ' || e[-1] == '\t')) e--;
+    size_t n = (size_t)(e - p);
+    if (n == 1 && *p == '1') { *out = true; return 1; }
+    if (n == 1 && *p == '0') { *out = false; return 1; }
+    if (n == 4 && (p[0] | 32) == 't' && (p[1] | 32) == 'r' && (p[2] | 32) == 'u' && (p[3] | 32) == 'e') { *out = true; return 1; }
+    if (n == 5 && (p[0] | 32) == 'f' && (p[1] | 32) == 'a' && (p[2] | 32) == 'l' && (p[3] | 32) == 's' && (p[4] | 32) == 'e') { *out = false; return 1; }
+    if (n == 3 && (p[0] | 32) == 'y' && (p[1] | 32) == 'e' && (p[2] | 32) == 's') { *out = true; return 1; }
+    if (n == 2 && (p[0] | 32) == 'n' && (p[1] | 32) == 'o') { *out = false; return 1; }
+    return 0;
+}
+
+CHANT_UNUSED static int chant_to_flag(const char * restrict s, bool * restrict out) {
+    if (CHANT_UNLIKELY(!s)) return 0;
+    return chant_to_flag_len(s, strlen(s), out);
 }
 
 "#,
@@ -7394,7 +7686,7 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
             if pty.is_zst() {
                 continue;
             }
-            let c_ty = c_value_type(*pty, &self.enums);
+            let c_ty = c_value_type(*pty, &self.enums, &self.records, &self.tuples);
             let arg_c = if *pty == Type::Slice {
                 self.val_as_slice_expr(arg)
             } else {
@@ -7416,6 +7708,7 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
     }
 
     fn emit_block(&mut self, instrs: &[IrInstr], level: usize) {
+        let saved_defer_len = self.active_defers.len();
         let mut i = 0usize;
         while i < instrs.len() {
             if let Some(first_line) = try_const_show_line(&instrs[i]) {
@@ -7503,6 +7796,20 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
             self.emit_instr(&instrs[i], level);
             i += 1;
         }
+        let ends_with_term = matches!(
+            instrs.last(),
+            Some(
+                IrInstr::Return { .. }
+                    | IrInstr::Break(_)
+                    | IrInstr::Continue(_)
+                    | IrInstr::Exit { .. }
+                    | IrInstr::Stop { .. }
+            )
+        );
+        if !ends_with_term && self.active_defers.len() > saved_defer_len {
+            self.emit_defers_from(saved_defer_len, level, false);
+        }
+        self.active_defers.truncate(saved_defer_len);
     }
 
     fn emit_instr(&mut self, instr: &IrInstr, level: usize) {
@@ -7609,6 +7916,30 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
                             self.indent(level);
                             let _ = writeln!(self.out, "CHANT_UNUSED {r_ty} {c_name} = {val_c};");
                         }
+                        Type::Record(rid) => {
+                            let rname = self.records[*rid as usize].name.clone();
+                            let val_c = self.val_to_c(val);
+                            self.indent(level);
+                            let _ = writeln!(
+                                self.out,
+                                "CHANT_UNUSED chant_rec_{rname} {c_name} = {val_c};"
+                            );
+                        }
+                        Type::Tuple(tid) => {
+                            let tname = c_tuple_name(*tid, &self.tuples);
+                            let val_c = self.val_to_c(val);
+                            self.indent(level);
+                            let _ = writeln!(
+                                self.out,
+                                "CHANT_UNUSED {tname} {c_name} = {val_c};"
+                            );
+                        }
+                        Type::Option(inner) => {
+                            let o_ty = c_option_typedef_name(*inner);
+                            let val_c = self.val_to_c(val);
+                            self.indent(level);
+                            let _ = writeln!(self.out, "CHANT_UNUSED {o_ty} {c_name} = {val_c};");
+                        }
                         Type::Unit => {}
                     }
                 }
@@ -7616,15 +7947,20 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
 
             IrInstr::AssignVar { name, ty, op, val } => {
                 let c_name = self.lookup_c_var(name);
+                let lhs = if self.mut_param_vars.contains(name) {
+                    format!("(*{c_name})")
+                } else {
+                    c_name
+                };
                 match op {
                     AssignOp::Inc => {
                         self.indent(level);
-                        let _ = writeln!(self.out, "{c_name} += 1.0;");
+                        let _ = writeln!(self.out, "{lhs} += 1.0;");
                     }
                     AssignOp::AddAssign => {
                         let val_c = self.val_to_c(val.as_ref().expect("AddAssign value"));
                         self.indent(level);
-                        let _ = writeln!(self.out, "{c_name} += {val_c};");
+                        let _ = writeln!(self.out, "{lhs} += {val_c};");
                     }
                     AssignOp::Set => {
                         let v_ref = val.as_ref().expect("Set value");
@@ -7634,7 +7970,38 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
                             self.val_to_c(v_ref)
                         };
                         self.indent(level);
-                        let _ = writeln!(self.out, "{c_name} = {val_c};");
+                        let _ = writeln!(self.out, "{lhs} = {val_c};");
+                    }
+                }
+            }
+
+            IrInstr::FieldAssign {
+                target,
+                field,
+                op,
+                val,
+                ..
+            } => {
+                let c_target = self.lookup_c_var(target);
+                let accessor = if self.mut_param_vars.contains(target) {
+                    format!("{c_target}->{field}")
+                } else {
+                    format!("{c_target}.{field}")
+                };
+                match op {
+                    AssignOp::Inc => {
+                        self.indent(level);
+                        let _ = writeln!(self.out, "{accessor} += 1.0;");
+                    }
+                    AssignOp::AddAssign => {
+                        let val_c = self.val_to_c(val.as_ref().expect("AddAssign value"));
+                        self.indent(level);
+                        let _ = writeln!(self.out, "{accessor} += {val_c};");
+                    }
+                    AssignOp::Set => {
+                        let val_c = self.val_to_c(val.as_ref().expect("Set value"));
+                        self.indent(level);
+                        let _ = writeln!(self.out, "{accessor} = {val_c};");
                     }
                 }
             }
@@ -7687,6 +8054,59 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
                     let _ = writeln!(
                         self.out,
                         "int {ok_var} = chant_to_number({src_c}, &{c_target});"
+                    );
+                }
+                self.emit_guard(&ok_var, guard, level);
+            }
+
+            IrInstr::ToText {
+                source,
+                src_ty,
+                target,
+                ..
+            } => {
+                let c_target = self.ensure_target_var(target, Type::Text, 0, level);
+                self.indent(level);
+                match src_ty {
+                    Type::Number => {
+                        let src_c = self.val_to_c(source);
+                        let _ = writeln!(self.out, "{c_target} = chant_fmt_num({src_c});");
+                    }
+                    Type::Flag => {
+                        let src_c = self.val_to_c(source);
+                        let _ = writeln!(self.out, "{c_target} = ({src_c} ? \"true\" : \"false\");");
+                    }
+                    Type::Slice => {
+                        let s_expr = self.val_as_slice_expr(source);
+                        let _ = writeln!(self.out, "{c_target} = chant_slice_to_cstr({s_expr});");
+                    }
+                    _ => {
+                        let src_c = self.val_to_c(source);
+                        let _ = writeln!(self.out, "{c_target} = {src_c};");
+                    }
+                }
+            }
+
+            IrInstr::ToFlag {
+                source,
+                target,
+                guard,
+                ..
+            } => {
+                let c_target = self.ensure_target_var(target, Type::Flag, 0, level);
+                let ok_var = self.next_tmp("ok");
+                self.indent(level);
+                if self.is_slice_or_len_val(source) {
+                    let s_expr = self.val_as_slice_expr(source);
+                    let _ = writeln!(
+                        self.out,
+                        "int {ok_var} = chant_to_flag_len(({s_expr}).ptr, ({s_expr}).len, &{c_target});"
+                    );
+                } else {
+                    let src_c = self.val_to_c(source);
+                    let _ = writeln!(
+                        self.out,
+                        "int {ok_var} = chant_to_flag({src_c}, &{c_target});"
                     );
                 }
                 self.emit_guard(&ok_var, guard, level);
@@ -7855,6 +8275,20 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
                             "printf(\"%s\\n\", ({val_c}).is_ok ? \"Ok(...)\" : \"Err(...)\");"
                         );
                     }
+                    Type::Option(_) => {
+                        let val_c = self.val_to_c(val);
+                        let _ = writeln!(
+                            self.out,
+                            "printf(\"%s\\n\", ({val_c}).is_some ? \"Some(...)\" : \"None\");"
+                        );
+                    }
+                    Type::Record(rid) => {
+                        let rname = &self.records[*rid as usize].name;
+                        let _ = writeln!(self.out, "printf(\"{rname}(...)\\n\");");
+                    }
+                    Type::Tuple(_) => {
+                        let _ = writeln!(self.out, "printf(\"(...)\\n\");");
+                    }
                 }
             }
 
@@ -7935,6 +8369,7 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
                     brk_stream_len: self.active_stream_cleanups.len(),
                     cont_stream_len: self.active_stream_cleanups.len(),
                     loop_marks_len: self.active_loop_marks.len(),
+                    defer_len: self.active_defers.len(),
                 });
                 self.push_scope();
                 let item_c = self.declare_c_var(item, item_ty.to_type());
@@ -8167,6 +8602,7 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
                     brk_stream_len,
                     cont_stream_len: self.active_stream_cleanups.len(),
                     loop_marks_len: self.active_loop_marks.len(),
+                    defer_len: self.active_defers.len(),
                 });
                 self.emit_block(body, level + 2);
                 if let Some(ref cl) = cont_lbl {
@@ -8276,6 +8712,7 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
                     brk_stream_len,
                     cont_stream_len: self.active_stream_cleanups.len(),
                     loop_marks_len: self.active_loop_marks.len(),
+                    defer_len: self.active_defers.len(),
                 });
                 self.emit_block(body, level + 1);
                 if let Some(ref cl) = cont_lbl {
@@ -8363,6 +8800,7 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
                     brk_stream_len: self.active_stream_cleanups.len(),
                     cont_stream_len: self.active_stream_cleanups.len(),
                     loop_marks_len: self.active_loop_marks.len(),
+                    defer_len: self.active_defers.len(),
                 });
                 self.emit_block(body, level + 1);
                 if let Some(ref cl) = cont_lbl {
@@ -8436,6 +8874,9 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
                 if let Some(lbl) = label {
                     self.emit_labeled_jump(lbl, true, level);
                 } else {
+                    if let Some(t) = self.active_loop_targets.last().cloned() {
+                        self.emit_defers_from(t.defer_len, level, false);
+                    }
                     self.emit_loop_break(level);
                 }
             }
@@ -8444,6 +8885,9 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
                 if let Some(lbl) = label {
                     self.emit_labeled_jump(lbl, false, level);
                 } else {
+                    if let Some(t) = self.active_loop_targets.last().cloned() {
+                        self.emit_defers_from(t.defer_len, level, false);
+                    }
                     self.indent(level);
                     self.out.push_str("continue;\n");
                 }
@@ -8547,6 +8991,10 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
                     || !self.active_loop_marks.is_empty()
                     || !self.active_defers.is_empty();
                 if !needs_cleanup {
+                    if self.in_task_fn {
+                        self.indent(level);
+                        self.out.push_str("chant_recursion_exit();\n");
+                    }
                     self.indent(level);
                     if let Some(v) = val {
                         if *ty == Some(Type::Text) {
@@ -8564,7 +9012,7 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
                     }
                 } else if let Some(v) = val {
                     let ret_var = self.next_tmp("ret");
-                    let c_ty = c_value_type(ty.unwrap_or(Type::Text), &self.enums);
+                    let c_ty = c_value_type(ty.unwrap_or(Type::Text), &self.enums, &self.records, &self.tuples);
                     self.indent(level);
                     if *ty == Some(Type::Text) {
                         let perm_c = self.val_to_perm_c(v);
@@ -8596,6 +9044,10 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
                         self.indent(level);
                         let _ = writeln!(self.out, "chant_arena_reset({m});");
                     }
+                    if self.in_task_fn {
+                        self.indent(level);
+                        self.out.push_str("chant_recursion_exit();\n");
+                    }
                     self.indent(level);
                     let _ = writeln!(self.out, "return {ret_var};");
                 } else {
@@ -8605,6 +9057,10 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
                     for m in marks.iter().rev() {
                         self.indent(level);
                         let _ = writeln!(self.out, "chant_arena_reset({m});");
+                    }
+                    if self.in_task_fn {
+                        self.indent(level);
+                        self.out.push_str("chant_recursion_exit();\n");
                     }
                     self.indent(level);
                     self.out.push_str("return;\n");
@@ -9261,6 +9717,7 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
                     brk_stream_len: self.active_stream_cleanups.len(),
                     cont_stream_len: self.active_stream_cleanups.len(),
                     loop_marks_len: self.active_loop_marks.len(),
+                    defer_len: self.active_defers.len(),
                 });
                 self.push_scope();
                 let item_c = self.declare_c_var(item, Type::Slice);
@@ -9346,6 +9803,7 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
                     brk_stream_len: self.active_stream_cleanups.len(),
                     cont_stream_len: self.active_stream_cleanups.len(),
                     loop_marks_len: self.active_loop_marks.len(),
+                    defer_len: self.active_defers.len(),
                 });
                 self.push_scope();
                 let item_c = self.declare_c_var(item, Type::Text);
@@ -9594,6 +10052,24 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
                     "CHANT_UNUSED chant_enum_{ename} {c_name} = CHANT_ENUM_{ename}_{first_var};"
                 );
             }
+            Type::Record(rid) => {
+                let rname = &self.records[rid as usize].name;
+                let _ = writeln!(
+                    self.out,
+                    "CHANT_UNUSED chant_rec_{rname} {c_name} = {{ 0 }};"
+                );
+            }
+            Type::Tuple(tid) => {
+                let tname = c_tuple_name(tid, &self.tuples);
+                let _ = writeln!(
+                    self.out,
+                    "CHANT_UNUSED {tname} {c_name} = {{ 0 }};"
+                );
+            }
+            Type::Option(inner) => {
+                let o_ty = c_option_typedef_name(inner);
+                let _ = writeln!(self.out, "CHANT_UNUSED {o_ty} {c_name} = {{ false, 0 }};");
+            }
             Type::Slice => {
                 let _ = writeln!(
                     self.out,
@@ -9724,7 +10200,7 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
             } else {
                 self.val_to_c(val)
             };
-            let c_ty = c_value_type(ty, &self.enums);
+            let c_ty = c_value_type(ty, &self.enums, &self.records, &self.tuples);
             self.indent(level);
             let _ = writeln!(self.out, "CHANT_UNUSED {c_ty} _t{dst} = {val_c};");
             self.indent(level);
@@ -9745,7 +10221,7 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
             } else {
                 self.val_to_c(val)
             };
-            let c_ty = c_value_type(ty, &self.enums);
+            let c_ty = c_value_type(ty, &self.enums, &self.records, &self.tuples);
             self.indent(level);
             let _ = writeln!(self.out, "CHANT_UNUSED {c_ty} _t{dst} = {val_c};");
             self.indent(level);
@@ -9764,7 +10240,7 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
             } else {
                 self.val_to_c(val)
             };
-            let c_ty = c_value_type(ty, &self.enums);
+            let c_ty = c_value_type(ty, &self.enums, &self.records, &self.tuples);
             self.indent(level);
             let _ = writeln!(self.out, "CHANT_UNUSED {c_ty} _t{dst} = {val_c};");
             self.indent(level);
@@ -9777,7 +10253,7 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
             } else {
                 self.val_to_c(val)
             };
-            let c_ty = c_value_type(ty, &self.enums);
+            let c_ty = c_value_type(ty, &self.enums, &self.records, &self.tuples);
             self.indent(level);
             let _ = writeln!(self.out, "CHANT_UNUSED {c_ty} _t{dst} = {val_c};");
             self.indent(level);
@@ -9798,6 +10274,9 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
             Type::MapText => Cow::Borrowed("ChantTextMap "),
             Type::MapNumber => Cow::Borrowed("ChantNumMap "),
             Type::Enum(eid) => Cow::Owned(format!("chant_enum_{} ", self.enums[eid as usize].name)),
+            Type::Record(rid) => Cow::Owned(format!("chant_rec_{} ", self.records[rid as usize].name)),
+            Type::Tuple(tid) => Cow::Owned(format!("{} ", c_tuple_name(tid, &self.tuples))),
+            Type::Option(inner) => Cow::Owned(format!("{} ", c_option_typedef_name(inner))),
             Type::Slice => {
                 self.slice_temps.insert(dst);
                 Cow::Borrowed("ChantSlice ")
@@ -9846,10 +10325,64 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
             IrOp::ResultIsOk(v) => format!("(({}).is_ok)", self.val_to_c(v)),
             IrOp::ResultUnwrap(v) => format!("(({}).data.ok)", self.val_to_c(v)),
             IrOp::ResultUnwrapErr(v) => format!("(({}).data.err)", self.val_to_c(v)),
+            IrOp::OptionSome { val, opt_ty } => {
+                let Type::Option(inner) = *opt_ty else {
+                    unreachable!("OptionSome expects Type::Option");
+                };
+                let o_ty = c_option_typedef_name(inner);
+                let v_c = self.val_to_c(val);
+                format!("(({o_ty}){{ .is_some = true, .val = {v_c} }})")
+            }
+            IrOp::OptionNone { opt_ty } => {
+                let Type::Option(inner) = *opt_ty else {
+                    unreachable!("OptionNone expects Type::Option");
+                };
+                let o_ty = c_option_typedef_name(inner);
+                format!("(({o_ty}){{ .is_some = false }})")
+            }
+            IrOp::OptionIsSome(v) => format!("(({}).is_some)", self.val_to_c(v)),
+            IrOp::OptionUnwrap(v) => format!("(({}).val)", self.val_to_c(v)),
             IrOp::EnumDebug { val, enum_id } => {
                 let ename = &self.enums[*enum_id as usize].name;
                 let v_c = self.val_to_c(val);
                 format!("chant_enum_names_{ename}[{v_c}]")
+            }
+            IrOp::RecordInit { rec_id, fields } => {
+                let rname = &self.records[*rec_id as usize].name;
+                if fields.is_empty() {
+                    format!("((chant_rec_{rname}){{ 0 }})")
+                } else {
+                    let inits: Vec<String> = fields
+                        .iter()
+                        .map(|(k, v)| format!(".{k} = {}", self.val_to_c(v)))
+                        .collect();
+                    format!("((chant_rec_{rname}){{ {} }})", inits.join(", "))
+                }
+            }
+            IrOp::FieldAccess { target, field, .. } => {
+                if let IrValue::Var(vname) = target {
+                    if self.mut_param_vars.contains(vname) {
+                        return format!("({}->{field})", self.lookup_c_var(vname));
+                    }
+                }
+                format!("(({}).{field})", self.val_to_c(target))
+            }
+            IrOp::TupleInit { tup_id, elems } => {
+                let tname = c_tuple_name(*tup_id, &self.tuples);
+                let inits: Vec<String> = elems
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| format!(".f{i} = {}", self.val_to_c(v)))
+                    .collect();
+                format!("(({tname}){{ {} }})", inits.join(", "))
+            }
+            IrOp::TupleIndex { target, index, .. } => {
+                if let IrValue::Var(vname) = target {
+                    if self.mut_param_vars.contains(vname) {
+                        return format!("({}->f{index})", self.lookup_c_var(vname));
+                    }
+                }
+                format!("(({}).f{index})", self.val_to_c(target))
             }
             IrOp::Value(v) => self.val_to_c(v),
             IrOp::Unary { op: u_op, val } => {
@@ -10442,7 +10975,10 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
                                     Type::Result { .. } => {
                                         args.push(format!("(({val_c}).is_ok ? \"Ok(...)\" : \"Err(...)\")"));
                                     }
-                                    Type::Text | Type::Number | Type::Slice | Type::Unit => unreachable!(),
+                                    Type::Option(_) => {
+                                        args.push(format!("(({val_c}).is_some ? \"Some(...)\" : \"None\")"));
+                                    }
+                                    Type::Text | Type::Number | Type::Slice | Type::Unit | Type::Record(_) | Type::Tuple(_) => unreachable!(),
                                 }
                             }
                         }
@@ -10543,15 +11079,30 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
                 }
             }
             IrGuard::Break => {
-                self.indent(level);
-                if let Some((Some(lbl), entry_sw)) = self.active_loop_breaks.last() {
-                    if self.switch_depth > *entry_sw {
-                        let _ = writeln!(self.out, "if (CHANT_UNLIKELY(!{ok_var})) {{ goto {lbl}; }}");
+                let defer_from = self
+                    .active_loop_targets
+                    .last()
+                    .map(|t| t.defer_len)
+                    .unwrap_or(self.active_defers.len());
+                let has_loop_defers = defer_from < self.active_defers.len();
+                if has_loop_defers {
+                    self.indent(level);
+                    let _ = writeln!(self.out, "if (CHANT_UNLIKELY(!{ok_var})) {{");
+                    self.emit_defers_from(defer_from, level + 1, false);
+                    self.emit_loop_break(level + 1);
+                    self.indent(level);
+                    self.out.push_str("}\n");
+                } else {
+                    self.indent(level);
+                    if let Some((Some(lbl), entry_sw)) = self.active_loop_breaks.last() {
+                        if self.switch_depth > *entry_sw {
+                            let _ = writeln!(self.out, "if (CHANT_UNLIKELY(!{ok_var})) {{ goto {lbl}; }}");
+                        } else {
+                            let _ = writeln!(self.out, "if (CHANT_UNLIKELY(!{ok_var})) {{ break; }}");
+                        }
                     } else {
                         let _ = writeln!(self.out, "if (CHANT_UNLIKELY(!{ok_var})) {{ break; }}");
                     }
-                } else {
-                    let _ = writeln!(self.out, "if (CHANT_UNLIKELY(!{ok_var})) {{ break; }}");
                 }
             }
             IrGuard::Skip => {
@@ -10574,6 +11125,20 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
         self.emit_defers_mode(level, false);
     }
 
+    fn emit_defers_from(&mut self, from_idx: usize, level: usize, include_err: bool) {
+        if from_idx >= self.active_defers.len() {
+            return;
+        }
+        let slice: Vec<(bool, Vec<IrInstr>)> = self.active_defers[from_idx..].to_vec();
+        let saved = std::mem::take(&mut self.active_defers);
+        for (is_err, body) in slice.iter().rev() {
+            if !*is_err || include_err {
+                self.emit_block(body, level);
+            }
+        }
+        self.active_defers = saved;
+    }
+
     fn emit_defers_mode(&mut self, level: usize, include_err: bool) {
         if self.active_defers.is_empty() {
             return;
@@ -10593,7 +11158,9 @@ CHANT_UNUSED static inline void chant_num_map_remove(ChantNumMap m, const char *
             .iter()
             .rev()
             .find(|t| t.user_label.as_deref() == Some(label))
+            .cloned()
         {
+            self.emit_defers_from(t.defer_len, level, false);
             let stream_from = if is_break { t.brk_stream_len } else { t.cont_stream_len };
             let marks_from = t.loop_marks_len;
             let c_lbl = if is_break { t.brk_c.clone() } else { t.cont_c.clone() };
@@ -10898,6 +11465,7 @@ fn block_has_break_in_match(instrs: &[IrInstr]) -> bool {
                 | IrInstr::Repeat { .. } => {}
                 IrInstr::Ask { guard, .. }
                 | IrInstr::ToNumber { guard, .. }
+                | IrInstr::ToFlag { guard, .. }
                 | IrInstr::Read { guard, .. }
                 | IrInstr::Write { guard, .. }
                 | IrInstr::Capture { guard, .. }
@@ -10926,15 +11494,26 @@ fn block_has_break_in_match(instrs: &[IrInstr]) -> bool {
     walk_block(instrs, false)
 }
 
-fn c_scalar_type(s: chant_core::ast::ScalarType, enums: &[EnumDef]) -> String {
+fn c_scalar_type(
+    s: chant_core::ast::ScalarType,
+    enums: &[EnumDef],
+    records: &[chant_core::ast::RecordDef],
+    tuples: &[Vec<Type>],
+) -> String {
     match s {
         chant_core::ast::ScalarType::Text => "const char *".to_string(),
         chant_core::ast::ScalarType::Number => "double".to_string(),
         chant_core::ast::ScalarType::Flag => "bool".to_string(),
         chant_core::ast::ScalarType::Slice => "ChantSlice".to_string(),
         chant_core::ast::ScalarType::Enum(eid) => format!("chant_enum_{}", enums[eid as usize].name),
+        chant_core::ast::ScalarType::Record(rid) => format!("chant_rec_{}", records[rid as usize].name),
+        chant_core::ast::ScalarType::Tuple(tid) => c_tuple_name(tid, tuples),
         chant_core::ast::ScalarType::Unit => "uint8_t".to_string(),
     }
+}
+
+fn c_option_typedef_name(inner: chant_core::ast::ScalarType) -> String {
+    format!("chant_opt_{}", c_scalar_tag(inner))
 }
 
 fn c_scalar_tag(s: chant_core::ast::ScalarType) -> String {
@@ -10944,6 +11523,8 @@ fn c_scalar_tag(s: chant_core::ast::ScalarType) -> String {
         chant_core::ast::ScalarType::Flag => "f".to_string(),
         chant_core::ast::ScalarType::Slice => "s".to_string(),
         chant_core::ast::ScalarType::Enum(id) => format!("e{id}"),
+        chant_core::ast::ScalarType::Record(id) => format!("r{id}"),
+        chant_core::ast::ScalarType::Tuple(id) => format!("tup{id}"),
         chant_core::ast::ScalarType::Unit => "u".to_string(),
     }
 }
@@ -10956,7 +11537,40 @@ fn c_result_typedef_name(
     format!("chant_res_{}_{}", c_scalar_tag(ok), c_scalar_tag(err))
 }
 
-fn c_value_type(ty: Type, enums: &[EnumDef]) -> Cow<'static, str> {
+fn c_tuple_name(tup_id: u16, tuples: &[Vec<Type>]) -> String {
+    let Some(elems) = tuples.get(tup_id as usize) else {
+        return format!("chs_tup_{tup_id}");
+    };
+    let mut parts = Vec::with_capacity(elems.len());
+    for &t in elems {
+        parts.push(match t {
+            Type::Text => "TEXT".to_string(),
+            Type::Number => "NUMBER".to_string(),
+            Type::Flag => "FLAG".to_string(),
+            Type::Slice => "SLICE".to_string(),
+            Type::Unit => "UNIT".to_string(),
+            Type::List(Some(ElemType::Text)) => "LIST_TEXT".to_string(),
+            Type::List(Some(ElemType::Number)) => "LIST_NUMBER".to_string(),
+            Type::List(Some(ElemType::Flag)) => "LIST_FLAG".to_string(),
+            Type::List(None) => "LIST".to_string(),
+            Type::MapText => "MAP_TEXT".to_string(),
+            Type::MapNumber => "MAP_NUMBER".to_string(),
+            Type::Enum(id) => format!("E{id}"),
+            Type::Record(id) => format!("R{id}"),
+            Type::Tuple(id) => format!("T{id}"),
+            Type::Option(inner) => format!("OPT_{}", c_scalar_tag(inner)),
+            Type::Result { ok, err } => format!("RES_{}_{}", c_scalar_tag(ok), c_scalar_tag(err)),
+        });
+    }
+    format!("chs_tup_{}", parts.join("_"))
+}
+
+fn c_value_type(
+    ty: Type,
+    enums: &[EnumDef],
+    records: &[chant_core::ast::RecordDef],
+    tuples: &[Vec<Type>],
+) -> Cow<'static, str> {
     match ty {
         Type::Text => Cow::Borrowed("const char *"),
         Type::Number => Cow::Borrowed("double"),
@@ -10965,6 +11579,9 @@ fn c_value_type(ty: Type, enums: &[EnumDef]) -> Cow<'static, str> {
         Type::MapText => Cow::Borrowed("ChantTextMap"),
         Type::MapNumber => Cow::Borrowed("ChantNumMap"),
         Type::Enum(eid) => Cow::Owned(format!("chant_enum_{}", enums[eid as usize].name)),
+        Type::Record(rid) => Cow::Owned(format!("chant_rec_{}", records[rid as usize].name)),
+        Type::Tuple(tid) => Cow::Owned(c_tuple_name(tid, tuples)),
+        Type::Option(inner) => Cow::Owned(c_option_typedef_name(inner)),
         Type::Slice => Cow::Borrowed("ChantSlice"),
         Type::Result { ok, err } => Cow::Owned(c_result_typedef_name(ok, err, enums)),
         Type::Unit => Cow::Borrowed("void"),
@@ -11059,7 +11676,23 @@ fn count_const_strs_op(op: &IrOp, counts: &mut HashMap<String, usize>) {
         | IrOp::ResultIsOk(v)
         | IrOp::ResultUnwrap(v)
         | IrOp::ResultUnwrapErr(v)
-        | IrOp::EnumDebug { val: v, .. } => count_const_strs_val(v, counts),
+        | IrOp::EnumDebug { val: v, .. }
+        | IrOp::FieldAccess { target: v, .. }
+        | IrOp::TupleIndex { target: v, .. }
+        | IrOp::OptionSome { val: v, .. }
+        | IrOp::OptionIsSome(v)
+        | IrOp::OptionUnwrap(v) => count_const_strs_val(v, counts),
+        IrOp::OptionNone { .. } => {}
+        IrOp::RecordInit { fields, .. } => {
+            for (_, v) in fields {
+                count_const_strs_val(v, counts);
+            }
+        }
+        IrOp::TupleInit { elems, .. } => {
+            for v in elems {
+                count_const_strs_val(v, counts);
+            }
+        }
         IrOp::Binary { lhs, rhs, .. }
         | IrOp::Split { text: lhs, sep: rhs }
         | IrOp::Join { list: lhs, sep: rhs } => {
@@ -11123,7 +11756,9 @@ fn count_const_strs_block(block: &[IrInstr], counts: &mut HashMap<String, usize>
             | IrInstr::ListAdd { val, .. }
             | IrInstr::ListRemove { val, .. } => count_const_strs_val(val, counts),
             IrInstr::AssignTemp { op, .. } => count_const_strs_op(op, counts),
-            IrInstr::AssignVar { val: Some(v), .. } | IrInstr::Return { val: Some(v), .. } => {
+            IrInstr::AssignVar { val: Some(v), .. }
+            | IrInstr::FieldAssign { val: Some(v), .. }
+            | IrInstr::Return { val: Some(v), .. } => {
                 count_const_strs_val(v, counts)
             }
             IrInstr::If {
@@ -11211,9 +11846,14 @@ fn c_task_attr_prefix(task: &IrTask) -> String {
     prefix
 }
 
-fn c_task_signature(task: &IrTask, enums: &[EnumDef]) -> String {
+fn c_task_signature(
+    task: &IrTask,
+    enums: &[EnumDef],
+    records: &[chant_core::ast::RecordDef],
+    tuples: &[Vec<Type>],
+) -> String {
     let ret = match task.return_ty {
-        Some(rt) => c_value_type(rt, enums),
+        Some(rt) => c_value_type(rt, enums, records, tuples),
         None => Cow::Borrowed("void"),
     };
     let text_param_count = task
@@ -11227,19 +11867,30 @@ fn c_task_signature(task: &IrTask, enums: &[EnumDef]) -> String {
         .filter(|(_, ty)| *ty == Type::Slice)
         .count();
     let can_restrict_text = task.is_pure && text_param_count == 1 && slice_param_count == 0;
-    let non_zst_params: Vec<_> = task.params.iter().filter(|(_, ty)| !ty.is_zst()).collect();
+    let non_zst_params: Vec<_> = task
+        .params
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, ty))| !ty.is_zst())
+        .collect();
     let params = if non_zst_params.is_empty() {
         "void".to_string()
     } else {
         non_zst_params
             .iter()
-            .map(|(n, ty)| {
-                if task.is_pure && *ty == Type::Slice {
+            .map(|&(idx, (n, ty))| {
+                let is_mut = task.mut_params.get(idx).copied().unwrap_or(false);
+                if is_mut {
+                    format!(
+                        "{} * CHANT_RESTRICT v_{n}",
+                        c_value_type(*ty, enums, records, tuples)
+                    )
+                } else if task.is_pure && *ty == Type::Slice {
                     format!("const ChantSlice v_{n}")
                 } else if can_restrict_text && *ty == Type::Text {
                     format!("const char * CHANT_RESTRICT v_{n}")
                 } else {
-                    format!("{} v_{n}", c_value_type(*ty, enums))
+                    format!("{} v_{n}", c_value_type(*ty, enums, records, tuples))
                 }
             })
             .collect::<Vec<_>>()
@@ -11363,7 +12014,15 @@ fn op_uses_temp(op: &IrOp, dst: u32) -> bool {
         | IrOp::ResultIsOk(val)
         | IrOp::ResultUnwrap(val)
         | IrOp::ResultUnwrapErr(val)
-        | IrOp::EnumDebug { val, .. } => val_is_temp(val, dst),
+        | IrOp::EnumDebug { val, .. }
+        | IrOp::FieldAccess { target: val, .. }
+        | IrOp::TupleIndex { target: val, .. }
+        | IrOp::OptionSome { val, .. }
+        | IrOp::OptionIsSome(val)
+        | IrOp::OptionUnwrap(val) => val_is_temp(val, dst),
+        IrOp::OptionNone { .. } => false,
+        IrOp::RecordInit { fields, .. } => fields.iter().any(|(_, v)| val_is_temp(v, dst)),
+        IrOp::TupleInit { elems, .. } => elems.iter().any(|v| val_is_temp(v, dst)),
     }
 }
 
@@ -11377,7 +12036,9 @@ fn instr_uses_temp_immediately(instr: &IrInstr, dst: u32) -> bool {
         | IrInstr::Sleep { duration: val, .. }
         | IrInstr::ListAdd { val, .. }
         | IrInstr::ListRemove { val, .. } => val_is_temp(val, dst),
-        IrInstr::AssignVar { val, .. } | IrInstr::Return { val, .. } => {
+        IrInstr::AssignVar { val, .. }
+        | IrInstr::FieldAssign { val, .. }
+        | IrInstr::Return { val, .. } => {
             val.as_ref().is_some_and(|v| val_is_temp(v, dst))
         }
         IrInstr::If { cond, .. }

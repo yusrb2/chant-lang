@@ -1943,4 +1943,507 @@ res: "a" |> read_all
         let errs = compile_frontend(bad_pure_stdin).expect_err("stdin in pure pipe must fail");
         assert!(errs.iter().any(|d| d.code == "E014"), "got: {errs:?}");
     }
+
+    #[test]
+    fn phase1_ergonomics_capture_get_scoping_and_empty_list_inference() {
+        let valid = r#"
+task get_text_rows(empty_flag: FLAG) -> LIST<TEXT>:
+    if [empty_flag]:
+        return []
+    return ["a", "b"]
+
+task get_num_rows(empty_flag: FLAG) -> LIST<NUMBER>:
+    if [empty_flag]:
+        return []
+    return [1, 2]
+
+task db_query_params(sql: TEXT, params: LIST<TEXT>) -> LIST<TEXT>:
+    if [sql] is empty:
+        return []
+    return [params]
+
+task doctor_like():
+    gcc_bin: capture exec ["echo", "gcc"] or ""
+    dparts: split "sqlite\x1fapp.db" by "\x1f"
+    driver: get [dparts][0] or "unknown"
+    missing: get [dparts][9] or "fallback"
+
+    mut ssl_bin: ""
+    capture exec ["echo", "openssl"] -> [ssl_bin] or:
+        ssl_bin = ""
+
+    rows: LIST<TEXT> = []
+    res: call db_query_params("SELECT 1", [])
+    t_empty: call get_text_rows(true)
+    n_empty: call get_num_rows(true)
+    show "[gcc_bin]|[driver]|[missing]|[ssl_bin]"
+    show "[rows.len]|[res.len]|[t_empty.len]|[n_empty.len]"
+
+do doctor_like
+"#;
+        let checked = compile_frontend(valid).expect("phase 1 valid program should compile");
+        let _ir = ir::lower_to_ir(&checked);
+
+        // 1. Accessing success-path-only binding inside `or:` emits clear E007
+        let bad_or_scope = r#"
+capture exec ["echo", "hi"] -> [found] or:
+    found = ""
+"#;
+        let errs = compile_frontend(bad_or_scope).expect_err("success-only binding in or: must fail");
+        assert!(
+            errs.iter().any(|d| d.code == "E007" && d.reason.contains("success path")),
+            "got: {errs:?}"
+        );
+
+        let bad_get_scope = r#"
+xs: ["a"]
+get [xs][0] -> [val] or:
+    show "[val]"
+"#;
+        let errs = compile_frontend(bad_get_scope).expect_err("get success-only binding in or: must fail");
+        assert!(
+            errs.iter().any(|d| d.code == "E007" && d.reason.contains("success path")),
+            "got: {errs:?}"
+        );
+
+        // 2. Genuine E001 when returning [] for non-list task
+        let bad_ret_empty = r#"
+task bad() -> TEXT:
+    return []
+"#;
+        let errs = compile_frontend(bad_ret_empty).expect_err("return [] for TEXT must fail E001");
+        assert!(errs.iter().any(|d| d.code == "E001"), "got: {errs:?}");
+    }
+
+    #[test]
+    fn phase1_namespaces_and_pub_visibility() {
+        let tmp = std::env::temp_dir().join(format!(
+            "chant_ns_unit_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let models = tmp.join("models");
+        std::fs::create_dir_all(&models).unwrap();
+
+        std::fs::write(
+            models.join("user.chs"),
+            r#"
+pub const MAX_ITEMS: 10
+
+pub enum Role:
+    ADMIN
+    GUEST
+
+task secret_helper(n: TEXT) -> TEXT:
+    return "u:[n]"
+
+pub task create(name: TEXT, r: Role) -> TEXT:
+    tag: call secret_helper([name])
+    match [r]:
+        Role.ADMIN -> return "admin:[tag]:[MAX_ITEMS]"
+        Role.GUEST -> return "guest:[tag]:[MAX_ITEMS]"
+"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            models.join("item.chs"),
+            r#"
+pub const MAX_ITEMS: 99
+
+pub enum Role:
+    ADMIN
+    GUEST
+
+task secret_helper(n: TEXT) -> TEXT:
+    return "i:[n]"
+
+pub task create(name: TEXT, r: Role) -> TEXT:
+    tag: call secret_helper([name])
+    match [r]:
+        Role.ADMIN -> return "item-admin:[tag]:[MAX_ITEMS]"
+        Role.GUEST -> return "item-guest:[tag]:[MAX_ITEMS]"
+"#,
+        )
+        .unwrap();
+
+        let entry_path = tmp.join("main.chs");
+        let entry_src = r#"
+import "./models/user.chs" as user
+import "./models/item.chs" as item
+
+r_u: user.Role.ADMIN
+r_i: item.Role.GUEST
+u_res: call user.create("alice", [r_u])
+i_res: call item.create("widget", [r_i])
+u_max: user.MAX_ITEMS
+i_max: item.MAX_ITEMS
+match [r_u]:
+    user.Role.ADMIN -> show "[u_res]|[i_res]|[u_max]|[i_max]"
+    user.Role.GUEST -> show "guest"
+"#;
+        std::fs::write(&entry_path, entry_src).unwrap();
+        let loaded = loader::load_sources(entry_src.to_string(), Some(&entry_path))
+            .expect("load_sources should succeed");
+        let checked = loader::compile_loaded(&loaded).expect("namespaced program should compile");
+        let ir = ir::lower_to_ir(&checked);
+        assert!(ir.tasks.iter().any(|t| t.name == "mod_user__create"));
+        assert!(ir.tasks.iter().any(|t| t.name == "mod_item__create"));
+
+        // Private symbol access via namespace triggers E011
+        let priv_src = r#"
+import "./models/user.chs" as user
+x: call user.secret_helper("bob")
+"#;
+        let loaded_priv = loader::load_sources(priv_src.to_string(), Some(&entry_path)).unwrap();
+        let errs = loader::compile_loaded(&loaded_priv).expect_err("private task access must fail");
+        assert!(errs.iter().any(|d| d.diag.code == "E011"), "got: {errs:?}");
+
+        // Unknown alias triggers E007
+        let unk_alias = r#"
+import "./models/user.chs" as user
+x: call missing_mod.create("bob", user.Role.ADMIN)
+"#;
+        let loaded_unk = loader::load_sources(unk_alias.to_string(), Some(&entry_path)).unwrap();
+        let errs = loader::compile_loaded(&loaded_unk).expect_err("unknown alias must fail");
+        assert!(errs.iter().any(|d| d.diag.code == "E007"), "got: {errs:?}");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn phase1_primitives_conversions_and_assertions() {
+        let valid = r#"
+n: 42
+b: true
+to text [n] -> [ns]
+to text [b] -> [bs]
+raw_flag: "yes"
+to flag [raw_flag] -> [parsed_flag] or false
+raw_num: "17"
+to number [raw_num] -> [parsed_num] or 0
+
+d: 0
+if [d] != 0 and 10 / [d] > 1:
+    show "safe"
+
+calc 2 + 3 * 4 % 5 -> [prec]
+show "[ns]|[bs]|[parsed_flag]|[parsed_num]|[prec]"
+
+test "conversions and math":
+    assert_eq 2 + 3 * 4 % 5, 4
+    assert_eq([ns], "42")
+    assert_eq [bs], "true"
+    assert_eq [parsed_flag], true
+"#;
+        let checked = compile_frontend(valid).expect("phase 1 primitives should compile");
+        let ir = ir::lower_to_ir(&checked);
+        assert_eq!(ir.tests.len(), 1);
+
+        // Negative 1: `to text` with `or` guard is rejected
+        let bad_to_text = "n: 10\nto text [n] -> [s] or \"fallback\"\n";
+        let errs = compile_frontend(bad_to_text).expect_err("to text with or guard must fail");
+        assert!(errs.iter().any(|d| d.code == "P014"), "got: {errs:?}");
+
+        // Negative 2: `to flag` on NUMBER is rejected with E001
+        let bad_to_flag = "n: 1\nto flag [n] -> [f] or false\n";
+        let errs = compile_frontend(bad_to_flag).expect_err("to flag on NUMBER must fail");
+        assert!(errs.iter().any(|d| d.code == "E001"), "got: {errs:?}");
+
+        // Negative 3: `to flag` with mismatched fallback type
+        let bad_to_flag_guard = "raw: \"true\"\nto flag [raw] -> [f] or 123\n";
+        let errs = compile_frontend(bad_to_flag_guard).expect_err("mismatched or guard must fail");
+        assert!(errs.iter().any(|d| d.code == "E001"), "got: {errs:?}");
+    }
+
+    #[test]
+    fn phase3_records_and_mut_params() {
+        let valid = r#"
+pub record DbPair:
+    driver: TEXT
+    target: TEXT
+
+pub record ItemData:
+    id: NUMBER
+    sku: TEXT
+    stock: NUMBER
+
+task restock(mut item: ItemData, delta: NUMBER):
+    item.stock += [delta]
+
+task describe(p: DbPair) -> TEXT:
+    return "[p.driver]->[p.target]"
+
+pair: DbPair(driver: "sqlite", target: "app.db")
+mut item: ItemData(id: 1, sku: "SKU-01", stock: 10)
+item.stock = 12
+call restock(mut [item], 5)
+desc: call describe([pair])
+show "[desc]|[item.sku]|[item.stock]"
+"#;
+        let checked = compile_frontend(valid).expect("phase 3 records should compile");
+        let ir = ir::lower_to_ir(&checked);
+        assert_eq!(ir.records.len(), 2);
+
+        // Negative 1: mutating immutable record field triggers E002
+        let bad_immut = r#"
+record Box:
+    val: NUMBER
+b: Box(val: 1)
+b.val = 2
+"#;
+        let errs = compile_frontend(bad_immut).expect_err("immutable field assign must fail");
+        assert!(errs.iter().any(|d| d.code == "E002"), "got: {errs:?}");
+
+        // Negative 2: missing `mut` at call site triggers E001
+        let bad_missing_mut = r#"
+record Box:
+    val: NUMBER
+task inc(mut b: Box):
+    b.val += 1
+mut b: Box(val: 1)
+call inc([b])
+"#;
+        let errs = compile_frontend(bad_missing_mut).expect_err("missing mut at call site must fail");
+        assert!(errs.iter().any(|d| d.code == "E001"), "got: {errs:?}");
+
+        // Negative 3: passing immutable variable as `mut` triggers E002
+        let bad_immut_ref = r#"
+record Box:
+    val: NUMBER
+task inc(mut b: Box):
+    b.val += 1
+b: Box(val: 1)
+call inc(mut [b])
+"#;
+        let errs = compile_frontend(bad_immut_ref).expect_err("immutable mut ref must fail");
+        assert!(errs.iter().any(|d| d.code == "E002"), "got: {errs:?}");
+
+        // Negative 4: missing record field triggers E001
+        let bad_missing_field = r#"
+record Box:
+    a: NUMBER
+    b: NUMBER
+x: Box(a: 1)
+"#;
+        let errs = compile_frontend(bad_missing_field).expect_err("missing field must fail");
+        assert!(errs.iter().any(|d| d.code == "E001"), "got: {errs:?}");
+    }
+
+    #[test]
+    fn phase4_tuples_and_destructuring() {
+        let valid = r#"
+task read_db_pair() -> (TEXT, TEXT):
+    return ("sqlite", "app.db")
+
+task parse_line(raw: TEXT) -> (FLAG, NUMBER):
+    return (true, 42)
+
+pair: call read_db_pair()
+(driver, target): call read_db_pair()
+(ok, _): call parse_line("x")
+show "[pair.0]|[pair.1]|[driver]|[target]|[ok]"
+"#;
+        let checked = compile_frontend(valid).expect("phase 4 tuples should compile");
+        let ir = ir::lower_to_ir(&checked);
+        assert_eq!(ir.tuples.len(), 2);
+
+        // Negative 1: arity mismatch in destructuring
+        let bad_arity = r#"
+task pair() -> (TEXT, NUMBER):
+    return ("a", 1)
+(a, b, c): call pair()
+"#;
+        let errs = compile_frontend(bad_arity).expect_err("arity mismatch must fail");
+        assert!(errs.iter().any(|d| d.code == "E001"), "got: {errs:?}");
+
+        // Negative 2: out-of-bounds tuple index
+        let bad_idx = r#"
+p: ("a", 1)
+x: [p.2]
+"#;
+        let errs = compile_frontend(bad_idx).expect_err("tuple index out of bounds must fail");
+        assert!(errs.iter().any(|d| d.code == "E001"), "got: {errs:?}");
+
+        // Negative 3: destructuring non-tuple
+        let bad_nontup = "(a, b): 123\n";
+        let errs = compile_frontend(bad_nontup).expect_err("non-tuple destructuring must fail");
+        assert!(errs.iter().any(|d| d.code == "E001"), "got: {errs:?}");
+    }
+
+    #[test]
+    fn phase5_default_parameters() {
+        let valid = r#"
+pub task render_page(
+    status: NUMBER,
+    view: TEXT,
+    title: TEXT,
+    content: TEXT,
+    escape: FLAG = true,
+    cache_policy: TEXT = "no-store"
+) -> TEXT:
+    return "[status]|[view]|[title]|[content]|[escape]|[cache_policy]"
+
+a: call render_page(200, "home", "Home", "hi")
+b: call render_page(200, "home", "Home", "hi", false)
+c: call render_page(
+    status: 201,
+    view: "api",
+    title: "API",
+    content: "ok",
+    cache_policy: "public"
+)
+show "[a]\n[b]\n[c]"
+"#;
+        let checked = compile_frontend(valid).expect("phase 5 default params should compile");
+        let ir = ir::lower_to_ir(&checked);
+        assert_eq!(ir.tasks.len(), 1);
+
+        // Negative 1: non-default parameter after defaulted parameter
+        let bad_order = r#"
+task f(a: NUMBER = 1, b: TEXT) -> TEXT:
+    return [b]
+"#;
+        let errs = compile_frontend(bad_order).expect_err("non-default after default must fail");
+        assert!(errs.iter().any(|d| d.code == "E001"), "got: {errs:?}");
+
+        // Negative 2: default expression type mismatch
+        let bad_type = r#"
+task f(a: NUMBER = "oops") -> NUMBER:
+    return [a]
+"#;
+        let errs = compile_frontend(bad_type).expect_err("default type mismatch must fail");
+        assert!(errs.iter().any(|d| d.code == "E001"), "got: {errs:?}");
+
+        // Negative 3: missing required argument even with defaults
+        let bad_missing = r#"
+task f(req: TEXT, opt: NUMBER = 5) -> TEXT:
+    return [req]
+x: call f()
+"#;
+        let errs = compile_frontend(bad_missing).expect_err("missing required arg must fail");
+        assert!(errs.iter().any(|d| d.code == "E001"), "got: {errs:?}");
+    }
+
+    #[test]
+    fn phase6_option_or_return_and_scoping() {
+        let valid = r#"
+task find_email(id: NUMBER) -> Option<TEXT>:
+    if [id] == 1:
+        return Some("alice@example.com")
+    return None
+
+task greet(id: NUMBER) -> TEXT:
+    email: call find_email([id]) or return "missing"
+    return "hi:[email]"
+
+e1: call find_email(1)
+e2: call find_email(2)
+u1: [e1].unwrap_or("anon")
+u2: [e2] or "anon"
+match [e1]:
+    Some(v) -> show "found:[v]"
+    None -> show "none"
+g1: call greet(1)
+g2: call greet(2)
+show "[u1]|[u2]|[g1]|[g2]"
+"#;
+        let checked = compile_frontend(valid).expect("phase 6 Option should compile");
+        let ir = ir::lower_to_ir(&checked);
+        assert_eq!(ir.tasks.len(), 2);
+
+        // Negative 1: non-exhaustive match on Option<T>
+        let bad_match = r#"
+task f() -> Option<TEXT>:
+    return None
+x: call f()
+match [x]:
+    Some(v) -> show "[v]"
+"#;
+        let errs = compile_frontend(bad_match).expect_err("non-exhaustive Option match must fail");
+        assert!(errs.iter().any(|d| d.code == "E013"), "got: {errs:?}");
+
+        // Negative 2: unwrap_or type mismatch
+        let bad_unwrap = r#"
+x: Some("a")
+y: [x].unwrap_or(123)
+"#;
+        let errs = compile_frontend(bad_unwrap).expect_err("unwrap_or type mismatch must fail");
+        assert!(errs.iter().any(|d| d.code == "E001"), "got: {errs:?}");
+
+        // Negative 3: or return wrong type
+        let bad_or_ret = r#"
+task f() -> NUMBER:
+    x: Some("a")
+    y: [x] or return "wrong"
+    return 1
+"#;
+        let errs = compile_frontend(bad_or_ret).expect_err("or return wrong type must fail");
+        assert!(errs.iter().any(|d| d.code == "E001"), "got: {errs:?}");
+    }
+
+    #[test]
+    fn phase7_while_range_slice_and_recursion() {
+        let valid = r#"
+task is_even(n: NUMBER) -> FLAG:
+    if [n] == 0:
+        return true
+    return call is_odd([n] - 1)
+
+task is_odd(n: NUMBER) -> FLAG:
+    if [n] == 0:
+        return false
+    return call is_even([n] - 1)
+
+mut i: 0
+outer: while [i] < 5:
+    i += 1
+    if [i] == 2:
+        continue outer
+    if [i] == 4:
+        break
+
+each page in 1..5:
+    show "[page]"
+
+each inc in 0..=4:
+    show "[inc]"
+
+word: "abcdef"
+each ch in word[1..4]:
+    show "[ch]"
+each ch2 in [word][1..4]:
+    show "[ch2]"
+
+ev: call is_even(6)
+od: call is_odd(6)
+show "[ev]|[od]"
+"#;
+        let checked = compile_frontend(valid).expect("phase 7 valid program should compile");
+        let ir = ir::lower_to_ir(&checked);
+        assert_eq!(ir.tasks.len(), 2);
+
+        // Negative 1: while with non-FLAG condition
+        let bad_while = "while 123:\n    show \"x\"\n";
+        let errs = compile_frontend(bad_while).expect_err("non-FLAG while should fail");
+        assert!(errs.iter().any(|d| d.code == "E001"), "got: {errs:?}");
+
+        // Negative 2: continue outside loop
+        let bad_cont = "continue\n";
+        let errs = compile_frontend(bad_cont).expect_err("continue outside loop should fail");
+        assert!(errs.iter().any(|d| d.code == "E009"), "got: {errs:?}");
+
+        // Negative 3: break outside loop
+        let bad_brk = "break\n";
+        let errs = compile_frontend(bad_brk).expect_err("break outside loop should fail");
+        assert!(errs.iter().any(|d| d.code == "E009"), "got: {errs:?}");
+
+        // Negative 4: invalid range bounds
+        let bad_range = "each i in \"a\"..=10:\n    show \"[i]\"\n";
+        let errs = compile_frontend(bad_range).expect_err("string range bound should fail");
+        assert!(errs.iter().any(|d| d.code == "E001"), "got: {errs:?}");
+    }
 }

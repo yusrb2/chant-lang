@@ -12,6 +12,8 @@ use crate::span::Span;
 #[derive(Debug, Clone, PartialEq)]
 pub struct IrProgram {
     pub enums: Vec<EnumDef>,
+    pub records: Vec<crate::ast::RecordDef>,
+    pub tuples: Vec<Vec<Type>>,
     pub tasks: Vec<IrTask>,
     pub tests: Vec<IrTest>,
     pub benches: Vec<IrBench>,
@@ -42,6 +44,7 @@ pub struct IrTask {
     pub attrs: TaskAttrs,
     pub is_pure: bool,
     pub params: Vec<(String, Type)>,
+    pub mut_params: Vec<bool>,
     pub return_ty: Option<Type>,
     pub body: Vec<IrInstr>,
 }
@@ -56,6 +59,7 @@ pub enum IrValue {
     EmbeddedAsset { id: u32, len: usize },
     Temp(u32),
     Var(String),
+    MutRef(String),
     Args,
 }
 
@@ -170,6 +174,33 @@ pub enum IrOp {
         val: IrValue,
         enum_id: u16,
     },
+    RecordInit {
+        rec_id: u16,
+        fields: Vec<(String, IrValue)>,
+    },
+    FieldAccess {
+        target: IrValue,
+        rec_id: u16,
+        field: String,
+    },
+    TupleInit {
+        tup_id: u16,
+        elems: Vec<IrValue>,
+    },
+    TupleIndex {
+        target: IrValue,
+        tup_id: u16,
+        index: usize,
+    },
+    OptionSome {
+        val: IrValue,
+        opt_ty: Type,
+    },
+    OptionNone {
+        opt_ty: Type,
+    },
+    OptionIsSome(IrValue),
+    OptionUnwrap(IrValue),
 }
 
 /// Lowered loop bound for `repeat forever:` or `repeat <N> times:`.
@@ -205,6 +236,13 @@ pub enum IrInstr {
     AssignVar {
         name: String,
         ty: Type,
+        op: AssignOp,
+        val: Option<IrValue>,
+    },
+    FieldAssign {
+        target: String,
+        rec_id: u16,
+        field: String,
         op: AssignOp,
         val: Option<IrValue>,
     },
@@ -275,6 +313,18 @@ pub enum IrInstr {
         guard: IrGuard,
     },
     ToNumber {
+        source: IrValue,
+        target: String,
+        target_is_decl: bool,
+        guard: IrGuard,
+    },
+    ToText {
+        source: IrValue,
+        src_ty: Type,
+        target: String,
+        target_is_decl: bool,
+    },
+    ToFlag {
         source: IrValue,
         target: String,
         target_is_decl: bool,
@@ -420,6 +470,7 @@ struct Lowerer<'a, 'src> {
     loop_depth: usize,
     active_type_params: Vec<(String, Type)>,
     current_task_ret_ty: Option<Type>,
+    current_file_idx: usize,
 }
 
 /// Stage 2 of the staged lowering pipeline:
@@ -433,6 +484,7 @@ pub fn lower_to_ir(checked: &CheckedProgram<'_>) -> IrProgram {
         loop_depth: 0,
         active_type_params: Vec::new(),
         current_task_ret_ty: None,
+        current_file_idx: 0,
     };
 
     let root = checked.program.root.clone();
@@ -451,8 +503,16 @@ pub fn lower_to_ir(checked: &CheckedProgram<'_>) -> IrProgram {
             if !generics.is_empty() {
                 continue;
             }
+            let fidx = checked.program.stmt_owner.get(&id.0).copied().unwrap_or(0);
+            lowerer.current_file_idx = fidx;
+            let canon_name = if let Some(prefix) = checked.program.module_mangle_prefixes.get(&fidx) {
+                format!("{prefix}{name}")
+            } else {
+                name.to_string()
+            };
             let mut visiting = std::collections::HashSet::new();
-            let is_pure = crate::checker::task_body_is_pure(&checked.program, name, &mut visiting);
+            let is_pure = !params.iter().any(|p| p.is_mut)
+                && crate::checker::task_body_is_pure(&checked.program, name, &mut visiting);
             let mut task_scope = Vec::with_capacity(params.len());
             let mut ir_params = Vec::with_capacity(params.len());
             for p in params {
@@ -470,11 +530,13 @@ pub fn lower_to_ir(checked: &CheckedProgram<'_>) -> IrProgram {
             lowerer.lower_block(body, &mut task_body);
             lowerer.scopes = saved_scopes;
             lowerer.current_task_ret_ty = None;
+            lowerer.current_file_idx = 0;
             tasks.push(IrTask {
-                name: (*name).to_string(),
+                name: canon_name,
                 attrs: *attrs,
                 is_pure,
                 params: ir_params,
+                mut_params: params.iter().map(|p| p.is_mut).collect(),
                 return_ty: return_ty.map(|rt| lowerer.resolve_type_spec(rt)),
                 body: task_body,
             });
@@ -505,8 +567,8 @@ pub fn lower_to_ir(checked: &CheckedProgram<'_>) -> IrProgram {
                 let mangled =
                     crate::checker::mangle_generic_name(name, concrete_types, &checked.enums);
                 let mut visiting = std::collections::HashSet::new();
-                let is_pure =
-                    crate::checker::task_body_is_pure(&checked.program, name, &mut visiting);
+                let is_pure = !params.iter().any(|p| p.is_mut)
+                    && crate::checker::task_body_is_pure(&checked.program, name, &mut visiting);
                 let mut task_scope = Vec::with_capacity(params.len());
                 let mut ir_params = Vec::with_capacity(params.len());
                 for p in params {
@@ -530,6 +592,7 @@ pub fn lower_to_ir(checked: &CheckedProgram<'_>) -> IrProgram {
                     attrs: *attrs,
                     is_pure,
                     params: ir_params,
+                    mut_params: params.iter().map(|p| p.is_mut).collect(),
                     return_ty: resolved_ret,
                     body: task_body,
                 });
@@ -577,6 +640,8 @@ pub fn lower_to_ir(checked: &CheckedProgram<'_>) -> IrProgram {
 
     IrProgram {
         enums: checked.enums.clone(),
+        records: checked.records.clone(),
+        tuples: checked.tuples.clone(),
         tasks,
         tests,
         benches,
@@ -591,17 +656,38 @@ impl<'a, 'src> Lowerer<'a, 'src> {
     fn resolve_type_spec(&self, spec: TypeSpec<'_>) -> Type {
         match spec {
             TypeSpec::Known(ty) => ty,
+            TypeSpec::Option(inner_spec) => {
+                let inner_ty = match inner_spec {
+                    crate::ast::ScalarTypeSpec::Known(t) => t,
+                    crate::ast::ScalarTypeSpec::Named(n) => {
+                        self.resolve_type_spec(TypeSpec::Named(n))
+                    }
+                    crate::ast::ScalarTypeSpec::Namespaced(ns, n) => {
+                        self.resolve_type_spec(TypeSpec::Namespaced(ns, n))
+                    }
+                };
+                Type::Option(
+                    crate::ast::ScalarType::from_type(inner_ty)
+                        .unwrap_or(crate::ast::ScalarType::Unit),
+                )
+            }
             TypeSpec::Result(ok_spec, err_spec) => {
                 let ok_ty = match ok_spec {
                     crate::ast::ScalarTypeSpec::Known(t) => t,
                     crate::ast::ScalarTypeSpec::Named(n) => {
                         self.resolve_type_spec(TypeSpec::Named(n))
                     }
+                    crate::ast::ScalarTypeSpec::Namespaced(ns, n) => {
+                        self.resolve_type_spec(TypeSpec::Namespaced(ns, n))
+                    }
                 };
                 let err_ty = match err_spec {
                     crate::ast::ScalarTypeSpec::Known(t) => t,
                     crate::ast::ScalarTypeSpec::Named(n) => {
                         self.resolve_type_spec(TypeSpec::Named(n))
+                    }
+                    crate::ast::ScalarTypeSpec::Namespaced(ns, n) => {
+                        self.resolve_type_spec(TypeSpec::Namespaced(ns, n))
                     }
                 };
                 Type::Result {
@@ -610,6 +696,46 @@ impl<'a, 'src> Lowerer<'a, 'src> {
                     err: crate::ast::ScalarType::from_type(err_ty)
                         .unwrap_or(crate::ast::ScalarType::Text),
                 }
+            }
+            TypeSpec::Tuple(spec_id) => {
+                if let Some(specs) = self.checked.program.tuple_type_specs.get(spec_id as usize) {
+                    let tys: Vec<Type> = specs.iter().map(|&s| self.resolve_type_spec(s)).collect();
+                    if let Some(pos) = self.checked.tuples.iter().position(|t| *t == tys) {
+                        return Type::Tuple(pos as u16);
+                    }
+                }
+                Type::Text
+            }
+            TypeSpec::Namespaced(ns, name) => {
+                let target_prefix = self
+                    .checked
+                    .program
+                    .namespaces
+                    .get(&(self.current_file_idx, ns.to_string()))
+                    .and_then(|(fi, _)| self.checked.program.module_mangle_prefixes.get(fi));
+                if let Some(prefix) = target_prefix {
+                    let cand = format!("{prefix}{name}");
+                    if let Some(idx) = self.checked.enums.iter().position(|e| e.name == cand) {
+                        return Type::Enum(idx as u16);
+                    }
+                    if let Some(idx) = self.checked.records.iter().position(|r| r.name == cand) {
+                        return Type::Record(idx as u16);
+                    }
+                }
+                let cand = format!("mod_{ns}__{name}");
+                self.checked
+                    .enums
+                    .iter()
+                    .position(|e| e.name == cand || e.name.ends_with(&format!("__{name}")))
+                    .map(|idx| Type::Enum(idx as u16))
+                    .or_else(|| {
+                        self.checked
+                            .records
+                            .iter()
+                            .position(|r| r.name == cand || r.name.ends_with(&format!("__{name}")))
+                            .map(|idx| Type::Record(idx as u16))
+                    })
+                    .unwrap_or(Type::Text)
             }
             TypeSpec::Named(name) => {
                 if let Some((_, ty)) = self
@@ -620,14 +746,50 @@ impl<'a, 'src> Lowerer<'a, 'src> {
                 {
                     return *ty;
                 }
+                if let Some(prefix) = self
+                    .checked
+                    .program
+                    .module_mangle_prefixes
+                    .get(&self.current_file_idx)
+                {
+                    let cand = format!("{prefix}{name}");
+                    if let Some(idx) = self.checked.enums.iter().position(|e| e.name == cand) {
+                        return Type::Enum(idx as u16);
+                    }
+                    if let Some(idx) = self.checked.records.iter().position(|r| r.name == cand) {
+                        return Type::Record(idx as u16);
+                    }
+                }
                 self.checked
                     .enums
                     .iter()
                     .position(|e| e.name == name)
                     .map(|idx| Type::Enum(idx as u16))
+                    .or_else(|| {
+                        self.checked
+                            .records
+                            .iter()
+                            .position(|r| r.name == name)
+                            .map(|idx| Type::Record(idx as u16))
+                    })
                     .unwrap_or(Type::Text)
             }
         }
+    }
+
+    fn lookup_const_val(&self, name: &str) -> Option<&crate::checker::ConstVal> {
+        if let Some(prefix) = self
+            .checked
+            .program
+            .module_mangle_prefixes
+            .get(&self.current_file_idx)
+        {
+            let mangled = format!("{prefix}{name}");
+            if let Some(cv) = self.checked.const_values.get(&mangled) {
+                return Some(cv);
+            }
+        }
+        self.checked.const_values.get(name)
     }
 
     fn alloc_temp(&mut self) -> u32 {
@@ -692,9 +854,14 @@ impl<'a, 'src> Lowerer<'a, 'src> {
     }
 
     fn lower_block(&mut self, stmts: &[StmtId], out: &mut Vec<IrInstr>) {
+        let saved_file = self.current_file_idx;
         for &id in stmts {
+            if let Some(&fidx) = self.checked.program.stmt_owner.get(&id.0) {
+                self.current_file_idx = fidx;
+            }
             self.lower_stmt(id, out);
         }
+        self.current_file_idx = saved_file;
     }
 
     fn lower_stmt(&mut self, stmt_id: StmtId, out: &mut Vec<IrInstr>) {
@@ -704,8 +871,68 @@ impl<'a, 'src> Lowerer<'a, 'src> {
             | StmtKind::Test { .. }
             | StmtKind::Bench { .. }
             | StmtKind::Enum { .. }
+            | StmtKind::Record { .. }
             | StmtKind::Contract { .. } => {
-                // Emitted into `IrProgram::enums` / `tasks` / `tests` before lowering `main`.
+                // Emitted into `IrProgram::enums` / `records` / `tasks` / `tests` before lowering `main`.
+            }
+
+            StmtKind::FieldAssign {
+                target,
+                field,
+                op,
+                value,
+                ..
+            } => {
+                let rec_id = match self.lookup_var(target).map(|v| v.ty) {
+                    Some(Type::Record(id)) => id,
+                    _ => 0,
+                };
+                let val = value.map(|v| self.lower_expr(v, out));
+                out.push(IrInstr::FieldAssign {
+                    target: target.to_string(),
+                    rec_id,
+                    field: field.to_string(),
+                    op,
+                    val,
+                });
+            }
+
+            StmtKind::TupleDestruct { targets, value } => {
+                let val_ty = self.expr_type(value);
+                let tup_id = match val_ty {
+                    Type::Tuple(id) => id,
+                    _ => 0,
+                };
+                let val = self.lower_expr(value, out);
+                let elem_tys = self
+                    .checked
+                    .tuples
+                    .get(tup_id as usize)
+                    .cloned()
+                    .unwrap_or_default();
+                for (idx, (tname, _)) in targets.into_iter().enumerate() {
+                    if tname == "_" {
+                        continue;
+                    }
+                    let ety = elem_tys.get(idx).copied().unwrap_or(Type::Text);
+                    let dst = self.alloc_temp();
+                    out.push(IrInstr::AssignTemp {
+                        dst,
+                        ty: ety,
+                        op: IrOp::TupleIndex {
+                            target: val.clone(),
+                            tup_id,
+                            index: idx,
+                        },
+                    });
+                    self.register_var(tname, ety);
+                    out.push(IrInstr::DeclVar {
+                        name: tname.to_string(),
+                        ty: ety,
+                        mutable: false,
+                        val: IrValue::Temp(dst),
+                    });
+                }
             }
 
             StmtKind::Decl {
@@ -716,7 +943,7 @@ impl<'a, 'src> Lowerer<'a, 'src> {
                 value,
                 ..
             } => {
-                if is_const && self.checked.const_values.contains_key(name) {
+                if is_const && self.lookup_const_val(name).is_some() {
                     return;
                 }
                 if let Some(v_id) = value {
@@ -822,6 +1049,40 @@ impl<'a, 'src> Lowerer<'a, 'src> {
                 });
             }
 
+            StmtKind::ToText {
+                source,
+                target,
+                ..
+            } => {
+                let src_ty = self
+                    .lookup_var(source)
+                    .map(|v| v.ty)
+                    .unwrap_or(Type::Text);
+                let target_is_decl = self.bind_target(target, Type::Text);
+                out.push(IrInstr::ToText {
+                    source: IrValue::Var(source.to_string()),
+                    src_ty,
+                    target: target.to_string(),
+                    target_is_decl,
+                });
+            }
+
+            StmtKind::ToFlag {
+                source,
+                target,
+                guard,
+                ..
+            } => {
+                let target_is_decl = self.bind_target(target, Type::Flag);
+                let ir_guard = self.lower_guard_with_target(guard, Some((target, Type::Flag)));
+                out.push(IrInstr::ToFlag {
+                    source: IrValue::Var(source.to_string()),
+                    target: target.to_string(),
+                    target_is_decl,
+                    guard: ir_guard,
+                });
+            }
+
             StmtKind::Show { value } => {
                 let ty = self.expr_type(value);
                 let val = self.lower_expr(value, out);
@@ -863,21 +1124,36 @@ impl<'a, 'src> Lowerer<'a, 'src> {
                 let target_ty = self.expr_type(expr);
                 let target_val = self.lower_expr(expr, out);
                 let ir_pat = match pattern {
-                    MatchPattern::Wildcard(_) => IrMatchPattern::Wildcard,
+                    MatchPattern::Wildcard(_)
+                    | MatchPattern::OptionSome { .. }
+                    | MatchPattern::OptionNone(_) => IrMatchPattern::Wildcard,
                     MatchPattern::Num { value, .. } => IrMatchPattern::Num(normalize_zero(value)),
                     MatchPattern::Text { value, .. } => {
                         IrMatchPattern::Text(unescape_chant_str(value))
                     }
                     MatchPattern::EnumVariant {
+                        namespace,
                         enum_name,
                         variant_name,
                         ..
                     } => {
-                        let enum_id = self
-                            .checked
-                            .enums
-                            .iter()
-                            .position(|e| e.name == enum_name)
+                        let resolved_ename = namespace.and_then(|ns| {
+                            let fidx = self.checked.program.stmt_owner.get(&stmt_id.0).copied().unwrap_or(0);
+                            self.checked
+                                .program
+                                .namespaces
+                                .get(&(fidx, ns.to_string()))
+                                .map(|(_, p)| format!("{p}{enum_name}"))
+                        });
+                        let enum_id = resolved_ename
+                            .as_deref()
+                            .and_then(|rn| self.checked.enums.iter().position(|e| e.name == rn))
+                            .or_else(|| {
+                                self.checked
+                                    .enums
+                                    .iter()
+                                    .position(|e| e.name == enum_name || e.name.ends_with(&format!("__{enum_name}")))
+                            })
                             .unwrap_or(0);
                         let variant_id = self
                             .checked
@@ -914,10 +1190,71 @@ impl<'a, 'src> Lowerer<'a, 'src> {
             StmtKind::Match { target, arms } => {
                 let target_ty = self.expr_type(target);
                 let target_val = self.lower_expr(target, out);
+                if let Type::Option(inner) = target_ty {
+                    let inner_ty = inner.to_type();
+                    let is_some_tmp = self.alloc_temp();
+                    out.push(IrInstr::AssignTemp {
+                        dst: is_some_tmp,
+                        ty: Type::Flag,
+                        op: IrOp::OptionIsSome(target_val.clone()),
+                    });
+                    let mut some_body = Vec::new();
+                    let mut none_body = Vec::new();
+                    for arm in arms {
+                        match arm.pattern {
+                            MatchPattern::OptionSome { bind, .. } => {
+                                self.push_scope();
+                                if bind != "_" {
+                                    let uw_tmp = self.alloc_temp();
+                                    some_body.push(IrInstr::AssignTemp {
+                                        dst: uw_tmp,
+                                        ty: inner_ty,
+                                        op: IrOp::OptionUnwrap(target_val.clone()),
+                                    });
+                                    self.register_var(bind, inner_ty);
+                                    some_body.push(IrInstr::DeclVar {
+                                        name: bind.to_string(),
+                                        ty: inner_ty,
+                                        mutable: false,
+                                        val: IrValue::Temp(uw_tmp),
+                                    });
+                                }
+                                self.lower_block(&arm.body, &mut some_body);
+                                self.pop_scope();
+                            }
+                            MatchPattern::OptionNone(_) => {
+                                self.push_scope();
+                                self.lower_block(&arm.body, &mut none_body);
+                                self.pop_scope();
+                            }
+                            MatchPattern::Wildcard(_) => {
+                                if some_body.is_empty() {
+                                    self.push_scope();
+                                    self.lower_block(&arm.body, &mut some_body);
+                                    self.pop_scope();
+                                }
+                                if none_body.is_empty() {
+                                    self.push_scope();
+                                    self.lower_block(&arm.body, &mut none_body);
+                                    self.pop_scope();
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    out.push(IrInstr::If {
+                        cond: IrValue::Temp(is_some_tmp),
+                        then_body: some_body,
+                        else_body: none_body,
+                    });
+                    return;
+                }
                 let mut ir_arms = Vec::with_capacity(arms.len());
                 for arm in arms {
                     let pattern = match arm.pattern {
-                        MatchPattern::Wildcard(_) => IrMatchPattern::Wildcard,
+                        MatchPattern::Wildcard(_)
+                        | MatchPattern::OptionSome { .. }
+                        | MatchPattern::OptionNone(_) => IrMatchPattern::Wildcard,
                         MatchPattern::Num { value, .. } => IrMatchPattern::Num(normalize_zero(value)),
                         MatchPattern::Text { value, .. } => {
                             IrMatchPattern::Text(unescape_chant_str(value))
@@ -1067,6 +1404,7 @@ impl<'a, 'src> Lowerer<'a, 'src> {
                 var,
                 start,
                 end,
+                inclusive,
                 body,
                 ..
             } => {
@@ -1106,7 +1444,7 @@ impl<'a, 'src> Lowerer<'a, 'src> {
                     dst: done_tmp,
                     ty: Type::Flag,
                     op: IrOp::Binary {
-                        op: BinOp::Ge,
+                        op: if inclusive { BinOp::Gt } else { BinOp::Ge },
                         lhs: IrValue::Var(counter_name.clone()),
                         rhs: end_val,
                     },
@@ -1137,6 +1475,7 @@ impl<'a, 'src> Lowerer<'a, 'src> {
                 idx_var,
                 item,
                 list,
+                list_expr,
                 body,
                 ..
             } => {
@@ -1170,6 +1509,23 @@ impl<'a, 'src> Lowerer<'a, 'src> {
                             });
                         }
                     };
+                if let Some(eid) = list_expr {
+                    let slice_val = self.lower_expr(eid, out);
+                    self.push_scope();
+                    self.register_var(item, Type::Slice);
+                    self.loop_depth += 1;
+                    let mut ir_body = Vec::with_capacity(body.len() + 2);
+                    inject_idx(self, &mut ir_body);
+                    self.lower_block(&body, &mut ir_body);
+                    self.loop_depth -= 1;
+                    self.pop_scope();
+                    out.push(IrInstr::EachSlice {
+                        label: ir_label,
+                        item: item.to_string(),
+                        slice: slice_val,
+                        body: ir_body,
+                    });
+                } else {
                 match self.lookup_var(list).map(|v| v.ty) {
                     Some(Type::Slice | Type::Text) => {
                         self.push_scope();
@@ -1248,6 +1604,7 @@ impl<'a, 'src> Lowerer<'a, 'src> {
                             body: ir_body,
                         });
                     }
+                }
                 }
             }
 
@@ -1338,7 +1695,7 @@ impl<'a, 'src> Lowerer<'a, 'src> {
                 let name_val = self.lower_expr(name, out);
                 let def_ir = default_val.map(|d| self.lower_expr(d, out));
                 let target_is_decl = self.bind_target(target, Type::Text);
-                let ir_guard = self.lower_guard(guard);
+                let ir_guard = self.lower_guard_with_target(guard, Some((target, Type::Text)));
                 out.push(IrInstr::Env {
                     name: name_val,
                     target: target.to_string(),
@@ -1423,7 +1780,7 @@ impl<'a, 'src> Lowerer<'a, 'src> {
                     out,
                 );
                 let target_is_decl = self.bind_target(target, Type::Text);
-                let ir_guard = self.lower_guard(guard);
+                let ir_guard = self.lower_guard_with_target(guard, Some((target, Type::Text)));
                 out.push(IrInstr::CaptureExec {
                     args: args_val,
                     target: target.to_string(),
@@ -1453,8 +1810,14 @@ impl<'a, 'src> Lowerer<'a, 'src> {
             }
 
             StmtKind::Do { name, .. } => {
+                let target_name = self
+                    .checked
+                    .mono_stmt_call_targets
+                    .get(&stmt_id.0)
+                    .cloned()
+                    .unwrap_or_else(|| name.to_string());
                 out.push(IrInstr::CallTask {
-                    name: name.to_string(),
+                    name: target_name,
                     args: Vec::new(),
                 });
             }
@@ -1730,7 +2093,7 @@ impl<'a, 'src> Lowerer<'a, 'src> {
             ExprKind::Bool(b) => IrValue::ConstFlag(b),
             ExprKind::Unit => IrValue::ConstFlag(false),
             ExprKind::Var(name) => {
-                if let Some(cv) = self.checked.const_values.get(name) {
+                if let Some(cv) = self.lookup_const_val(name) {
                     match cv {
                         crate::checker::ConstVal::Num(n) => IrValue::ConstNum(*n),
                         crate::checker::ConstVal::Flag(b) => IrValue::ConstFlag(*b),
@@ -1793,7 +2156,14 @@ impl<'a, 'src> Lowerer<'a, 'src> {
             ExprKind::Str { parts, .. } => {
                 let has_vars = parts.iter().any(|p| match p {
                     InterpPart::Var(name, _) => {
-                        self.lookup_var(name).is_some() || *name == "args"
+                        if let Some((base, _)) = name.split_once('.') {
+                            self.lookup_var(base)
+                                .is_some_and(|v| matches!(v.ty, Type::Record(_) | Type::Tuple(_)))
+                        } else {
+                            self.lookup_var(name).is_some()
+                                || self.lookup_const_val(name).is_some()
+                                || *name == "args"
+                        }
                     }
                     InterpPart::Lit(_) => false,
                 });
@@ -1818,11 +2188,79 @@ impl<'a, 'src> Lowerer<'a, 'src> {
                             ir_parts.push(IrInterpPart::Lit(unescape_chant_str(lit)))
                         }
                         InterpPart::Var(name, _) => {
-                            if let Some(var) = self.lookup_var(name) {
+                            if let Some((base, rest)) = name.split_once('.') {
+                                if let Some(var) = self.lookup_var(base) {
+                                    let mut cur_val = IrValue::Var(base.to_string());
+                                    let mut cur_ty = var.ty;
+                                    for seg in rest.split('.') {
+                                        if let Type::Record(rec_id) = cur_ty {
+                                            let fty = self
+                                                .checked
+                                                .records
+                                                .get(rec_id as usize)
+                                                .and_then(|r| r.fields.iter().find(|f| f.name == seg))
+                                                .map(|f| f.ty)
+                                                .unwrap_or(Type::Text);
+                                            let dst = self.alloc_temp();
+                                            out.push(IrInstr::AssignTemp {
+                                                dst,
+                                                ty: fty,
+                                                op: IrOp::FieldAccess {
+                                                    target: cur_val,
+                                                    rec_id,
+                                                    field: seg.to_string(),
+                                                },
+                                            });
+                                            cur_val = IrValue::Temp(dst);
+                                            cur_ty = fty;
+                                        } else if let Type::Tuple(tup_id) = cur_ty {
+                                            let idx = seg.parse::<usize>().unwrap_or(0);
+                                            let ety = self
+                                                .checked
+                                                .tuples
+                                                .get(tup_id as usize)
+                                                .and_then(|ts| ts.get(idx).copied())
+                                                .unwrap_or(Type::Text);
+                                            let dst = self.alloc_temp();
+                                            out.push(IrInstr::AssignTemp {
+                                                dst,
+                                                ty: ety,
+                                                op: IrOp::TupleIndex {
+                                                    target: cur_val,
+                                                    tup_id,
+                                                    index: idx,
+                                                },
+                                            });
+                                            cur_val = IrValue::Temp(dst);
+                                            cur_ty = ety;
+                                        }
+                                    }
+                                    ir_parts.push(IrInterpPart::Val {
+                                        val: cur_val,
+                                        ty: cur_ty,
+                                    });
+                                } else {
+                                    ir_parts.push(IrInterpPart::Lit(format!("[{name}]")));
+                                }
+                            } else if let Some(var) = self.lookup_var(name) {
                                 ir_parts.push(IrInterpPart::Val {
                                     val: IrValue::Var(name.to_string()),
                                     ty: var.ty,
                                 });
+                            } else if let Some(cv) = self.lookup_const_val(name) {
+                                match cv {
+                                    crate::checker::ConstVal::Num(n) => ir_parts.push(IrInterpPart::Val {
+                                        val: IrValue::ConstNum(*n),
+                                        ty: Type::Number,
+                                    }),
+                                    crate::checker::ConstVal::Flag(b) => ir_parts.push(IrInterpPart::Val {
+                                        val: IrValue::ConstFlag(*b),
+                                        ty: Type::Flag,
+                                    }),
+                                    crate::checker::ConstVal::Text(s) => {
+                                        ir_parts.push(IrInterpPart::Lit(s.clone()))
+                                    }
+                                }
                             } else if name == "args" {
                                 ir_parts.push(IrInterpPart::Val {
                                     val: IrValue::Args,
@@ -1876,6 +2314,61 @@ impl<'a, 'src> Lowerer<'a, 'src> {
                     op: IrOp::Unary { op, val },
                 });
                 IrValue::Temp(dst)
+            }
+            ExprKind::Binary {
+                op: BinOp::Or,
+                lhs,
+                rhs,
+            } if matches!(self.expr_type(lhs), Type::Option(_)) => {
+                let Type::Option(inner) = self.expr_type(lhs) else {
+                    unreachable!()
+                };
+                let inner_ty = inner.to_type();
+                let opt_val = self.lower_expr(lhs, out);
+                let is_some_tmp = self.alloc_temp();
+                out.push(IrInstr::AssignTemp {
+                    dst: is_some_tmp,
+                    ty: Type::Flag,
+                    op: IrOp::OptionIsSome(opt_val.clone()),
+                });
+                let res_var = format!("__chant_opt_or_{}", self.alloc_temp());
+                let uw_tmp = self.alloc_temp();
+                out.push(IrInstr::AssignTemp {
+                    dst: uw_tmp,
+                    ty: inner_ty,
+                    op: IrOp::OptionUnwrap(opt_val),
+                });
+                out.push(IrInstr::DeclVar {
+                    name: res_var.clone(),
+                    ty: inner_ty,
+                    mutable: true,
+                    val: IrValue::Temp(uw_tmp),
+                });
+                let mut else_b = Vec::new();
+                let dv = self.lower_expr_with_hint(rhs, Some(inner_ty), &mut else_b);
+                else_b.push(IrInstr::AssignVar {
+                    name: res_var.clone(),
+                    ty: inner_ty,
+                    op: AssignOp::Set,
+                    val: Some(dv),
+                });
+                let mut not_ir = Vec::new();
+                let not_tmp = self.alloc_temp();
+                not_ir.push(IrInstr::AssignTemp {
+                    dst: not_tmp,
+                    ty: Type::Flag,
+                    op: IrOp::Unary {
+                        op: UnaryOp::Not,
+                        val: IrValue::Temp(is_some_tmp),
+                    },
+                });
+                out.extend(not_ir);
+                out.push(IrInstr::If {
+                    cond: IrValue::Temp(not_tmp),
+                    then_body: else_b,
+                    else_body: Vec::new(),
+                });
+                IrValue::Var(res_var)
             }
             ExprKind::Binary {
                 op: op @ (BinOp::And | BinOp::Or),
@@ -2246,9 +2739,15 @@ impl<'a, 'src> Lowerer<'a, 'src> {
             } => {
                 let enum_id = self
                     .checked
-                    .enums
-                    .iter()
-                    .position(|e| e.name == enum_name)
+                    .resolved_enum_ids
+                    .get(&expr_id.0)
+                    .copied()
+                    .or_else(|| {
+                        self.checked
+                            .enums
+                            .iter()
+                            .position(|e| e.name == enum_name)
+                    })
                     .unwrap_or(0);
                 let variant_id = self
                     .checked
@@ -2259,6 +2758,14 @@ impl<'a, 'src> Lowerer<'a, 'src> {
                 IrValue::ConstEnum {
                     enum_id: enum_id as u16,
                     variant_id: variant_id as u16,
+                }
+            }
+            ExprKind::NamespaceConst { .. } => {
+                match self.checked.resolved_const_values.get(&expr_id.0) {
+                    Some(crate::checker::ConstVal::Num(n)) => IrValue::ConstNum(*n),
+                    Some(crate::checker::ConstVal::Flag(b)) => IrValue::ConstFlag(*b),
+                    Some(crate::checker::ConstVal::Text(s)) => IrValue::ConstText(s.clone()),
+                    None => IrValue::ConstText(String::new()),
                 }
             }
             ExprKind::ResultOk(inner) => {
@@ -2293,6 +2800,240 @@ impl<'a, 'src> Lowerer<'a, 'src> {
                 });
                 IrValue::Temp(dst)
             }
+            ExprKind::RecordInit { fields, .. } => {
+                let ty = self.expr_type(expr_id);
+                let rec_id = match ty {
+                    Type::Record(id) => id,
+                    _ => 0,
+                };
+                let mut ir_fields = Vec::with_capacity(fields.len());
+                for (fname, _, fid) in fields {
+                    let fty = self
+                        .checked
+                        .records
+                        .get(rec_id as usize)
+                        .and_then(|r| r.fields.iter().find(|f| f.name == fname))
+                        .map(|f| f.ty);
+                    let val = self.lower_expr_with_hint(fid, fty, out);
+                    ir_fields.push((fname.to_string(), val));
+                }
+                let dst = self.alloc_temp();
+                out.push(IrInstr::AssignTemp {
+                    dst,
+                    ty,
+                    op: IrOp::RecordInit {
+                        rec_id,
+                        fields: ir_fields,
+                    },
+                });
+                IrValue::Temp(dst)
+            }
+            ExprKind::FieldAccess { target, field, .. } => {
+                let target_ty = self.expr_type(target);
+                let rec_id = match target_ty {
+                    Type::Record(id) => id,
+                    _ => 0,
+                };
+                let target_val = self.lower_expr(target, out);
+                let ty = self.expr_type(expr_id);
+                let dst = self.alloc_temp();
+                out.push(IrInstr::AssignTemp {
+                    dst,
+                    ty,
+                    op: IrOp::FieldAccess {
+                        target: target_val,
+                        rec_id,
+                        field: field.to_string(),
+                    },
+                });
+                IrValue::Temp(dst)
+            }
+            ExprKind::MutRef(inner) => {
+                if let ExprKind::Var(vname) = self.checked.program.expr(inner).kind {
+                    IrValue::MutRef(vname.to_string())
+                } else {
+                    self.lower_expr(inner, out)
+                }
+            }
+            ExprKind::Tuple(elems) => {
+                let ty = self.expr_type(expr_id);
+                let tup_id = match ty {
+                    Type::Tuple(id) => id,
+                    _ => 0,
+                };
+                let mut ir_elems = Vec::with_capacity(elems.len());
+                for (idx, eid) in elems.into_iter().enumerate() {
+                    let ety = self
+                        .checked
+                        .tuples
+                        .get(tup_id as usize)
+                        .and_then(|ts| ts.get(idx).copied());
+                    ir_elems.push(self.lower_expr_with_hint(eid, ety, out));
+                }
+                let dst = self.alloc_temp();
+                out.push(IrInstr::AssignTemp {
+                    dst,
+                    ty,
+                    op: IrOp::TupleInit {
+                        tup_id,
+                        elems: ir_elems,
+                    },
+                });
+                IrValue::Temp(dst)
+            }
+            ExprKind::OptionSome(inner_id) => {
+                let opt_ty = self.expr_type(expr_id);
+                let inner_hint = match opt_ty {
+                    Type::Option(s) => Some(s.to_type()),
+                    _ => None,
+                };
+                let val = self.lower_expr_with_hint(inner_id, inner_hint, out);
+                let dst = self.alloc_temp();
+                out.push(IrInstr::AssignTemp {
+                    dst,
+                    ty: opt_ty,
+                    op: IrOp::OptionSome { val, opt_ty },
+                });
+                IrValue::Temp(dst)
+            }
+            ExprKind::OptionNone => {
+                let opt_ty = match type_hint {
+                    Some(t @ Type::Option(_)) => t,
+                    _ => self.expr_type(expr_id),
+                };
+                let dst = self.alloc_temp();
+                out.push(IrInstr::AssignTemp {
+                    dst,
+                    ty: opt_ty,
+                    op: IrOp::OptionNone { opt_ty },
+                });
+                IrValue::Temp(dst)
+            }
+            ExprKind::OptionUnwrapOr {
+                expr: opt_id,
+                default: def_id,
+            } => {
+                let Type::Option(inner) = self.expr_type(opt_id) else {
+                    return self.lower_expr(def_id, out);
+                };
+                let inner_ty = inner.to_type();
+                let opt_val = self.lower_expr(opt_id, out);
+                let is_some_tmp = self.alloc_temp();
+                out.push(IrInstr::AssignTemp {
+                    dst: is_some_tmp,
+                    ty: Type::Flag,
+                    op: IrOp::OptionIsSome(opt_val.clone()),
+                });
+                let res_var = format!("__chant_opt_or_{}", self.alloc_temp());
+                let uw_tmp = self.alloc_temp();
+                out.push(IrInstr::AssignTemp {
+                    dst: uw_tmp,
+                    ty: inner_ty,
+                    op: IrOp::OptionUnwrap(opt_val),
+                });
+                out.push(IrInstr::DeclVar {
+                    name: res_var.clone(),
+                    ty: inner_ty,
+                    mutable: true,
+                    val: IrValue::Temp(uw_tmp),
+                });
+                let not_tmp = self.alloc_temp();
+                out.push(IrInstr::AssignTemp {
+                    dst: not_tmp,
+                    ty: Type::Flag,
+                    op: IrOp::Unary {
+                        op: UnaryOp::Not,
+                        val: IrValue::Temp(is_some_tmp),
+                    },
+                });
+                let mut else_b = Vec::new();
+                let dv = self.lower_expr_with_hint(def_id, Some(inner_ty), &mut else_b);
+                else_b.push(IrInstr::AssignVar {
+                    name: res_var.clone(),
+                    ty: inner_ty,
+                    op: AssignOp::Set,
+                    val: Some(dv),
+                });
+                out.push(IrInstr::If {
+                    cond: IrValue::Temp(not_tmp),
+                    then_body: else_b,
+                    else_body: Vec::new(),
+                });
+                IrValue::Var(res_var)
+            }
+            ExprKind::OrReturn {
+                expr: inner_id,
+                ret_val,
+            } => {
+                let inner_ty = self.expr_type(inner_id);
+                let inner_val = self.lower_expr(inner_id, out);
+                let (is_ok_op, unwrap_op, ok_ty) = match inner_ty {
+                    Type::Option(s) => (
+                        IrOp::OptionIsSome(inner_val.clone()),
+                        IrOp::OptionUnwrap(inner_val),
+                        s.to_type(),
+                    ),
+                    Type::Result { ok, .. } => (
+                        IrOp::ResultIsOk(inner_val.clone()),
+                        IrOp::ResultUnwrap(inner_val),
+                        ok.to_type(),
+                    ),
+                    _ => return inner_val,
+                };
+                let ok_tmp = self.alloc_temp();
+                out.push(IrInstr::AssignTemp {
+                    dst: ok_tmp,
+                    ty: Type::Flag,
+                    op: is_ok_op,
+                });
+                let not_tmp = self.alloc_temp();
+                out.push(IrInstr::AssignTemp {
+                    dst: not_tmp,
+                    ty: Type::Flag,
+                    op: IrOp::Unary {
+                        op: UnaryOp::Not,
+                        val: IrValue::Temp(ok_tmp),
+                    },
+                });
+                let mut ret_body = Vec::new();
+                let rv_ir = ret_val.map(|rv| self.lower_expr_with_hint(rv, self.current_task_ret_ty, &mut ret_body));
+                ret_body.push(IrInstr::Return {
+                    val: rv_ir,
+                    ty: self.current_task_ret_ty,
+                });
+                out.push(IrInstr::If {
+                    cond: IrValue::Temp(not_tmp),
+                    then_body: ret_body,
+                    else_body: Vec::new(),
+                });
+                let dst = self.alloc_temp();
+                out.push(IrInstr::AssignTemp {
+                    dst,
+                    ty: ok_ty,
+                    op: unwrap_op,
+                });
+                IrValue::Temp(dst)
+            }
+            ExprKind::TupleIndex { target, index, .. } => {
+                let target_ty = self.expr_type(target);
+                let tup_id = match target_ty {
+                    Type::Tuple(id) => id,
+                    _ => 0,
+                };
+                let target_val = self.lower_expr(target, out);
+                let ty = self.expr_type(expr_id);
+                let dst = self.alloc_temp();
+                out.push(IrInstr::AssignTemp {
+                    dst,
+                    ty,
+                    op: IrOp::TupleIndex {
+                        target: target_val,
+                        tup_id,
+                        index,
+                    },
+                });
+                IrValue::Temp(dst)
+            }
             ExprKind::MapErr { expr: inner, mapper, .. } => {
                 let in_ty = self.expr_type(inner);
                 let out_ty = self.expr_type(expr_id);
@@ -2316,6 +3057,30 @@ impl<'a, 'src> Lowerer<'a, 'src> {
                         enum_id: id,
                         variant_id: 0,
                     },
+                    crate::ast::ScalarType::Record(id) => {
+                        let dst = self.alloc_temp();
+                        out.push(IrInstr::AssignTemp {
+                            dst,
+                            ty: Type::Record(id),
+                            op: IrOp::RecordInit {
+                                rec_id: id,
+                                fields: Vec::new(),
+                            },
+                        });
+                        IrValue::Temp(dst)
+                    }
+                    crate::ast::ScalarType::Tuple(id) => {
+                        let dst = self.alloc_temp();
+                        out.push(IrInstr::AssignTemp {
+                            dst,
+                            ty: Type::Tuple(id),
+                            op: IrOp::TupleInit {
+                                tup_id: id,
+                                elems: Vec::new(),
+                            },
+                        });
+                        IrValue::Temp(dst)
+                    }
                     crate::ast::ScalarType::Text | crate::ast::ScalarType::Slice => {
                         IrValue::ConstText(String::new())
                     }
@@ -2631,6 +3396,7 @@ impl fmt::Display for IrValue {
             IrValue::EmbeddedAsset { id, len } => write!(f, "asset#{id}({len}B)"),
             IrValue::Temp(id) => write!(f, "t{id}"),
             IrValue::Var(name) => write!(f, "{name}"),
+            IrValue::MutRef(name) => write!(f, "&{name}"),
             IrValue::Args => f.write_str("args"),
         }
     }
@@ -2660,6 +3426,20 @@ fn format_op(op: &IrOp) -> String {
         IrOp::ResultUnwrap(v) => format!("unwrap({v})"),
         IrOp::ResultUnwrapErr(v) => format!("unwrap_err({v})"),
         IrOp::EnumDebug { val, enum_id } => format!("debug_enum#{enum_id}({val})"),
+        IrOp::RecordInit { rec_id, fields } => {
+            let fs: Vec<String> = fields.iter().map(|(k, v)| format!("{k}: {v}")).collect();
+            format!("record#{rec_id}({})", fs.join(", "))
+        }
+        IrOp::FieldAccess { target, field, .. } => format!("{target}.{field}"),
+        IrOp::TupleInit { elems, .. } => {
+            let es: Vec<String> = elems.iter().map(|v| v.to_string()).collect();
+            format!("({})", es.join(", "))
+        }
+        IrOp::TupleIndex { target, index, .. } => format!("{target}.{index}"),
+        IrOp::OptionSome { val, opt_ty } => format!("Some({val}): {opt_ty}"),
+        IrOp::OptionNone { opt_ty } => format!("None: {opt_ty}"),
+        IrOp::OptionIsSome(v) => format!("is_some({v})"),
+        IrOp::OptionUnwrap(v) => format!("unwrap_opt({v})"),
         IrOp::Value(v) => format!("const {v}"),
         IrOp::Unary { op, val } => {
             let sym = match op {
@@ -2941,6 +3721,24 @@ fn format_instr(instr: &IrInstr, level: usize, out: &mut String) {
         IrInstr::Show { val, ty } => {
             let _ = writeln!(out, "show [{ty}] {val}");
         }
+        IrInstr::FieldAssign {
+            target,
+            field,
+            op,
+            val,
+            ..
+        } => {
+            let op_s = match op {
+                AssignOp::Set => "=",
+                AssignOp::AddAssign => "+=",
+                AssignOp::Inc => "++",
+            };
+            if let Some(v) = val {
+                let _ = writeln!(out, "{target}.{field} {op_s} {v}");
+            } else {
+                let _ = writeln!(out, "{target}.{field}{op_s}");
+            }
+        }
         IrInstr::Ask {
             prompt,
             target,
@@ -2957,6 +3755,22 @@ fn format_instr(instr: &IrInstr, level: usize, out: &mut String) {
             ..
         } => {
             let _ = write!(out, "to_number {source} -> {target}");
+            format_guard(guard, level, out);
+        }
+        IrInstr::ToText {
+            source,
+            target,
+            ..
+        } => {
+            let _ = writeln!(out, "to_text {source} -> {target}");
+        }
+        IrInstr::ToFlag {
+            source,
+            target,
+            guard,
+            ..
+        } => {
+            let _ = write!(out, "to_flag {source} -> {target}");
             format_guard(guard, level, out);
         }
         IrInstr::Read {

@@ -31,6 +31,8 @@ pub enum ConstVal {
 pub struct CheckedProgram<'src> {
     pub program: Program<'src>,
     pub enums: Vec<EnumDef>,
+    pub records: Vec<crate::ast::RecordDef>,
+    pub tuples: Vec<Vec<Type>>,
     pub symbols: Vec<Symbol<'src>>,
     pub expr_types: Vec<Type>,
     pub warnings: Vec<Diagnostic>,
@@ -42,6 +44,8 @@ pub struct CheckedProgram<'src> {
     pub const_values: std::collections::HashMap<String, ConstVal>,
     pub reordered_expr_calls: std::collections::HashMap<u32, Vec<ExprId>>,
     pub reordered_stmt_calls: std::collections::HashMap<u32, Vec<ExprId>>,
+    pub resolved_enum_ids: std::collections::HashMap<u32, usize>,
+    pub resolved_const_values: std::collections::HashMap<u32, ConstVal>,
 }
 
 struct ExprEval {
@@ -68,6 +72,7 @@ impl InitState {
 
 struct TaskSig<'src> {
     name: &'src str,
+    canon_name: String,
     span: Span,
     generics: Vec<crate::ast::GenericParam<'src>>,
     raw_params: Vec<crate::ast::TaskParam<'src>>,
@@ -87,6 +92,9 @@ struct Checker<'src> {
     program: Program<'src>,
     enums: Vec<EnumDef>,
     enum_spans: Vec<Span>,
+    records: Vec<crate::ast::RecordDef>,
+    record_spans: Vec<Span>,
+    tuples: Vec<Vec<Type>>,
     contracts: Vec<(&'src str, Span, Vec<&'src str>)>,
     active_type_params: Vec<(&'src str, Type)>,
     mono_instantiations: Vec<(String, Vec<Type>)>,
@@ -104,14 +112,18 @@ struct Checker<'src> {
     sym_move_only: Vec<bool>,
     sym_moved: Vec<Option<Span>>,
     sym_init: Vec<InitState>,
+    sym_owner_file: Vec<Option<usize>>,
     read_lines_entries: Vec<(usize, Span)>,
     task_allow_masks: std::collections::HashMap<String, u32>,
     scopes: Vec<Vec<usize>>,
     tasks: Vec<TaskSig<'src>>,
     const_vars: std::collections::HashSet<&'src str>,
     const_values: std::collections::HashMap<&'src str, ConstVal>,
+    namespaced_const_values: std::collections::HashMap<String, ConstVal>,
     reordered_expr_calls: std::collections::HashMap<u32, Vec<ExprId>>,
     reordered_stmt_calls: std::collections::HashMap<u32, Vec<ExprId>>,
+    resolved_enum_ids: std::collections::HashMap<u32, usize>,
+    resolved_const_values: std::collections::HashMap<u32, ConstVal>,
     embedded_assets: Vec<Vec<u8>>,
     embedded_asset_ids: std::collections::HashMap<u32, u32>,
     expr_types: Vec<Type>,
@@ -125,6 +137,8 @@ struct Checker<'src> {
     in_test_block: bool,
     in_defer: bool,
     suppress_shadow_warnings: bool,
+    pending_success_target: Option<(&'src str, &'static str)>,
+    current_file_idx: usize,
     outer_top_names: Vec<&'src str>,
 }
 
@@ -138,6 +152,9 @@ pub fn check<'src>(program: Program<'src>) -> Result<CheckedProgram<'src>, Vec<D
         program,
         enums: Vec::new(),
         enum_spans: Vec::new(),
+        records: Vec::new(),
+        record_spans: Vec::new(),
+        tuples: Vec::new(),
         contracts: Vec::new(),
         active_type_params: Vec::new(),
         mono_instantiations: Vec::new(),
@@ -155,14 +172,18 @@ pub fn check<'src>(program: Program<'src>) -> Result<CheckedProgram<'src>, Vec<D
         sym_move_only: Vec::with_capacity(sym_cap),
         sym_moved: Vec::with_capacity(sym_cap),
         sym_init: Vec::with_capacity(sym_cap),
+        sym_owner_file: Vec::with_capacity(sym_cap),
         read_lines_entries: Vec::new(),
         task_allow_masks: std::collections::HashMap::new(),
         scopes: vec![Vec::with_capacity(sym_cap)],
         tasks: Vec::new(),
         const_vars: std::collections::HashSet::new(),
         const_values: std::collections::HashMap::new(),
+        namespaced_const_values: std::collections::HashMap::new(),
         reordered_expr_calls: std::collections::HashMap::new(),
         reordered_stmt_calls: std::collections::HashMap::new(),
+        resolved_enum_ids: std::collections::HashMap::new(),
+        resolved_const_values: std::collections::HashMap::new(),
         embedded_assets: Vec::new(),
         embedded_asset_ids: std::collections::HashMap::new(),
         expr_types: vec![Type::Text; expr_len],
@@ -176,11 +197,14 @@ pub fn check<'src>(program: Program<'src>) -> Result<CheckedProgram<'src>, Vec<D
         in_test_block: false,
         in_defer: false,
         suppress_shadow_warnings: false,
+        pending_success_target: None,
+        current_file_idx: 0,
         outer_top_names: Vec::new(),
     };
 
     let root_ids = checker.program.root.clone();
     checker.register_enums(&root_ids);
+    checker.register_records(&root_ids);
     checker.register_contracts(&root_ids);
     checker.register_tasks(&root_ids);
     for &id in &root_ids {
@@ -188,6 +212,8 @@ pub fn check<'src>(program: Program<'src>) -> Result<CheckedProgram<'src>, Vec<D
             StmtKind::Decl { name, .. } => checker.outer_top_names.push(*name),
             StmtKind::Ask { target, .. }
             | StmtKind::ToNumber { target, .. }
+            | StmtKind::ToText { target, .. }
+            | StmtKind::ToFlag { target, .. }
             | StmtKind::Calc { target, .. }
             | StmtKind::Read { target, .. }
             | StmtKind::Capture { target, .. }
@@ -200,9 +226,12 @@ pub fn check<'src>(program: Program<'src>) -> Result<CheckedProgram<'src>, Vec<D
                 target: Some((t, _)),
                 ..
             } => checker.outer_top_names.push(*t),
-            StmtKind::SplitDestruct { targets, .. } => {
+            StmtKind::SplitDestruct { targets, .. }
+            | StmtKind::TupleDestruct { targets, .. } => {
                 for &(t, _) in targets {
-                    checker.outer_top_names.push(t);
+                    if t != "_" {
+                        checker.outer_top_names.push(t);
+                    }
                 }
             }
             _ => {}
@@ -253,6 +282,8 @@ pub fn check<'src>(program: Program<'src>) -> Result<CheckedProgram<'src>, Vec<D
             StmtKind::Decl { name: t, .. }
             | StmtKind::Ask { target: t, .. }
             | StmtKind::ToNumber { target: t, .. }
+            | StmtKind::ToText { target: t, .. }
+            | StmtKind::ToFlag { target: t, .. }
             | StmtKind::Calc { target: t, .. }
             | StmtKind::Read { target: t, .. }
             | StmtKind::Capture { target: t, .. }
@@ -306,6 +337,8 @@ pub fn check<'src>(program: Program<'src>) -> Result<CheckedProgram<'src>, Vec<D
         Ok(CheckedProgram {
             program: checker.program,
             enums: checker.enums,
+            records: checker.records,
+            tuples: checker.tuples,
             symbols: checker.symbols,
             expr_types: checker.expr_types,
             warnings,
@@ -318,9 +351,12 @@ pub fn check<'src>(program: Program<'src>) -> Result<CheckedProgram<'src>, Vec<D
                 .const_values
                 .into_iter()
                 .map(|(k, v)| (k.to_string(), v))
+                .chain(checker.namespaced_const_values)
                 .collect(),
             reordered_expr_calls: checker.reordered_expr_calls,
             reordered_stmt_calls: checker.reordered_stmt_calls,
+            resolved_enum_ids: checker.resolved_enum_ids,
+            resolved_const_values: checker.resolved_const_values,
         })
     } else {
         Err(errors)
@@ -335,6 +371,7 @@ impl<'src> Checker<'src> {
             | ExprKind::Bool(_)
             | ExprKind::Unit
             | ExprKind::EnumVariant { .. }
+            | ExprKind::NamespaceConst { .. }
             | ExprKind::EmbedAsset { .. }
             | ExprKind::Os
             | ExprKind::Arch
@@ -427,7 +464,16 @@ impl<'src> Checker<'src> {
             | ExprKind::Exists(_)
             | ExprKind::NotExists(_)
             | ExprKind::MapInit(_)
-            | ExprKind::ListAt { .. } => {
+            | ExprKind::ListAt { .. }
+            | ExprKind::RecordInit { .. }
+            | ExprKind::FieldAccess { .. }
+            | ExprKind::MutRef(_)
+            | ExprKind::Tuple(_)
+            | ExprKind::TupleIndex { .. }
+            | ExprKind::OptionSome(_)
+            | ExprKind::OptionNone
+            | ExprKind::OptionUnwrapOr { .. }
+            | ExprKind::OrReturn { .. } => {
                 self.diags.push(Diagnostic::error(
                     "E016",
                     "Non-Constant `const` Initializer",
@@ -437,6 +483,16 @@ impl<'src> Checker<'src> {
                 ));
             }
         }
+    }
+
+    fn lookup_const_val(&self, name: &str) -> Option<ConstVal> {
+        if let Some(prefix) = self.program.module_mangle_prefixes.get(&self.current_file_idx) {
+            let mangled = format!("{prefix}{name}");
+            if let Some(val) = self.namespaced_const_values.get(&mangled) {
+                return Some(val.clone());
+            }
+        }
+        self.const_values.get(name).cloned()
     }
 
     fn eval_const_expr(
@@ -464,7 +520,7 @@ impl<'src> Checker<'src> {
                                 ));
                                 return None;
                             }
-                            let val = self.const_values.get(v).cloned();
+                            let val = self.lookup_const_val(v);
                             visiting.remove(v);
                             match val {
                                 Some(ConstVal::Text(s)) => out.push_str(&s),
@@ -488,7 +544,7 @@ impl<'src> Checker<'src> {
                     ));
                     return None;
                 }
-                let res = self.const_values.get(v).cloned();
+                let res = self.lookup_const_val(v);
                 visiting.remove(v);
                 res
             }
@@ -589,13 +645,131 @@ impl<'src> Checker<'src> {
         }
     }
 
+    fn intern_tuple(&mut self, elems: Vec<Type>) -> u16 {
+        if let Some(pos) = self.tuples.iter().position(|t| *t == elems) {
+            pos as u16
+        } else {
+            let id = self.tuples.len() as u16;
+            self.tuples.push(elems);
+            id
+        }
+    }
+
     fn fmt_ty(&self, ty: Type) -> String {
-        ty.display_name(&self.enums)
+        match ty {
+            Type::Record(id) => self
+                .records
+                .get(id as usize)
+                .map(|r| r.name.clone())
+                .unwrap_or_else(|| format!("RECORD#{id}")),
+            Type::Tuple(id) => {
+                if let Some(elems) = self.tuples.get(id as usize) {
+                    let parts: Vec<String> = elems.iter().map(|&t| self.fmt_ty(t)).collect();
+                    format!("({})", parts.join(", "))
+                } else {
+                    format!("TUPLE#{id}")
+                }
+            }
+            Type::Option(inner) => format!("Option<{}>", self.fmt_ty(inner.to_type())),
+            Type::Result { ok, err } => format!(
+                "Result<{}, {}>",
+                self.fmt_ty(ok.to_type()),
+                self.fmt_ty(err.to_type())
+            ),
+            _ => ty.display_name(&self.enums),
+        }
+    }
+
+    fn mangled_root_name(&self, stmt_id: StmtId, name: &str) -> String {
+        if let Some(&fidx) = self.program.stmt_owner.get(&stmt_id.0) {
+            if let Some(prefix) = self.program.module_mangle_prefixes.get(&fidx) {
+                return format!("{prefix}{name}");
+            }
+        }
+        name.to_string()
+    }
+
+    fn resolve_namespaced_symbol(
+        &mut self,
+        ns: Option<&'src str>,
+        name: &'src str,
+        span: Span,
+        kind_label: &str,
+    ) -> Option<String> {
+        if let Some(alias) = ns {
+            let Some((target_file, prefix)) = self
+                .program
+                .namespaces
+                .get(&(self.current_file_idx, alias.to_string()))
+                .cloned()
+            else {
+                self.diags.push(Diagnostic::error(
+                    "E007",
+                    "Undefined Module Alias",
+                    format!("Unknown module alias `{alias}`."),
+                    format!("Import the module first with `import \"...\" as {alias}`."),
+                    span,
+                ));
+                return None;
+            };
+            let export_opt = self
+                .program
+                .module_exports
+                .get(&target_file)
+                .and_then(|m| m.get(name))
+                .copied();
+            match export_opt {
+                None => {
+                    self.diags.push(Diagnostic::error(
+                        "E007",
+                        "Undefined Symbol in Module",
+                        format!("Module `{alias}` has no {kind_label} named `{name}`."),
+                        format!("Check the spelling of `{name}` or mark it `pub` in `{alias}`."),
+                        span,
+                    ));
+                    return None;
+                }
+                Some(false) => {
+                    self.diags.push(Diagnostic::error(
+                        "E011",
+                        "Private Symbol Access",
+                        format!(
+                            "{kind_label} `{name}` in module `{alias}` is private and cannot be accessed outside its module."
+                        ),
+                        format!("Mark `{name}` with `pub` in the imported module to export it."),
+                        span,
+                    ));
+                    return None;
+                }
+                Some(true) => return Some(format!("{prefix}{name}")),
+            }
+        }
+        if let Some(prefix) = self.program.module_mangle_prefixes.get(&self.current_file_idx) {
+            return Some(format!("{prefix}{name}"));
+        }
+        Some(name.to_string())
     }
 
     fn resolve_type_spec(&mut self, spec: TypeSpec<'src>, span: Span) -> Option<Type> {
         match spec {
             TypeSpec::Known(ty) => Some(ty),
+            TypeSpec::Namespaced(ns, name) => {
+                let canon = self.resolve_namespaced_symbol(Some(ns), name, span, "Type")?;
+                if let Some((idx, _)) = self.enums.iter().enumerate().find(|(_, e)| e.name == canon) {
+                    Some(Type::Enum(idx as u16))
+                } else if let Some((idx, _)) = self.records.iter().enumerate().find(|(_, r)| r.name == canon) {
+                    Some(Type::Record(idx as u16))
+                } else {
+                    self.diags.push(Diagnostic::error(
+                        "E001",
+                        "Unknown Type",
+                        format!("Unknown type `{ns}.{name}`."),
+                        "Use a `pub enum` or `pub record` exported by the imported module.",
+                        span,
+                    ));
+                    None
+                }
+            }
             TypeSpec::Named(name) => {
                 if let Some((_, ty)) = self
                     .active_type_params
@@ -605,6 +779,15 @@ impl<'src> Checker<'src> {
                 {
                     return Some(*ty);
                 }
+                if let Some(prefix) = self.program.module_mangle_prefixes.get(&self.current_file_idx) {
+                    let mangled = format!("{prefix}{name}");
+                    if let Some((idx, _)) = self.enums.iter().enumerate().find(|(_, e)| e.name == mangled) {
+                        return Some(Type::Enum(idx as u16));
+                    }
+                    if let Some((idx, _)) = self.records.iter().enumerate().find(|(_, r)| r.name == mangled) {
+                        return Some(Type::Record(idx as u16));
+                    }
+                }
                 if let Some((idx, _)) = self
                     .enums
                     .iter()
@@ -612,16 +795,27 @@ impl<'src> Checker<'src> {
                     .find(|(_, e)| e.name == name)
                 {
                     Some(Type::Enum(idx as u16))
+                } else if let Some((idx, _)) = self
+                    .records
+                    .iter()
+                    .enumerate()
+                    .find(|(_, r)| r.name == name)
+                {
+                    Some(Type::Record(idx as u16))
                 } else {
                     self.diags.push(Diagnostic::error(
                         "E001",
                         "Unknown Type",
                         format!("Unknown type `{name}`."),
-                        "Use `TEXT`, `NUMBER`, `FLAG`, `LIST<...>`, `MAP<TEXT, ...>`, or a declared `enum` name.",
+                        "Use `TEXT`, `NUMBER`, `FLAG`, `LIST<...>`, `MAP<TEXT, ...>`, or a declared `enum`/`record` name.",
                         span,
                     ));
                     None
                 }
+            }
+            TypeSpec::Option(inner_spec) => {
+                let inner_ty = self.resolve_scalar_type_spec(inner_spec, span)?;
+                Some(Type::Option(inner_ty))
             }
             TypeSpec::Result(ok_spec, err_spec) => {
                 let ok_ty = self.resolve_scalar_type_spec(ok_spec, span)?;
@@ -630,6 +824,14 @@ impl<'src> Checker<'src> {
                     ok: ok_ty,
                     err: err_ty,
                 })
+            }
+            TypeSpec::Tuple(spec_id) => {
+                let specs = self.program.tuple_type_specs.get(spec_id as usize)?.clone();
+                let mut tys = Vec::with_capacity(specs.len());
+                for s in specs {
+                    tys.push(self.resolve_type_spec(s, span)?);
+                }
+                Some(Type::Tuple(self.intern_tuple(tys)))
             }
         }
     }
@@ -643,6 +845,9 @@ impl<'src> Checker<'src> {
             crate::ast::ScalarTypeSpec::Known(ty) => ty,
             crate::ast::ScalarTypeSpec::Named(name) => {
                 self.resolve_type_spec(TypeSpec::Named(name), span)?
+            }
+            crate::ast::ScalarTypeSpec::Namespaced(ns, name) => {
+                self.resolve_type_spec(TypeSpec::Namespaced(ns, name), span)?
             }
         };
         crate::ast::ScalarType::from_type(ty).or_else(|| {
@@ -659,7 +864,7 @@ impl<'src> Checker<'src> {
     }
 
     fn resolve_scalar_type_spec_silent(
-        &self,
+        &mut self,
         spec: crate::ast::ScalarTypeSpec<'src>,
     ) -> Option<crate::ast::ScalarType> {
         let ty = match spec {
@@ -667,13 +872,20 @@ impl<'src> Checker<'src> {
             crate::ast::ScalarTypeSpec::Named(name) => {
                 self.resolve_type_spec_silent(TypeSpec::Named(name))?
             }
+            crate::ast::ScalarTypeSpec::Namespaced(ns, name) => {
+                self.resolve_type_spec_silent(TypeSpec::Namespaced(ns, name))?
+            }
         };
         crate::ast::ScalarType::from_type(ty)
     }
 
-    fn resolve_type_spec_silent(&self, spec: TypeSpec<'src>) -> Option<Type> {
+    fn resolve_type_spec_silent(&mut self, spec: TypeSpec<'src>) -> Option<Type> {
         match spec {
             TypeSpec::Known(ty) => Some(ty),
+            TypeSpec::Option(inner_spec) => {
+                let inner_ty = self.resolve_scalar_type_spec_silent(inner_spec)?;
+                Some(Type::Option(inner_ty))
+            }
             TypeSpec::Result(ok_spec, err_spec) => {
                 let ok_ty = self.resolve_scalar_type_spec_silent(ok_spec)?;
                 let err_ty = self.resolve_scalar_type_spec_silent(err_spec)?;
@@ -681,6 +893,33 @@ impl<'src> Checker<'src> {
                     ok: ok_ty,
                     err: err_ty,
                 })
+            }
+            TypeSpec::Tuple(spec_id) => {
+                let specs = self.program.tuple_type_specs.get(spec_id as usize)?.clone();
+                let mut tys = Vec::with_capacity(specs.len());
+                for s in specs {
+                    tys.push(self.resolve_type_spec_silent(s)?);
+                }
+                Some(Type::Tuple(self.intern_tuple(tys)))
+            }
+            TypeSpec::Namespaced(ns, name) => {
+                let (_, prefix) = self
+                    .program
+                    .namespaces
+                    .get(&(self.current_file_idx, ns.to_string()))?;
+                let mangled = format!("{prefix}{name}");
+                self.enums
+                    .iter()
+                    .enumerate()
+                    .find(|(_, e)| e.name == mangled)
+                    .map(|(idx, _)| Type::Enum(idx as u16))
+                    .or_else(|| {
+                        self.records
+                            .iter()
+                            .enumerate()
+                            .find(|(_, r)| r.name == mangled)
+                            .map(|(idx, _)| Type::Record(idx as u16))
+                    })
             }
             TypeSpec::Named(name) => {
                 if let Some((_, ty)) = self
@@ -691,11 +930,27 @@ impl<'src> Checker<'src> {
                 {
                     return Some(*ty);
                 }
+                if let Some(prefix) = self.program.module_mangle_prefixes.get(&self.current_file_idx) {
+                    let mangled = format!("{prefix}{name}");
+                    if let Some((idx, _)) = self.enums.iter().enumerate().find(|(_, e)| e.name == mangled) {
+                        return Some(Type::Enum(idx as u16));
+                    }
+                    if let Some((idx, _)) = self.records.iter().enumerate().find(|(_, r)| r.name == mangled) {
+                        return Some(Type::Record(idx as u16));
+                    }
+                }
                 self.enums
                     .iter()
                     .enumerate()
                     .find(|(_, e)| e.name == name)
                     .map(|(idx, _)| Type::Enum(idx as u16))
+                    .or_else(|| {
+                        self.records
+                            .iter()
+                            .enumerate()
+                            .find(|(_, r)| r.name == name)
+                            .map(|(idx, _)| Type::Record(idx as u16))
+                    })
             }
         }
     }
@@ -732,13 +987,15 @@ impl<'src> Checker<'src> {
     fn register_enums(&mut self, root_ids: &[StmtId]) {
         for &id in root_ids {
             if let StmtKind::Enum {
+                is_pub: _,
                 name,
                 name_span,
                 variants,
                 derive,
             } = self.program.stmt(id).kind.clone()
             {
-                if let Some(prev_idx) = self.enums.iter().position(|e| e.name == name) {
+                let canon = self.mangled_root_name(id, name);
+                if let Some(prev_idx) = self.enums.iter().position(|e| e.name == canon) {
                     let prev_line = self.enum_spans[prev_idx].line;
                     self.diags.push(Diagnostic::error(
                         "E008",
@@ -769,7 +1026,7 @@ impl<'src> Checker<'src> {
                     }
                 }
                 self.enums.push(EnumDef {
-                    name: name.to_string(),
+                    name: canon,
                     variants: unique_variants,
                     derive,
                 });
@@ -778,10 +1035,76 @@ impl<'src> Checker<'src> {
         }
     }
 
+    fn register_records(&mut self, root_ids: &[StmtId]) {
+        let mut pending: Vec<(StmtId, usize, String, Vec<crate::ast::RecordFieldDecl<'src>>)> =
+            Vec::new();
+        for &id in root_ids {
+            if let StmtKind::Record {
+                is_pub: _,
+                name,
+                name_span,
+                fields,
+            } = self.program.stmt(id).kind.clone()
+            {
+                let canon = self.mangled_root_name(id, name);
+                if let Some(prev_idx) = self.records.iter().position(|r| r.name == canon) {
+                    let prev_line = self.record_spans[prev_idx].line;
+                    self.diags.push(Diagnostic::error(
+                        "E008",
+                        "Duplicate Record Definition",
+                        format!("Record `{name}` was already defined on line {prev_line}."),
+                        "Give each `record` a unique name.",
+                        name_span,
+                    ));
+                    continue;
+                }
+                let rec_idx = self.records.len();
+                self.records.push(crate::ast::RecordDef {
+                    name: canon,
+                    fields: Vec::with_capacity(fields.len()),
+                });
+                self.record_spans.push(name_span);
+                pending.push((id, rec_idx, name.to_string(), fields));
+            }
+        }
+        let saved_fidx = self.current_file_idx;
+        for (id, rec_idx, rec_name, fields) in pending {
+            if let Some(&fidx) = self.program.stmt_owner.get(&id.0) {
+                self.current_file_idx = fidx;
+            }
+            let mut seen_fields: Vec<(&'src str, Span)> = Vec::with_capacity(fields.len());
+            let mut resolved_fields = Vec::with_capacity(fields.len());
+            for f in fields {
+                if let Some((_, prev_sp)) = seen_fields.iter().find(|&&(n, _)| n == f.name) {
+                    self.diags.push(Diagnostic::error(
+                        "E008",
+                        "Duplicate Record Field",
+                        format!(
+                            "Field `{}` is declared multiple times in record `{rec_name}` (first on line {}).",
+                            f.name, prev_sp.line
+                        ),
+                        "Give each field inside a `record` a unique name.",
+                        f.name_span,
+                    ));
+                    continue;
+                }
+                seen_fields.push((f.name, f.name_span));
+                let fty = self.resolve_type_spec(f.ty, f.ty_span).unwrap_or(Type::Text);
+                resolved_fields.push(crate::ast::RecordField {
+                    name: f.name.to_string(),
+                    ty: fty,
+                });
+            }
+            self.records[rec_idx].fields = resolved_fields;
+        }
+        self.current_file_idx = saved_fidx;
+    }
+
     fn register_tasks(&mut self, root_ids: &[StmtId]) {
         for &id in root_ids {
             if let StmtKind::Task {
                 attrs,
+                is_pub: _,
                 name,
                 name_span,
                 generics,
@@ -791,7 +1114,12 @@ impl<'src> Checker<'src> {
                 body,
             } = self.program.stmt(id).kind.clone()
             {
-                if let Some(prev) = self.tasks.iter().find(|t| t.name == name) {
+                let prev_fidx = self.current_file_idx;
+                if let Some(&fidx) = self.program.stmt_owner.get(&id.0) {
+                    self.current_file_idx = fidx;
+                }
+                let canon = self.mangled_root_name(id, name);
+                if let Some(prev) = self.tasks.iter().find(|t| t.canon_name == canon) {
                     let prev_line = prev.span.line;
                     self.diags.push(Diagnostic::error(
                         "E008",
@@ -813,6 +1141,7 @@ impl<'src> Checker<'src> {
                     });
                     self.tasks.push(TaskSig {
                         name,
+                        canon_name: canon,
                         span: name_span,
                         generics,
                         raw_params: params,
@@ -844,6 +1173,7 @@ impl<'src> Checker<'src> {
                     }
                     self.tasks.push(TaskSig {
                         name,
+                        canon_name: canon,
                         span: name_span,
                         generics,
                         raw_params: params,
@@ -859,6 +1189,7 @@ impl<'src> Checker<'src> {
                         move_only: attrs.move_only || attrs.must_close,
                     });
                 }
+                self.current_file_idx = prev_fidx;
             }
         }
     }
@@ -874,7 +1205,10 @@ impl<'src> Checker<'src> {
     fn lookup(&self, name: &str) -> Option<usize> {
         for scope in self.scopes.iter().rev() {
             for &sym_idx in scope.iter().rev() {
-                if self.symbols[sym_idx].name == name {
+                if self.symbols[sym_idx].name == name
+                    && (self.sym_owner_file[sym_idx].is_none()
+                        || self.sym_owner_file[sym_idx] == Some(self.current_file_idx))
+                {
                     return Some(sym_idx);
                 }
             }
@@ -884,10 +1218,11 @@ impl<'src> Checker<'src> {
 
     fn lookup_in_current_scope(&self, name: &str) -> Option<usize> {
         self.scopes.last().and_then(|scope| {
-            scope
-                .iter()
-                .copied()
-                .find(|&idx| self.symbols[idx].name == name)
+            scope.iter().copied().find(|&idx| {
+                self.symbols[idx].name == name
+                    && (self.sym_owner_file[idx].is_none()
+                        || self.sym_owner_file[idx] == Some(self.current_file_idx))
+            })
         })
     }
 
@@ -922,7 +1257,18 @@ impl<'src> Checker<'src> {
         self.sym_must_close.push(None);
         self.sym_move_only.push(false);
         self.sym_moved.push(None);
+        let owner_file = if self.scopes.len() == 1
+            && self
+                .program
+                .module_mangle_prefixes
+                .contains_key(&self.current_file_idx)
+        {
+            Some(self.current_file_idx)
+        } else {
+            None
+        };
         self.sym_init.push(InitState::Init);
+        self.sym_owner_file.push(owner_file);
         if let Some(scope) = self.scopes.last_mut() {
             scope.push(idx);
         }
@@ -1392,11 +1738,21 @@ impl<'src> Checker<'src> {
     }
 
     fn check_stmt(&mut self, stmt_id: StmtId, depth: usize) {
+        let prev_fidx = self.current_file_idx;
+        if let Some(&fidx) = self.program.stmt_owner.get(&stmt_id.0) {
+            self.current_file_idx = fidx;
+        }
+        self.check_stmt_inner(stmt_id, depth);
+        self.current_file_idx = prev_fidx;
+    }
+
+    fn check_stmt_inner(&mut self, stmt_id: StmtId, depth: usize) {
         let stmt = self.program.stmt(stmt_id).clone();
         match stmt.kind {
             StmtKind::Decl {
                 mutable,
                 is_const,
+                is_pub: _,
                 name,
                 name_span,
                 declared_ty,
@@ -1409,7 +1765,12 @@ impl<'src> Checker<'src> {
                         if let Some(cv) =
                             self.eval_const_expr(val_id, &mut std::collections::HashSet::new())
                         {
-                            self.const_values.insert(name, cv);
+                            let canon = self.mangled_root_name(stmt_id, name);
+                            if canon != name {
+                                self.namespaced_const_values.insert(canon, cv);
+                            } else {
+                                self.const_values.insert(name, cv);
+                            }
                         }
                     }
                     let eval = self.check_expr(val_id);
@@ -1433,6 +1794,11 @@ impl<'src> Checker<'src> {
                     let final_ty = match (resolved_declared_ty, eval.ty) {
                         (Some((ann_ty, _)), Some(val_ty)) => {
                             if val_ty == Type::List(None) && matches!(ann_ty, Type::List(Some(_))) {
+                                self.expr_types[val_id.0 as usize] = ann_ty;
+                                Some(ann_ty)
+                            } else if matches!(self.program.expr(val_id).kind, ExprKind::OptionNone)
+                                && matches!(ann_ty, Type::Option(_))
+                            {
                                 self.expr_types[val_id.0 as usize] = ann_ty;
                                 Some(ann_ty)
                             } else if ann_ty == Type::Slice && val_ty == Type::Text {
@@ -1552,6 +1918,22 @@ impl<'src> Checker<'src> {
             } => {
                 let eval = value.map(|v| self.check_expr(v));
                 let Some(sym_idx) = self.lookup(name) else {
+                    if let Some((pending_name, op_label)) = self.pending_success_target {
+                        if pending_name == name {
+                            self.diags.push(Diagnostic::error(
+                                "E007",
+                                "Binding Not In Scope Inside `or:`",
+                                format!(
+                                    "Binding `{name}` is only defined on the success path of `{op_label}` and is not in scope inside its `or:` block."
+                                ),
+                                format!(
+                                    "Declare `mut {name}: ...` before `{op_label}` to update it in `or:`, or use inline `{name}: {op_label} ... or <fallback>`."
+                                ),
+                                name_span,
+                            ));
+                            return;
+                        }
+                    }
                     self.diags.push(Diagnostic::error(
                         "E007",
                         "Undefined Variable",
@@ -1645,7 +2027,12 @@ impl<'src> Checker<'src> {
                     }
                     AssignOp::Set => {
                         if let Some(ExprEval { ty: Some(rhs_ty), tainted }) = eval {
-                            if rhs_ty != sym_ty {
+                            if rhs_ty == Type::List(None) && matches!(sym_ty, Type::List(Some(_))) {
+                                if let Some(val_id) = value {
+                                    self.expr_types[val_id.0 as usize] = sym_ty;
+                                }
+                                self.symbols[sym_idx].tainted |= tainted;
+                            } else if rhs_ty != sym_ty {
                                 let rhs_str = self.fmt_ty(rhs_ty);
                                 let sym_str = self.fmt_ty(sym_ty);
                                 self.diags.push(Diagnostic::error(
@@ -1721,6 +2108,75 @@ impl<'src> Checker<'src> {
                 self.check_guard_with_target(&guard, "to number", stmt.span, depth, Some(Type::Number));
                 // Numeric parsing sanitizes taint.
                 self.check_arrow_target(target, target_span, Type::Number, false, "to number");
+            }
+
+            StmtKind::ToText {
+                source,
+                source_span,
+                target,
+                target_span,
+            } => {
+                let mut tainted = false;
+                if let Some(src_idx) = self.lookup(source) {
+                    self.sym_reads[src_idx] += 1;
+                    let src_ty = self.symbols[src_idx].ty;
+                    match src_ty {
+                        Type::Number | Type::Flag => {}
+                        Type::Text | Type::Slice => {
+                            tainted = self.symbols[src_idx].tainted;
+                        }
+                        _ => {
+                            self.diags.push(Diagnostic::error(
+                                "E001",
+                                "Strict Type Lock Violation",
+                                format!("`to text` expects a NUMBER, FLAG, or TEXT variable, but `{source}` is {src_ty}."),
+                                "Pass a NUMBER, FLAG, or TEXT variable into `to text [...]`.",
+                                source_span,
+                            ));
+                        }
+                    }
+                } else {
+                    self.diags.push(Diagnostic::error(
+                        "E007",
+                        "Undefined Variable",
+                        format!("Source variable `[{source}]` is not declared."),
+                        format!("Declare `{source}` before converting with `to text`."),
+                        source_span,
+                    ));
+                }
+                self.check_arrow_target(target, target_span, Type::Text, tainted, "to text");
+            }
+
+            StmtKind::ToFlag {
+                source,
+                source_span,
+                target,
+                target_span,
+                guard,
+            } => {
+                if let Some(src_idx) = self.lookup(source) {
+                    self.sym_reads[src_idx] += 1;
+                    let src_ty = self.symbols[src_idx].ty;
+                    if src_ty != Type::Text && src_ty != Type::Slice {
+                        self.diags.push(Diagnostic::error(
+                            "E001",
+                            "Strict Type Lock Violation",
+                            format!("`to flag` expects a TEXT variable, but `{source}` is {src_ty}."),
+                            "Pass a TEXT variable into `to flag [...]`.",
+                            source_span,
+                        ));
+                    }
+                } else {
+                    self.diags.push(Diagnostic::error(
+                        "E007",
+                        "Undefined Variable",
+                        format!("Source variable `[{source}]` is not declared."),
+                        format!("Declare `{source}` or read it with `ask` before converting."),
+                        source_span,
+                    ));
+                }
+                self.check_guard_with_target(&guard, "to flag", stmt.span, depth, Some(Type::Flag));
+                self.check_arrow_target(target, target_span, Type::Flag, false, "to flag");
             }
 
             StmtKind::Show { value } => {
@@ -1954,10 +2410,39 @@ impl<'src> Checker<'src> {
                 item_span,
                 list,
                 list_span,
+                list_expr,
                 body,
             } => {
                 self.clear_unread_writes();
-                let (item_ty, list_tainted) = if let Some(list_idx) = self.lookup(list) {
+                let (item_ty, list_tainted) = if let Some(eid) = list_expr {
+                    let eval = self.check_expr(eid);
+                    match eval.ty {
+                        Some(Type::List(Some(et))) => (et.to_type(), eval.tainted),
+                        Some(Type::MapText | Type::MapNumber) => (Type::Text, eval.tainted),
+                        Some(Type::Slice | Type::Text) => (Type::Slice, eval.tainted),
+                        Some(Type::List(None)) => {
+                            self.diags.push(Diagnostic::error(
+                                "E001",
+                                "Strict Type Lock Violation",
+                                "Cannot iterate over an empty list expression because its element type is still unknown (`[]`).",
+                                "Initialize the list with typed items before iterating.",
+                                list_span,
+                            ));
+                            return;
+                        }
+                        Some(other) => {
+                            self.diags.push(Diagnostic::error(
+                                "E001",
+                                "Strict Type Lock Violation",
+                                format!("`each` requires a LIST, MAP, TEXT, or SLICE to iterate over, found {other}."),
+                                "Pass a LIST, MAP, TEXT, or SLICE expression after `in`.",
+                                list_span,
+                            ));
+                            return;
+                        }
+                        None => return,
+                    }
+                } else if let Some(list_idx) = self.lookup(list) {
                     self.mark_sym_read(list_idx);
                     self.sym_each_reads[list_idx] += 1;
                     let (list_ty, tainted) =
@@ -2038,6 +2523,7 @@ impl<'src> Checker<'src> {
                 var_span,
                 start,
                 end,
+                inclusive: _,
                 body,
             } => {
                 self.clear_unread_writes();
@@ -2336,7 +2822,15 @@ impl<'src> Checker<'src> {
                     }
                 }
                 // Tainted LIST<TEXT> values are explicitly permitted here because execvp bypasses the shell.
-                self.check_guard(&guard, "capture exec", stmt.span, depth);
+                let prev_pending = self.pending_success_target;
+                if let Some(existing_idx) = self.lookup(target) {
+                    self.last_unread_write[existing_idx] = None;
+                    self.pending_success_target = None;
+                } else {
+                    self.pending_success_target = Some((target, "capture exec"));
+                }
+                self.check_guard_with_target(&guard, "capture exec", stmt.span, depth, Some(Type::Text));
+                self.pending_success_target = prev_pending;
                 // Captured command output is external untrusted data.
                 self.check_arrow_target(target, target_span, Type::Text, true, "capture exec");
             }
@@ -2382,6 +2876,7 @@ impl<'src> Checker<'src> {
 
             StmtKind::Task {
                 attrs,
+                is_pub: _,
                 name,
                 name_span,
                 generics,
@@ -2445,7 +2940,41 @@ impl<'src> Checker<'src> {
                     Some((resolved_return_ty, return_span.unwrap_or(name_span)));
                 self.current_task_tainted_return = false;
 
-                for (p_name, p_ty, p_span) in &resolved_params {
+                let mut seen_default = false;
+                for (p_idx, (p_name, p_ty, p_span)) in resolved_params.iter().enumerate() {
+                    let p_def = params.get(p_idx).and_then(|p| p.default);
+                    if let Some(def_id) = p_def {
+                        seen_default = true;
+                        let def_ev = self.check_expr(def_id);
+                        if let Some(got_ty) = def_ev.ty {
+                            if got_ty == Type::List(None) && matches!(*p_ty, Type::List(Some(_))) {
+                                self.expr_types[def_id.0 as usize] = *p_ty;
+                            } else if got_ty != *p_ty && !(*p_ty == Type::Slice && got_ty == Type::Text) {
+                                let exp_s = self.fmt_ty(*p_ty);
+                                let got_s = self.fmt_ty(got_ty);
+                                self.diags.push(Diagnostic::error(
+                                    "E001",
+                                    "Default Parameter Type Mismatch",
+                                    format!(
+                                        "Default value for parameter `{p_name}` of task `{name}` expects {exp_s}, got {got_s}."
+                                    ),
+                                    format!("Provide a {exp_s} default expression for `{p_name}`."),
+                                    self.program.expr(def_id).span,
+                                ));
+                            }
+                        }
+                    } else if seen_default {
+                        self.diags.push(Diagnostic::error(
+                            "E001",
+                            "Non-Default Parameter After Default Parameter",
+                            format!(
+                                "Parameter `{p_name}` in task `{name}` has no default value, but follows a parameter that does."
+                            ),
+                            "Move required parameters before parameters with `= <default>`, or add a default value.",
+                            *p_span,
+                        ));
+                    }
+                    let is_mut = params.get(p_idx).is_some_and(|p| p.is_mut);
                     if self.lookup_in_current_scope(p_name).is_some() {
                         self.diags.push(Diagnostic::error(
                             "E008",
@@ -2455,14 +2984,17 @@ impl<'src> Checker<'src> {
                             *p_span,
                         ));
                     } else {
-                        self.declare(Symbol {
+                        let sym_idx = self.declare(Symbol {
                             name: p_name,
                             ty: *p_ty,
-                            mutable: false,
+                            mutable: is_mut,
                             tainted: false,
                             scope: self.current_scope_label.clone(),
                             span: *p_span,
                         });
+                        if is_mut {
+                            self.last_unread_write[sym_idx] = None;
+                        }
                     }
                 }
 
@@ -2612,6 +3144,187 @@ impl<'src> Checker<'src> {
                 }
             }
 
+            StmtKind::Record { name_span, .. } => {
+                if depth > 0 {
+                    self.diags.push(Diagnostic::error(
+                        "E010",
+                        "`record` Must Be Top-Level",
+                        "`record` definitions cannot be nested inside blocks.",
+                        "Move this `record` definition to the top level of the file.",
+                        name_span,
+                    ));
+                }
+            }
+
+            StmtKind::TupleDestruct { targets, value } => {
+                let val_ev = self.check_expr(value);
+                match val_ev.ty {
+                    Some(Type::Tuple(tid)) => {
+                        let elems = self.tuples[tid as usize].clone();
+                        if elems.len() != targets.len() {
+                            self.diags.push(Diagnostic::error(
+                                "E001",
+                                "Tuple Destructuring Arity Mismatch",
+                                format!(
+                                    "Tuple has {} element(s), but destructuring pattern binds {}.",
+                                    elems.len(),
+                                    targets.len()
+                                ),
+                                format!("Provide {} target(s) in `(...)`.", elems.len()),
+                                stmt.span,
+                            ));
+                        } else {
+                            for ((tname, tspan), ety) in targets.into_iter().zip(elems.into_iter()) {
+                                if tname == "_" {
+                                    continue;
+                                }
+                                if let Some(prev) = self.lookup_in_current_scope(tname) {
+                                    let prev_line = self.symbols[prev].span.line;
+                                    self.diags.push(Diagnostic::error(
+                                        "E008",
+                                        "Duplicate Variable Declaration",
+                                        format!(
+                                            "Variable `{tname}` was already declared in this scope on line {prev_line}."
+                                        ),
+                                        format!("Use a distinct variable name instead of `{tname}`."),
+                                        tspan,
+                                    ));
+                                } else {
+                                    let sym_idx = self.declare(Symbol {
+                                        name: tname,
+                                        ty: ety,
+                                        mutable: false,
+                                        tainted: val_ev.tainted,
+                                        scope: self.current_scope_label.clone(),
+                                        span: tspan,
+                                    });
+                                    self.last_unread_write[sym_idx] = None;
+                                }
+                            }
+                        }
+                    }
+                    Some(other) => {
+                        let os = self.fmt_ty(other);
+                        self.diags.push(Diagnostic::error(
+                            "E001",
+                            "Tuple Destructuring Type Mismatch",
+                            format!("Cannot destructure {os} as a tuple."),
+                            "Tuple destructuring `(a, b): ...` requires a tuple expression.",
+                            self.program.expr(value).span,
+                        ));
+                    }
+                    None => {}
+                }
+            }
+
+            StmtKind::FieldAssign {
+                target,
+                target_span,
+                field,
+                field_span,
+                op,
+                value,
+            } => {
+                let val_eval = value.map(|v| self.check_expr(v));
+                if let Some(sym_idx) = self.lookup(target) {
+                    if !self.symbols[sym_idx].mutable {
+                        self.diags.push(Diagnostic::error(
+                            "E002",
+                            "Immutable Record Mutation",
+                            format!("Cannot mutate field `{field}` of immutable variable `{target}`."),
+                            format!("Declare `{target}` with `mut` (`mut {target}: ...`)."),
+                            target_span,
+                        ));
+                    }
+                    let sym_ty = self.symbols[sym_idx].ty;
+                    self.sym_reads[sym_idx] += 1;
+                    self.sym_writes[sym_idx] += 1;
+                    self.last_unread_write[sym_idx] = None;
+                    match sym_ty {
+                        Type::Record(rec_id) => {
+                            let rec = self.records[rec_id as usize].clone();
+                            if let Some(f) = rec.fields.iter().find(|f| f.name == field) {
+                                let fty = f.ty;
+                                match op {
+                                    AssignOp::Inc => {
+                                        if fty != Type::Number {
+                                            let fs = self.fmt_ty(fty);
+                                            self.diags.push(Diagnostic::error(
+                                                "E001",
+                                                "Strict Type Lock Violation",
+                                                format!("`++` requires a NUMBER field, but `{}.{field}` is {fs}.", rec.name),
+                                                "Only increment NUMBER fields.",
+                                                field_span,
+                                            ));
+                                        }
+                                    }
+                                    AssignOp::AddAssign => {
+                                        if let Some(ev) = val_eval {
+                                            if let Some(vt) = ev.ty {
+                                                if fty != vt || (fty != Type::Number && fty != Type::Text) {
+                                                    let fs = self.fmt_ty(fty);
+                                                    let vs = self.fmt_ty(vt);
+                                                    self.diags.push(Diagnostic::error(
+                                                        "E001",
+                                                        "Strict Type Lock Violation",
+                                                        format!("Cannot apply `+=` of {vs} to {fs} field `{field}`."),
+                                                        format!("Provide a {fs} value."),
+                                                        field_span,
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                    }
+                                    AssignOp::Set => {
+                                        if let Some(ev) = val_eval {
+                                            if let Some(vt) = ev.ty {
+                                                if vt != fty {
+                                                    let fs = self.fmt_ty(fty);
+                                                    let vs = self.fmt_ty(vt);
+                                                    self.diags.push(Diagnostic::error(
+                                                        "E001",
+                                                        "Strict Type Lock Violation",
+                                                        format!("Field `{field}` has type {fs}, cannot assign {vs}."),
+                                                        format!("Assign a {fs} expression to `{target}.{field}`."),
+                                                        field_span,
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                self.diags.push(Diagnostic::error(
+                                    "E007",
+                                    "Unknown Record Field",
+                                    format!("Record `{}` has no field `{field}`.", rec.name),
+                                    "Check the field name in the `record` definition.",
+                                    field_span,
+                                ));
+                            }
+                        }
+                        other => {
+                            let os = self.fmt_ty(other);
+                            self.diags.push(Diagnostic::error(
+                                "E001",
+                                "Field Assignment on Non-Record",
+                                format!("Cannot assign field `{field}` on `{target}` of type {os}."),
+                                "Field assignment is only valid on `record` values.",
+                                target_span,
+                            ));
+                        }
+                    }
+                } else {
+                    self.diags.push(Diagnostic::error(
+                        "E007",
+                        "Undefined Variable",
+                        format!("Variable `{target}` is not declared."),
+                        format!("Declare `mut {target}: ...` before mutating `{target}.{field}`."),
+                        target_span,
+                    ));
+                }
+            }
+
             StmtKind::Contract { name_span, .. } => {
                 if depth > 0 {
                     self.diags.push(Diagnostic::error(
@@ -2653,13 +3366,34 @@ impl<'src> Checker<'src> {
                                 MatchPattern::Wildcard(_) => {
                                     seen_wildcard = true;
                                 }
+                                MatchPattern::OptionSome { bind_span, .. }
+                                | MatchPattern::OptionNone(bind_span) => {
+                                    self.diags.push(Diagnostic::error(
+                                        "E001",
+                                        "Strict Type Lock Violation",
+                                        format!("`match` target has enum type `{expected_name}`, cannot match against `Option` pattern."),
+                                        format!("Match against `{expected_name}.<VARIANT>` or `_`."),
+                                        bind_span,
+                                    ));
+                                }
                                 MatchPattern::EnumVariant {
+                                    namespace,
                                     enum_name,
                                     enum_span,
                                     variant_name,
                                     variant_span,
                                 } => {
-                                    if enum_name != expected_name {
+                                    let resolved_ename = self.resolve_namespaced_symbol(
+                                        namespace,
+                                        enum_name,
+                                        enum_span,
+                                        "Enum",
+                                    );
+                                    let matches_enum = resolved_ename
+                                        .as_deref()
+                                        .is_some_and(|rn| rn == expected_name)
+                                        || (namespace.is_none() && enum_name == expected_name);
+                                    if !matches_enum {
                                         self.diags.push(Diagnostic::error(
                                             "E001",
                                             "Strict Type Lock Violation",
@@ -2766,6 +3500,86 @@ impl<'src> Checker<'src> {
                             }
                         }
                     }
+                    Some(Type::Option(inner)) => {
+                        let inner_ty = inner.to_type();
+                        let mut seen_some = false;
+                        let mut seen_none = false;
+                        let mut seen_wildcard = false;
+                        let before_init = self.sym_init.clone();
+                        let mut arm_inits: Vec<Vec<InitState>> = Vec::new();
+                        for arm in arms {
+                            if seen_wildcard {
+                                self.diags.push(Diagnostic::warning(
+                                    "W004",
+                                    "Unreachable Match Arm",
+                                    "This `match` arm follows the wildcard `_` arm and can never match.",
+                                    "Remove this unreachable arm or move it before `_`.",
+                                    arm.span,
+                                ));
+                            }
+                            self.push_scope();
+                            match arm.pattern {
+                                MatchPattern::Wildcard(_) => {
+                                    seen_wildcard = true;
+                                }
+                                MatchPattern::OptionSome { bind, bind_span } => {
+                                    seen_some = true;
+                                    if bind != "_" {
+                                        let sym_idx = self.declare(Symbol {
+                                            name: bind,
+                                            ty: inner_ty,
+                                            mutable: false,
+                                            tainted: target_eval.tainted,
+                                            scope: self.current_scope_label.clone(),
+                                            span: bind_span,
+                                        });
+                                        self.last_unread_write[sym_idx] = None;
+                                    }
+                                }
+                                MatchPattern::OptionNone(_) => {
+                                    seen_none = true;
+                                }
+                                _ => {
+                                    self.diags.push(Diagnostic::error(
+                                        "E001",
+                                        "Strict Type Lock Violation",
+                                        "`match` on `Option<T>` only supports `Some(val)`, `None`, or `_`.",
+                                        "Write `Some(v) -> ...` and `None -> ...`.",
+                                        arm.span,
+                                    ));
+                                }
+                            }
+                            self.sym_init = before_init.clone();
+                            self.check_block(&arm.body, next_depth);
+                            arm_inits.push(self.sym_init.clone());
+                            self.pop_scope();
+                        }
+                        if !arm_inits.is_empty() && (seen_wildcard || (seen_some && seen_none)) {
+                            for i in 0..self.sym_init.len() {
+                                if arm_inits.iter().all(|s| i < s.len() && s[i] == InitState::Init) {
+                                    self.sym_init[i] = InitState::Init;
+                                }
+                            }
+                        } else {
+                            self.sym_init = before_init;
+                        }
+                        if !seen_wildcard && !(seen_some && seen_none) {
+                            let mut missing = Vec::new();
+                            if !seen_some {
+                                missing.push("Some(...)");
+                            }
+                            if !seen_none {
+                                missing.push("None");
+                            }
+                            self.diags.push(Diagnostic::error(
+                                "E013",
+                                "Non-Exhaustive `match`",
+                                format!("`match` on `Option` does not cover: {}.", missing.join(", ")),
+                                "Handle both `Some(...)` and `None`, or add `_ -> ...`.",
+                                stmt.span,
+                            ));
+                        }
+                    }
                     Some(Type::Number) => {
                         let mut seen_nums: Vec<f64> = Vec::new();
                         let mut seen_wildcard = false;
@@ -2805,11 +3619,13 @@ impl<'src> Checker<'src> {
                                         enum_span,
                                     ));
                                 }
-                                MatchPattern::Text { span, .. } => {
+                                MatchPattern::Text { span, .. }
+                                | MatchPattern::OptionSome { bind_span: span, .. }
+                                | MatchPattern::OptionNone(span) => {
                                     self.diags.push(Diagnostic::error(
                                         "E001",
                                         "Strict Type Lock Violation",
-                                        "`match` target has type NUMBER, cannot match against a TEXT pattern.",
+                                        "`match` target has type NUMBER, cannot match against a non-NUMBER pattern.",
                                         "Use NUMBER literals (`0 -> ...`) or `_ -> ...`.",
                                         span,
                                     ));
@@ -2850,11 +3666,13 @@ impl<'src> Checker<'src> {
                                         seen_texts.push(value);
                                     }
                                 }
-                                MatchPattern::Num { span, .. } => {
+                                MatchPattern::Num { span, .. }
+                                | MatchPattern::OptionSome { bind_span: span, .. }
+                                | MatchPattern::OptionNone(span) => {
                                     self.diags.push(Diagnostic::error(
                                         "E001",
                                         "Strict Type Lock Violation",
-                                        "`match` target has type TEXT, cannot match against a NUMBER pattern.",
+                                        "`match` target has type TEXT, cannot match against a non-TEXT pattern.",
                                         "Use TEXT literals (`\"ok\" -> ...`) or `_ -> ...`.",
                                         span,
                                     ));
@@ -2908,9 +3726,19 @@ impl<'src> Checker<'src> {
                 self.check_depth(next_depth, stmt.span, "`let ... else` block");
                 let target_eval = self.check_expr(expr);
                 match (target_eval.ty, pattern) {
-                    (Some(Type::Enum(enum_id)), MatchPattern::EnumVariant { enum_name, enum_span, variant_name, variant_span }) => {
+                    (Some(Type::Enum(enum_id)), MatchPattern::EnumVariant { namespace, enum_name, enum_span, variant_name, variant_span }) => {
+                        let resolved_ename = self.resolve_namespaced_symbol(
+                            namespace,
+                            enum_name,
+                            enum_span,
+                            "Enum",
+                        );
                         let expected_name = &self.enums[enum_id as usize].name;
-                        if enum_name != expected_name {
+                        let matches_enum = resolved_ename
+                            .as_deref()
+                            .is_some_and(|rn| rn == expected_name)
+                            || (namespace.is_none() && enum_name == expected_name);
+                        if !matches_enum {
                             self.diags.push(Diagnostic::error(
                                 "E001",
                                 "Strict Type Lock Violation",
@@ -2956,8 +3784,22 @@ impl<'src> Checker<'src> {
                 }
             }
 
-            StmtKind::Do { name, name_span } => {
-                let sig = self.tasks.iter().find(|t| t.name == name);
+            StmtKind::Do {
+                namespace,
+                name,
+                name_span,
+            } => {
+                let Some(canon) = self.resolve_namespaced_symbol(namespace, name, name_span, "Task") else {
+                    return;
+                };
+                if canon != name {
+                    self.mono_stmt_call_targets.insert(stmt_id.0, canon.clone());
+                }
+                let sig = self
+                    .tasks
+                    .iter()
+                    .find(|t| t.canon_name == canon)
+                    .or_else(|| if namespace.is_none() { self.tasks.iter().find(|t| t.name == name) } else { None });
                 match sig {
                     None => {
                         self.diags.push(Diagnostic::error(
@@ -3010,11 +3852,20 @@ impl<'src> Checker<'src> {
             }
 
             StmtKind::Call {
+                namespace,
                 name,
                 name_span,
                 args,
             } => {
-                let _ = self.check_task_call(name, name_span, &args, false, None, Some(stmt_id));
+                let _ = self.check_task_call(
+                    namespace,
+                    name,
+                    name_span,
+                    &args,
+                    false,
+                    None,
+                    Some(stmt_id),
+                );
                 if !self.suppress_shadow_warnings
                     && !self.in_defer
                     && !is_handle_closer_name(name)
@@ -3088,6 +3939,11 @@ impl<'src> Checker<'src> {
                     }
                     (Some(exp_ty), Some(v)) => {
                         let eval = self.check_expr(v);
+                        if matches!(self.program.expr(v).kind, ExprKind::OptionNone)
+                            && matches!(exp_ty, Type::Option(_))
+                        {
+                            self.expr_types[v.0 as usize] = exp_ty;
+                        }
                         if let ExprKind::Var(ret_var) = self.program.expr(v).kind {
                             if let Some(sym_idx) = self.lookup(ret_var) {
                                 self.sym_must_close[sym_idx] = None;
@@ -3108,17 +3964,21 @@ impl<'src> Checker<'src> {
                             }
                         }
                         if let Some(got_ty) = eval.ty {
-                            let slice_from_text = exp_ty == Type::Slice && got_ty == Type::Text;
-                            if got_ty != exp_ty && !slice_from_text {
-                                let exp_str = self.fmt_ty(exp_ty);
-                                let got_str = self.fmt_ty(got_ty);
-                                self.diags.push(Diagnostic::error(
-                                    "E001",
-                                    "Return Type Mismatch",
-                                    format!("Task expects return type {exp_str}, but `return` evaluated to {got_str}."),
-                                    format!("Return a {exp_str} expression or update the task's `-> {got_str}` annotation."),
-                                    self.program.expr(v).span,
-                                ));
+                            if got_ty == Type::List(None) && matches!(exp_ty, Type::List(Some(_))) {
+                                self.expr_types[v.0 as usize] = exp_ty;
+                            } else {
+                                let slice_from_text = exp_ty == Type::Slice && got_ty == Type::Text;
+                                if got_ty != exp_ty && !slice_from_text {
+                                    let exp_str = self.fmt_ty(exp_ty);
+                                    let got_str = self.fmt_ty(got_ty);
+                                    self.diags.push(Diagnostic::error(
+                                        "E001",
+                                        "Return Type Mismatch",
+                                        format!("Task expects return type {exp_str}, but `return` evaluated to {got_str}."),
+                                        format!("Return a {exp_str} expression or update the task's `-> {got_str}` annotation."),
+                                        self.program.expr(v).span,
+                                    ));
+                                }
                             }
                         }
                     }
@@ -3476,7 +4336,15 @@ impl<'src> Checker<'src> {
                         "get",
                     );
                 } else {
+                    let prev_pending = self.pending_success_target;
+                    if let Some(existing_idx) = self.lookup(target) {
+                        self.last_unread_write[existing_idx] = None;
+                        self.pending_success_target = None;
+                    } else {
+                        self.pending_success_target = Some((target, "get"));
+                    }
                     self.check_guard_with_target(&guard, "get", stmt.span, depth, Some(val_ty));
+                    self.pending_success_target = prev_pending;
                     self.check_arrow_target(target, target_span, val_ty, container_tainted, "get");
                 }
             }
@@ -3793,14 +4661,109 @@ impl<'src> Checker<'src> {
             ExprKind::Str { parts, .. } => {
                 let mut tainted = false;
                 for part in parts {
-                    if let InterpPart::Var(name, _) = part {
-                        if let Some(sym_idx) = self.lookup(name) {
+                    if let InterpPart::Var(name, vspan) = part {
+                        if let Some((base, rest)) = name.split_once('.') {
+                            if let Some(sym_idx) = self.lookup(base) {
+                                if matches!(self.symbols[sym_idx].ty, Type::Record(_) | Type::Tuple(_)) {
+                                    self.check_definite_init(sym_idx, vspan);
+                                    self.check_not_moved(sym_idx, vspan);
+                                    self.mark_sym_read(sym_idx);
+                                    tainted |= self.symbols[sym_idx].tainted;
+                                    let mut cur_ty = self.symbols[sym_idx].ty;
+                                    for seg in rest.split('.') {
+                                        match cur_ty {
+                                            Type::Record(rec_id) => {
+                                                if let Some(f) = self.records[rec_id as usize]
+                                                    .fields
+                                                    .iter()
+                                                    .find(|f| f.name == seg)
+                                                {
+                                                    cur_ty = f.ty;
+                                                } else {
+                                                    let rname = &self.records[rec_id as usize].name;
+                                                    self.diags.push(Diagnostic::error(
+                                                        "E007",
+                                                        "Unknown Record Field",
+                                                        format!("Record `{rname}` has no field `{seg}`."),
+                                                        "Check the field name in the `record` definition.",
+                                                        vspan,
+                                                    ));
+                                                    break;
+                                                }
+                                            }
+                                            Type::Tuple(tid) => {
+                                                if let Ok(idx) = seg.parse::<usize>() {
+                                                    let elems = &self.tuples[tid as usize];
+                                                    if idx < elems.len() {
+                                                        cur_ty = elems[idx];
+                                                    } else {
+                                                        self.diags.push(Diagnostic::error(
+                                                            "E001",
+                                                            "Tuple Index Out of Bounds",
+                                                            format!(
+                                                                "Tuple index `.{idx}` is out of bounds for {}-element tuple.",
+                                                                elems.len()
+                                                            ),
+                                                            format!("Use an index between 0 and {}.", elems.len() - 1),
+                                                            vspan,
+                                                        ));
+                                                        break;
+                                                    }
+                                                } else {
+                                                    self.diags.push(Diagnostic::error(
+                                                        "E001",
+                                                        "Invalid Tuple Field",
+                                                        format!("Tuples use numeric indices (`.0`, `.1`), not `.{seg}`."),
+                                                        "Use `[tuple.0]` or `[tuple.1]`.",
+                                                        vspan,
+                                                    ));
+                                                    break;
+                                                }
+                                            }
+                                            other => {
+                                                let os = self.fmt_ty(other);
+                                                self.diags.push(Diagnostic::error(
+                                                    "E001",
+                                                    "Field Access on Non-Record",
+                                                    format!("Cannot access field `.{seg}` on {os}."),
+                                                    "Field access is only valid on `record` or tuple values.",
+                                                    vspan,
+                                                ));
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                self.diags.push(Diagnostic::error(
+                                    "E007",
+                                    "Undefined Variable",
+                                    format!("Variable `[{base}]` in string interpolation is not declared."),
+                                    format!("Declare `{base}` before interpolating `[{name}]`."),
+                                    vspan,
+                                ));
+                            }
+                        } else if let Some(sym_idx) = self.lookup(name) {
                             self.check_definite_init(sym_idx, expr.span);
                             self.check_not_moved(sym_idx, expr.span);
                             self.mark_sym_read(sym_idx);
                             tainted |= self.symbols[sym_idx].tainted;
                         } else if name == "args" {
                             tainted = true;
+                        } else if let Some((pending_name, op_label)) = self.pending_success_target {
+                            if pending_name == name {
+                                self.diags.push(Diagnostic::error(
+                                    "E007",
+                                    "Binding Not In Scope Inside `or:`",
+                                    format!(
+                                        "Binding `[{name}]` is only defined on the success path of `{op_label}` and is not in scope inside its `or:` block."
+                                    ),
+                                    format!(
+                                        "Declare `mut {name}: ...` before `{op_label}` to use it in `or:`, or use inline `{name}: {op_label} ... or <fallback>`."
+                                    ),
+                                    expr.span,
+                                ));
+                            }
                         }
                     }
                 }
@@ -3852,18 +4815,25 @@ impl<'src> Checker<'src> {
                 tainted: false,
             },
             ExprKind::EnumVariant {
+                namespace,
                 enum_name,
                 enum_span,
                 variant_name,
                 variant_span,
             } => {
-                if let Some((enum_id, def)) = self
-                    .enums
-                    .iter()
-                    .enumerate()
-                    .find(|(_, e)| e.name == enum_name)
-                {
+                let resolved = self.resolve_namespaced_symbol(namespace, enum_name, enum_span, "Enum");
+                let found_enum = resolved.as_deref().and_then(|canon| {
+                    self.enums.iter().enumerate().find(|(_, e)| e.name == canon)
+                }).or_else(|| {
+                    if namespace.is_none() {
+                        self.enums.iter().enumerate().find(|(_, e)| e.name == enum_name)
+                    } else {
+                        None
+                    }
+                });
+                if let Some((enum_id, def)) = found_enum {
                     if def.variants.iter().any(|v| v == variant_name) {
+                        self.resolved_enum_ids.insert(expr_id.0, enum_id);
                         ExprEval {
                             ty: Some(Type::Enum(enum_id as u16)),
                             tainted: false,
@@ -3882,12 +4852,61 @@ impl<'src> Checker<'src> {
                         }
                     }
                 } else {
+                    if resolved.is_some() {
+                        self.diags.push(Diagnostic::error(
+                            "E007",
+                            "Undefined Enum",
+                            format!("Enum `{enum_name}` has not been defined."),
+                            format!("Define `enum {enum_name}:` at the top level."),
+                            enum_span,
+                        ));
+                    }
+                    ExprEval {
+                        ty: None,
+                        tainted: false,
+                    }
+                }
+            }
+            ExprKind::NamespaceConst {
+                namespace,
+                ns_span,
+                name,
+                name_span,
+            } => {
+                let Some(canon) = self.resolve_namespaced_symbol(
+                    Some(namespace),
+                    name,
+                    ns_span.merge(name_span),
+                    "Constant",
+                ) else {
+                    return ExprEval {
+                        ty: None,
+                        tainted: false,
+                    };
+                };
+                if let Some(cv) = self
+                    .namespaced_const_values
+                    .get(&canon)
+                    .or_else(|| self.const_values.get(name))
+                    .cloned()
+                {
+                    let ty = match cv {
+                        ConstVal::Num(_) => Type::Number,
+                        ConstVal::Flag(_) => Type::Flag,
+                        ConstVal::Text(_) => Type::Text,
+                    };
+                    self.resolved_const_values.insert(expr_id.0, cv);
+                    ExprEval {
+                        ty: Some(ty),
+                        tainted: false,
+                    }
+                } else {
                     self.diags.push(Diagnostic::error(
                         "E007",
-                        "Undefined Enum",
-                        format!("Enum `{enum_name}` has not been defined."),
-                        format!("Define `enum {enum_name}:` at the top level."),
-                        enum_span,
+                        "Undefined Constant in Module",
+                        format!("Module `{namespace}` has no constant named `{name}`."),
+                        format!("Export a `pub const {name}: ...` from module `{namespace}`."),
+                        name_span,
                     ));
                     ExprEval {
                         ty: None,
@@ -4086,6 +5105,433 @@ impl<'src> Checker<'src> {
                             }
                         }
                     }
+                }
+            }
+            ExprKind::RecordInit {
+                namespace,
+                name,
+                name_span,
+                fields,
+            } => {
+                let canon = if namespace.is_some() {
+                    match self.resolve_namespaced_symbol(namespace, name, name_span, "Record") {
+                        Some(c) => c,
+                        None => {
+                            for (_, _, eid) in fields {
+                                self.check_expr(eid);
+                            }
+                            return ExprEval {
+                                ty: None,
+                                tainted: false,
+                            };
+                        }
+                    }
+                } else if let Some(prefix) = self.program.module_mangle_prefixes.get(&self.current_file_idx) {
+                    let mangled = format!("{prefix}{name}");
+                    if self.records.iter().any(|r| r.name == mangled) {
+                        mangled
+                    } else {
+                        name.to_string()
+                    }
+                } else {
+                    name.to_string()
+                };
+
+                let Some((rec_idx, rec_def)) = self
+                    .records
+                    .iter()
+                    .enumerate()
+                    .find(|(_, r)| r.name == canon)
+                    .map(|(i, r)| (i, r.clone()))
+                else {
+                    for (_, _, eid) in fields {
+                        self.check_expr(eid);
+                    }
+                    self.diags.push(Diagnostic::error(
+                        "E007",
+                        "Undefined Record",
+                        format!("Record `{name}` is not defined."),
+                        format!("Define `record {name}:` at top level."),
+                        name_span,
+                    ));
+                    return ExprEval {
+                        ty: None,
+                        tainted: false,
+                    };
+                };
+
+                let mut seen: Vec<&'src str> = Vec::with_capacity(fields.len());
+                let mut tainted = false;
+                for (fname, fspan, val_id) in fields {
+                    let ev = self.check_expr(val_id);
+                    tainted |= ev.tainted;
+                    if seen.contains(&fname) {
+                        self.diags.push(Diagnostic::error(
+                            "E008",
+                            "Duplicate Field in Record Literal",
+                            format!("Field `{fname}` was provided multiple times in `{name}(...)`."),
+                            format!("Provide `{fname}` only once."),
+                            fspan,
+                        ));
+                        continue;
+                    }
+                    seen.push(fname);
+                    if let Some(rf) = rec_def.fields.iter().find(|f| f.name == fname) {
+                        if let Some(got_ty) = ev.ty {
+                            if got_ty == Type::List(None) && matches!(rf.ty, Type::List(Some(_))) {
+                                self.expr_types[val_id.0 as usize] = rf.ty;
+                            } else if got_ty != rf.ty {
+                                let exp_s = self.fmt_ty(rf.ty);
+                                let got_s = self.fmt_ty(got_ty);
+                                self.diags.push(Diagnostic::error(
+                                    "E001",
+                                    "Record Field Type Mismatch",
+                                    format!(
+                                        "Field `{fname}` of `{name}` expects {exp_s}, got {got_s}."
+                                    ),
+                                    format!("Provide a {exp_s} value for `{fname}`."),
+                                    self.program.expr(val_id).span,
+                                ));
+                            }
+                        }
+                    } else {
+                        self.diags.push(Diagnostic::error(
+                            "E007",
+                            "Unknown Record Field",
+                            format!("Record `{name}` has no field `{fname}`."),
+                            "Check the field name in the `record` definition.",
+                            fspan,
+                        ));
+                    }
+                }
+                let missing: Vec<&str> = rec_def
+                    .fields
+                    .iter()
+                    .filter(|f| !seen.contains(&f.name.as_str()))
+                    .map(|f| f.name.as_str())
+                    .collect();
+                if !missing.is_empty() {
+                    self.diags.push(Diagnostic::error(
+                        "E001",
+                        "Missing Record Field(s)",
+                        format!(
+                            "Record literal `{name}(...)` is missing field(s): {}.",
+                            missing.join(", ")
+                        ),
+                        format!("Provide all fields of `{name}`."),
+                        name_span,
+                    ));
+                }
+                ExprEval {
+                    ty: Some(Type::Record(rec_idx as u16)),
+                    tainted,
+                }
+            }
+            ExprKind::FieldAccess {
+                target,
+                field,
+                field_span,
+            } => {
+                let target_ev = self.check_expr(target);
+                match target_ev.ty {
+                    Some(Type::Record(rec_id)) => {
+                        let rec = &self.records[rec_id as usize];
+                        if let Some(rf) = rec.fields.iter().find(|f| f.name == field) {
+                            ExprEval {
+                                ty: Some(rf.ty),
+                                tainted: target_ev.tainted,
+                            }
+                        } else {
+                            self.diags.push(Diagnostic::error(
+                                "E007",
+                                "Unknown Record Field",
+                                format!("Record `{}` has no field `{field}`.", rec.name),
+                                "Check the field name in the `record` definition.",
+                                field_span,
+                            ));
+                            ExprEval {
+                                ty: None,
+                                tainted: target_ev.tainted,
+                            }
+                        }
+                    }
+                    Some(other) => {
+                        let os = self.fmt_ty(other);
+                        self.diags.push(Diagnostic::error(
+                            "E001",
+                            "Field Access on Non-Record",
+                            format!("Cannot access field `.{field}` on {os}."),
+                            "Field access `.field` is only valid on `record` values.",
+                            field_span,
+                        ));
+                        ExprEval {
+                            ty: None,
+                            tainted: target_ev.tainted,
+                        }
+                    }
+                    None => ExprEval {
+                        ty: None,
+                        tainted: target_ev.tainted,
+                    },
+                }
+            }
+            ExprKind::MutRef(inner_id) => {
+                let inner_ev = self.check_expr(inner_id);
+                self.diags.push(Diagnostic::error(
+                    "E001",
+                    "Invalid `mut` Reference Position",
+                    "`mut [...]` is only allowed directly as a task call argument for a `mut` parameter.",
+                    "Pass `mut [var]` directly inside `call task_name(mut [var])`.",
+                    expr.span,
+                ));
+                inner_ev
+            }
+            ExprKind::Tuple(elems) => {
+                let mut elem_tys = Vec::with_capacity(elems.len());
+                let mut tainted = false;
+                let mut ok = true;
+                for eid in elems {
+                    let ev = self.check_expr(eid);
+                    tainted |= ev.tainted;
+                    if let Some(t) = ev.ty {
+                        elem_tys.push(t);
+                    } else {
+                        ok = false;
+                    }
+                }
+                if ok {
+                    let tid = self.intern_tuple(elem_tys);
+                    ExprEval {
+                        ty: Some(Type::Tuple(tid)),
+                        tainted,
+                    }
+                } else {
+                    ExprEval {
+                        ty: None,
+                        tainted,
+                    }
+                }
+            }
+            ExprKind::TupleIndex {
+                target,
+                index,
+                index_span,
+            } => {
+                let target_ev = self.check_expr(target);
+                match target_ev.ty {
+                    Some(Type::Tuple(tid)) => {
+                        let elems = &self.tuples[tid as usize];
+                        if index < elems.len() {
+                            ExprEval {
+                                ty: Some(elems[index]),
+                                tainted: target_ev.tainted,
+                            }
+                        } else {
+                            self.diags.push(Diagnostic::error(
+                                "E001",
+                                "Tuple Index Out of Bounds",
+                                format!(
+                                    "Tuple index `.{index}` is out of bounds for {}-element tuple.",
+                                    elems.len()
+                                ),
+                                format!("Use an index between 0 and {}.", elems.len() - 1),
+                                index_span,
+                            ));
+                            ExprEval {
+                                ty: None,
+                                tainted: target_ev.tainted,
+                            }
+                        }
+                    }
+                    Some(other) => {
+                        let os = self.fmt_ty(other);
+                        self.diags.push(Diagnostic::error(
+                            "E001",
+                            "Tuple Index on Non-Tuple",
+                            format!("Cannot index `.{index}` on {os}."),
+                            "Positional `.0` / `.1` indexing is only valid on tuple values.",
+                            index_span,
+                        ));
+                        ExprEval {
+                            ty: None,
+                            tainted: target_ev.tainted,
+                        }
+                    }
+                    None => ExprEval {
+                        ty: None,
+                        tainted: target_ev.tainted,
+                    },
+                }
+            }
+            ExprKind::OptionSome(inner_id) => {
+                let inner = self.check_expr(inner_id);
+                let scalar = inner.ty.and_then(crate::ast::ScalarType::from_type);
+                match (inner.ty, scalar) {
+                    (Some(_), Some(s)) => ExprEval {
+                        ty: Some(Type::Option(s)),
+                        tainted: inner.tainted,
+                    },
+                    (Some(other), None) => {
+                        let os = self.fmt_ty(other);
+                        self.diags.push(Diagnostic::error(
+                            "E001",
+                            "Unsupported `Option` Inner Type",
+                            format!("`Option<T>` does not support `{os}`."),
+                            "Use `TEXT`, `NUMBER`, `FLAG`, `SLICE`, `()`, `enum`, `record`, or tuple inside `Option<T>`.",
+                            expr.span,
+                        ));
+                        ExprEval {
+                            ty: None,
+                            tainted: inner.tainted,
+                        }
+                    }
+                    _ => ExprEval {
+                        ty: None,
+                        tainted: inner.tainted,
+                    },
+                }
+            }
+            ExprKind::OptionNone => {
+                let inner_scalar = match self.current_task_return {
+                    Some((Some(Type::Option(s)), _)) => s,
+                    _ => crate::ast::ScalarType::Unit,
+                };
+                ExprEval {
+                    ty: Some(Type::Option(inner_scalar)),
+                    tainted: false,
+                }
+            }
+            ExprKind::OptionUnwrapOr {
+                expr: opt_id,
+                default: def_id,
+            } => {
+                let opt_ev = self.check_expr(opt_id);
+                let def_ev = self.check_expr(def_id);
+                match opt_ev.ty {
+                    Some(Type::Option(inner)) => {
+                        let inner_ty = inner.to_type();
+                        if let Some(got_ty) = def_ev.ty {
+                            if got_ty != inner_ty {
+                                let exp_s = self.fmt_ty(inner_ty);
+                                let got_s = self.fmt_ty(got_ty);
+                                self.diags.push(Diagnostic::error(
+                                    "E001",
+                                    "`unwrap_or` Default Type Mismatch",
+                                    format!("`.unwrap_or(...)` expects {exp_s}, got {got_s}."),
+                                    format!("Pass a {exp_s} fallback value."),
+                                    self.program.expr(def_id).span,
+                                ));
+                            }
+                        }
+                        ExprEval {
+                            ty: Some(inner_ty),
+                            tainted: opt_ev.tainted || def_ev.tainted,
+                        }
+                    }
+                    Some(other) => {
+                        let os = self.fmt_ty(other);
+                        self.diags.push(Diagnostic::error(
+                            "E001",
+                            "`.unwrap_or` Requires `Option<T>`",
+                            format!("Cannot call `.unwrap_or(...)` on {os}."),
+                            "Call `.unwrap_or(default)` on an `Option<T>` value.",
+                            expr.span,
+                        ));
+                        ExprEval {
+                            ty: None,
+                            tainted: opt_ev.tainted || def_ev.tainted,
+                        }
+                    }
+                    None => ExprEval {
+                        ty: None,
+                        tainted: opt_ev.tainted || def_ev.tainted,
+                    },
+                }
+            }
+            ExprKind::OrReturn {
+                expr: inner_id,
+                ret_val,
+            } => {
+                let inner_ev = self.check_expr(inner_id);
+                let ret_check = ret_val.map(|rv| (rv, self.check_expr(rv)));
+                if let Some((expected_opt, _)) = self.current_task_return {
+                    match (expected_opt, &ret_check) {
+                        (None, None) => {}
+                        (None, Some((rv, _))) => {
+                            self.diags.push(Diagnostic::error(
+                                "E001",
+                                "Void Task Cannot Return a Value",
+                                "This `task` has no `-> TYPE` return declaration, so `or return` must not take a value.",
+                                "Write `or return` without a value.",
+                                self.program.expr(*rv).span,
+                            ));
+                        }
+                        (Some(exp_ty), None) => {
+                            let es = self.fmt_ty(exp_ty);
+                            self.diags.push(Diagnostic::error(
+                                "E001",
+                                "Expected Return Value in `or return`",
+                                format!("This `task` returns {es}, so `or return` must provide a value."),
+                                format!("Write `or return <{es}>`."),
+                                expr.span,
+                            ));
+                        }
+                        (Some(exp_ty), Some((rv, rev))) => {
+                            if matches!(self.program.expr(*rv).kind, ExprKind::OptionNone)
+                                && matches!(exp_ty, Type::Option(_))
+                            {
+                                self.expr_types[rv.0 as usize] = exp_ty;
+                            } else if let Some(got_ty) = rev.ty {
+                                if got_ty != exp_ty {
+                                    let es = self.fmt_ty(exp_ty);
+                                    let gs = self.fmt_ty(got_ty);
+                                    self.diags.push(Diagnostic::error(
+                                        "E001",
+                                        "Incompatible `or return` Type",
+                                        format!("`or return` returned {gs}, but task declares return type {es}."),
+                                        format!("Return a {es} value after `or return`."),
+                                        self.program.expr(*rv).span,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    self.diags.push(Diagnostic::error(
+                        "E001",
+                        "`or return` Outside Task",
+                        "`or return` can only appear inside a `task` body.",
+                        "Move this inside a `task` or use `or stop \"...\"`.",
+                        expr.span,
+                    ));
+                }
+                match inner_ev.ty {
+                    Some(Type::Option(inner)) => ExprEval {
+                        ty: Some(inner.to_type()),
+                        tainted: inner_ev.tainted,
+                    },
+                    Some(Type::Result { ok, .. }) => ExprEval {
+                        ty: Some(ok.to_type()),
+                        tainted: inner_ev.tainted,
+                    },
+                    Some(other) => {
+                        let os = self.fmt_ty(other);
+                        self.diags.push(Diagnostic::error(
+                            "E001",
+                            "`or return` Requires `Option<T>` or `Result<T, E>`",
+                            format!("Cannot apply `or return` to {os}."),
+                            "Use `or return` on an `Option<T>` or `Result<T, E>` expression.",
+                            expr.span,
+                        ));
+                        ExprEval {
+                            ty: None,
+                            tainted: inner_ev.tainted,
+                        }
+                    }
+                    None => ExprEval {
+                        ty: None,
+                        tainted: inner_ev.tainted,
+                    },
                 }
             }
             ExprKind::Try(inner_id) => {
@@ -4485,6 +5931,36 @@ impl<'src> Checker<'src> {
                         ty: Some(Type::List(Some(ElemType::Text))),
                         tainted: true,
                     }
+                } else if let Some((pending_name, op_label)) = self.pending_success_target {
+                    if pending_name == name {
+                        self.diags.push(Diagnostic::error(
+                            "E007",
+                            "Binding Not In Scope Inside `or:`",
+                            format!(
+                                "Binding `[{name}]` is only defined on the success path of `{op_label}` and is not in scope inside its `or:` block."
+                            ),
+                            format!(
+                                "Declare `mut {name}: ...` before `{op_label}` to use it in `or:`, or use inline `{name}: {op_label} ... or <fallback>`."
+                            ),
+                            expr.span,
+                        ));
+                        ExprEval {
+                            ty: None,
+                            tainted: false,
+                        }
+                    } else {
+                        self.diags.push(Diagnostic::error(
+                            "E007",
+                            "Undefined Variable",
+                            format!("Variable `[{name}]` has not been declared yet."),
+                            format!("Declare `{name}` before referencing `[{name}]`."),
+                            expr.span,
+                        ));
+                        ExprEval {
+                            ty: None,
+                            tainted: false,
+                        }
+                    }
                 } else {
                     self.diags.push(Diagnostic::error(
                         "E007",
@@ -4664,10 +6140,19 @@ impl<'src> Checker<'src> {
                 }
             }
             ExprKind::Call {
+                namespace,
                 name,
                 name_span,
                 args,
-            } => self.check_task_call(name, name_span, &args, true, Some(expr_id), None),
+            } => self.check_task_call(
+                namespace,
+                name,
+                name_span,
+                &args,
+                true,
+                Some(expr_id),
+                None,
+            ),
             ExprKind::Binary { op, lhs, rhs } => {
                 let l = self.check_expr(lhs);
                 let r = self.check_expr(rhs);
@@ -4765,6 +6250,24 @@ impl<'src> Checker<'src> {
                                         "Strict Type Lock Violation",
                                         format!("Cannot compare {lt_str} with {rt_str}; Chant forbids implicit coercion."),
                                         "Compare values of the exact same type.",
+                                        expr.span,
+                                    ));
+                                    None
+                                }
+                            }
+                            BinOp::Or if matches!(lt, Type::Option(_)) => {
+                                let Type::Option(inner) = lt else { unreachable!() };
+                                let inner_ty = inner.to_type();
+                                if rt == inner_ty {
+                                    Some(inner_ty)
+                                } else {
+                                    let exp_s = self.fmt_ty(inner_ty);
+                                    let got_s = self.fmt_ty(rt);
+                                    self.diags.push(Diagnostic::error(
+                                        "E001",
+                                        "Option Fallback Type Mismatch",
+                                        format!("`Option` fallback `or` expects {exp_s}, got {got_s}."),
+                                        format!("Provide a {exp_s} fallback value."),
                                         expr.span,
                                     ));
                                     None
@@ -5097,6 +6600,7 @@ impl<'src> Checker<'src> {
 
     fn check_task_call(
         &mut self,
+        namespace: Option<&'src str>,
         name: &'src str,
         name_span: Span,
         args: &[ExprId],
@@ -5107,7 +6611,39 @@ impl<'src> Checker<'src> {
         let mut arg_evals = Vec::with_capacity(args.len());
         let mut any_tainted = false;
         for &arg_id in args {
-            let ev = self.check_expr(arg_id);
+            let ev = if let ExprKind::MutRef(inner_id) = self.program.expr(arg_id).kind {
+                let inner_ev = self.check_expr(inner_id);
+                self.expr_types[arg_id.0 as usize] = inner_ev.ty.unwrap_or(Type::Text);
+                match self.program.expr(inner_id).kind {
+                    ExprKind::Var(vname) => {
+                        if let Some(sym_idx) = self.lookup(vname) {
+                            if !self.symbols[sym_idx].mutable {
+                                self.diags.push(Diagnostic::error(
+                                    "E002",
+                                    "Immutable Variable Passed as `mut`",
+                                    format!("Cannot pass immutable variable `{vname}` as `mut`."),
+                                    format!("Declare `mut {vname}: ...` to allow mutation."),
+                                    self.program.expr(arg_id).span,
+                                ));
+                            }
+                            self.sym_writes[sym_idx] += 1;
+                            self.last_unread_write[sym_idx] = None;
+                        }
+                    }
+                    _ => {
+                        self.diags.push(Diagnostic::error(
+                            "E001",
+                            "`mut` Argument Must Be a Variable",
+                            "A `mut` call argument must be a mutable variable (`mut [var]`).",
+                            "Declare a `mut` variable and pass `mut [var]`.",
+                            self.program.expr(arg_id).span,
+                        ));
+                    }
+                }
+                inner_ev
+            } else {
+                self.check_expr(arg_id)
+            };
             any_tainted |= ev.tainted;
             arg_evals.push((arg_id, ev));
         }
@@ -5423,23 +6959,46 @@ impl<'src> Checker<'src> {
             };
         }
 
-        if let Some(ev) = self.check_builtin_sys_call(name, name_span, &arg_evals, any_tainted) {
-            return ev;
+        if namespace.is_none() {
+            if let Some(ev) = self.check_builtin_sys_call(name, name_span, &arg_evals, any_tainted) {
+                return ev;
+            }
         }
 
-        let Some(sig_idx) = self.tasks.iter().position(|t| t.name == name) else {
-            self.diags.push(Diagnostic::error(
-                "E007",
-                "Undefined Task",
-                format!("Task `{name}` has not been defined."),
-                format!("Define `task {name}(...)` at the top level or `import` it before calling it."),
-                name_span,
-            ));
+        let target_canon = self.resolve_namespaced_symbol(namespace, name, name_span, "Task");
+        let sig_idx_opt = target_canon
+            .as_deref()
+            .and_then(|canon| self.tasks.iter().position(|t| t.canon_name == canon))
+            .or_else(|| {
+                if namespace.is_none() {
+                    self.tasks.iter().position(|t| t.name == name)
+                } else {
+                    None
+                }
+            });
+        let Some(sig_idx) = sig_idx_opt else {
+            if namespace.is_none() || target_canon.is_some() {
+                self.diags.push(Diagnostic::error(
+                    "E007",
+                    "Undefined Task",
+                    format!("Task `{name}` has not been defined."),
+                    format!("Define `task {name}(...)` at the top level or `import` it before calling it."),
+                    name_span,
+                ));
+            }
             return ExprEval {
                 ty: None,
                 tainted: false,
             };
         };
+        let resolved_canon = self.tasks[sig_idx].canon_name.clone();
+        if resolved_canon != name {
+            if let Some(eid) = call_expr_id {
+                self.mono_call_targets.insert(eid.0, resolved_canon);
+            } else if let Some(sid) = call_stmt_id {
+                self.mono_stmt_call_targets.insert(sid.0, resolved_canon);
+            }
+        }
 
         if call_expr_id.is_some_and(|eid| self.program.pipe_calls.contains(&eid.0)) {
             let mut visiting = std::collections::HashSet::new();
@@ -5524,11 +7083,17 @@ impl<'src> Checker<'src> {
                 }
             }
             if !had_err {
-                let missing: Vec<&str> = slots
+                let raw_defaults: Vec<Option<ExprId>> = self.tasks[sig_idx]
+                    .raw_params
                     .iter()
-                    .enumerate()
-                    .filter_map(|(i, s)| if s.is_none() { Some(param_names[i]) } else { None })
+                    .map(|p| p.default)
                     .collect();
+                let mut missing: Vec<&str> = Vec::new();
+                for (i, s) in slots.iter().enumerate() {
+                    if s.is_none() && raw_defaults.get(i).and_then(|d| *d).is_none() {
+                        missing.push(param_names[i]);
+                    }
+                }
                 if !missing.is_empty() {
                     self.diags.push(Diagnostic::error(
                         "E001",
@@ -5538,15 +7103,28 @@ impl<'src> Checker<'src> {
                         name_span,
                     ));
                 } else {
+                    let param_tys: Vec<Type> = self.tasks[sig_idx]
+                        .params
+                        .iter()
+                        .map(|(_, t, _)| *t)
+                        .collect();
                     let mut reordered_evals = Vec::with_capacity(slots.len());
                     let mut reordered_ids = Vec::with_capacity(slots.len());
-                    for s in slots {
-                        let orig_idx = s.unwrap();
-                        reordered_ids.push(arg_evals[orig_idx].0);
-                        reordered_evals.push((arg_evals[orig_idx].0, ExprEval {
-                            ty: arg_evals[orig_idx].1.ty,
-                            tainted: arg_evals[orig_idx].1.tainted,
-                        }));
+                    for (i, s) in slots.into_iter().enumerate() {
+                        if let Some(orig_idx) = s {
+                            reordered_ids.push(arg_evals[orig_idx].0);
+                            reordered_evals.push((arg_evals[orig_idx].0, ExprEval {
+                                ty: arg_evals[orig_idx].1.ty,
+                                tainted: arg_evals[orig_idx].1.tainted,
+                            }));
+                        } else if let Some(def_id) = raw_defaults.get(i).and_then(|d| *d) {
+                            let def_ty = param_tys.get(i).copied();
+                            reordered_ids.push(def_id);
+                            reordered_evals.push((def_id, ExprEval {
+                                ty: def_ty,
+                                tainted: false,
+                            }));
+                        }
                     }
                     arg_evals = reordered_evals;
                     if let Some(eid) = call_expr_id {
@@ -5819,6 +7397,36 @@ impl<'src> Checker<'src> {
                 )
             };
 
+        if arg_evals.len() < expected_params.len() {
+            let raw_defaults: Vec<Option<ExprId>> = self.tasks[sig_idx]
+                .raw_params
+                .iter()
+                .map(|p| p.default)
+                .collect();
+            let can_fill = (arg_evals.len()..expected_params.len())
+                .all(|i| raw_defaults.get(i).and_then(|d| *d).is_some());
+            if can_fill {
+                let mut filled_ids: Vec<ExprId> = arg_evals.iter().map(|(id, _)| *id).collect();
+                for i in arg_evals.len()..expected_params.len() {
+                    let def_id = raw_defaults[i].unwrap();
+                    let p_ty = expected_params[i].1;
+                    filled_ids.push(def_id);
+                    arg_evals.push((
+                        def_id,
+                        ExprEval {
+                            ty: Some(p_ty),
+                            tainted: false,
+                        },
+                    ));
+                }
+                if let Some(eid) = call_expr_id {
+                    self.reordered_expr_calls.entry(eid.0).or_insert(filled_ids);
+                } else if let Some(sid) = call_stmt_id {
+                    self.reordered_stmt_calls.entry(sid.0).or_insert(filled_ids);
+                }
+            }
+        }
+
         if arg_evals.len() != expected_params.len() {
             self.diags.push(Diagnostic::error(
                 "E001",
@@ -5835,20 +7443,50 @@ impl<'src> Checker<'src> {
             for (idx, ((arg_id, ev), (p_name, p_ty, _))) in
                 arg_evals.iter().zip(expected_params.iter()).enumerate()
             {
+                let param_is_mut = self.tasks[sig_idx]
+                    .raw_params
+                    .get(idx)
+                    .is_some_and(|p| p.is_mut);
+                let arg_is_mut = matches!(self.program.expr(*arg_id).kind, ExprKind::MutRef(_));
+                if param_is_mut && !arg_is_mut {
+                    self.diags.push(Diagnostic::error(
+                        "E001",
+                        "Missing `mut` at Call Site",
+                        format!(
+                            "Parameter `{p_name}` of task `{name}` is `mut` (pass-by-reference)."
+                        ),
+                        format!("Write `mut [...]` at the call site for `{p_name}`."),
+                        self.program.expr(*arg_id).span,
+                    ));
+                } else if !param_is_mut && arg_is_mut {
+                    self.diags.push(Diagnostic::error(
+                        "E001",
+                        "Unexpected `mut` at Call Site",
+                        format!(
+                            "Parameter `{p_name}` of task `{name}` is read-only (pass-by-value)."
+                        ),
+                        format!("Remove `mut` from the argument for `{p_name}`."),
+                        self.program.expr(*arg_id).span,
+                    ));
+                }
                 if let Some(got_ty) = ev.ty {
-                    let slice_from_text = *p_ty == Type::Slice && got_ty == Type::Text;
-                    if got_ty != *p_ty && !slice_from_text {
-                        let p_str = self.fmt_ty(*p_ty);
-                        let got_str = self.fmt_ty(got_ty);
-                        self.diags.push(Diagnostic::error(
-                            "E001",
-                            "Task Argument Type Mismatch",
-                            format!(
-                                "Parameter `{p_name}` of task `{name}` expects {p_str}, got {got_str}."
-                            ),
-                            format!("Pass a {p_str} expression for `{p_name}`."),
-                            self.program.expr(*arg_id).span,
-                        ));
+                    if got_ty == Type::List(None) && matches!(*p_ty, Type::List(Some(_))) {
+                        self.expr_types[arg_id.0 as usize] = *p_ty;
+                    } else {
+                        let slice_from_text = *p_ty == Type::Slice && got_ty == Type::Text;
+                        if got_ty != *p_ty && !slice_from_text {
+                            let p_str = self.fmt_ty(*p_ty);
+                            let got_str = self.fmt_ty(got_ty);
+                            self.diags.push(Diagnostic::error(
+                                "E001",
+                                "Task Argument Type Mismatch",
+                                format!(
+                                    "Parameter `{p_name}` of task `{name}` expects {p_str}, got {got_str}."
+                                ),
+                                format!("Pass a {p_str} expression for `{p_name}`."),
+                                self.program.expr(*arg_id).span,
+                            ));
+                        }
                     }
                 }
                 if idx < 64 && ev.tainted && (sink_mask & (1u64 << idx)) != 0 {
@@ -5932,6 +7570,7 @@ fn block_has_daemon_pacing_or_exit<'src>(program: &Program<'src>, stmts: &[StmtI
             }
             StmtKind::Ask { guard, .. }
             | StmtKind::ToNumber { guard, .. }
+            | StmtKind::ToFlag { guard, .. }
             | StmtKind::Read { guard, .. }
             | StmtKind::Write { guard, .. }
             | StmtKind::Capture { guard, .. }
@@ -6071,7 +7710,11 @@ fn ast_block_is_pure<'src>(
             ast_expr_is_pure(program, *text, visiting) && ast_expr_is_pure(program, *sep, visiting)
         }
         StmtKind::Calc { expr, .. } => ast_expr_is_pure(program, *expr, visiting),
-        StmtKind::ToNumber { .. } => true,
+        StmtKind::ToNumber { .. }
+        | StmtKind::ToText { .. }
+        | StmtKind::ToFlag { .. }
+        | StmtKind::Record { .. } => true,
+        StmtKind::TupleDestruct { value, .. } => ast_expr_is_pure(program, *value, visiting),
         _ => false,
     })
 }
@@ -6087,6 +7730,7 @@ fn ast_expr_is_pure<'src>(
         | ExprKind::Str { .. }
         | ExprKind::EmbedAsset { .. }
         | ExprKind::EnumVariant { .. }
+        | ExprKind::NamespaceConst { .. }
         | ExprKind::MapInit(_)
         | ExprKind::Var(_)
         | ExprKind::Os
@@ -6096,6 +7740,23 @@ fn ast_expr_is_pure<'src>(
             crate::ast::FStrPart::Expr(eid) => ast_expr_is_pure(program, *eid, visiting),
         }),
         ExprKind::List(items) => items.iter().all(|&i| ast_expr_is_pure(program, i, visiting)),
+        ExprKind::RecordInit { fields, .. } => fields
+            .iter()
+            .all(|(_, _, e)| ast_expr_is_pure(program, *e, visiting)),
+        ExprKind::FieldAccess { target, .. }
+        | ExprKind::MutRef(target)
+        | ExprKind::TupleIndex { target, .. } => ast_expr_is_pure(program, *target, visiting),
+        ExprKind::Tuple(elems) => elems.iter().all(|&e| ast_expr_is_pure(program, e, visiting)),
+        ExprKind::OptionSome(inner) => ast_expr_is_pure(program, *inner, visiting),
+        ExprKind::OptionNone => true,
+        ExprKind::OptionUnwrapOr { expr, default } => {
+            ast_expr_is_pure(program, *expr, visiting)
+                && ast_expr_is_pure(program, *default, visiting)
+        }
+        ExprKind::OrReturn { expr, ret_val } => {
+            ast_expr_is_pure(program, *expr, visiting)
+                && ret_val.is_none_or(|rv| ast_expr_is_pure(program, rv, visiting))
+        }
         ExprKind::Unary { expr, .. }
         | ExprKind::ResultOk(expr)
         | ExprKind::ResultErr(expr)
@@ -6196,19 +7857,56 @@ fn block_definitely_returns<'src>(
                 let has_wildcard = arms
                     .iter()
                     .any(|a| matches!(a.pattern, MatchPattern::Wildcard(_)));
-                let all_enum_variants = if !has_wildcard {
+                let all_option_variants = if !has_wildcard {
+                    let has_some = arms
+                        .iter()
+                        .any(|a| matches!(a.pattern, MatchPattern::OptionSome { .. }));
+                    let has_none = arms
+                        .iter()
+                        .any(|a| matches!(a.pattern, MatchPattern::OptionNone(_)));
+                    has_some && has_none
+                } else {
+                    false
+                };
+                let all_enum_variants = if !has_wildcard && !all_option_variants {
                     let mut target_enum: Option<(usize, Vec<bool>)> = None;
                     let mut valid = !arms.is_empty();
                     for arm in arms {
                         if let MatchPattern::EnumVariant {
+                            namespace,
                             enum_name,
                             variant_name,
                             ..
                         } = arm.pattern
                         {
-                            if let Some((e_idx, def)) =
+                            let file_idx = program
+                                .stmt_owner
+                                .get(&id.0)
+                                .copied()
+                                .unwrap_or(0);
+                            let matched_enum = if let Some(ns) = namespace {
+                                let prefix = program
+                                    .namespaces
+                                    .get(&(file_idx, ns.to_string()))
+                                    .and_then(|(fi, _)| program.module_mangle_prefixes.get(fi));
+                                enums.iter().enumerate().find(|(_, e)| {
+                                    if let Some(p) = prefix {
+                                        e.name == format!("{p}{enum_name}")
+                                    } else {
+                                        e.name == enum_name
+                                    }
+                                })
+                            } else if let Some(p) = program.module_mangle_prefixes.get(&file_idx) {
+                                let mangled = format!("{p}{enum_name}");
+                                enums
+                                    .iter()
+                                    .enumerate()
+                                    .find(|(_, e)| e.name == mangled)
+                                    .or_else(|| enums.iter().enumerate().find(|(_, e)| e.name == enum_name))
+                            } else {
                                 enums.iter().enumerate().find(|(_, e)| e.name == enum_name)
-                            {
+                            };
+                            if let Some((e_idx, def)) = matched_enum {
                                 let (eid, seen) = target_enum
                                     .get_or_insert_with(|| (e_idx, vec![false; def.variants.len()]));
                                 if *eid != e_idx {
@@ -6233,7 +7931,7 @@ fn block_definitely_returns<'src>(
                 } else {
                     false
                 };
-                if (has_wildcard || all_enum_variants)
+                if (has_wildcard || all_option_variants || all_enum_variants)
                     && arms
                         .iter()
                         .all(|a| block_definitely_returns(program, &a.body, enums))
@@ -6303,6 +8001,22 @@ fn expr_is_precheckable<'src>(checker: &Checker<'src>, id: ExprId) -> bool {
             crate::ast::FStrPart::Expr(eid) => expr_is_precheckable(checker, *eid),
         }),
         ExprKind::List(items) => items.iter().all(|&e| expr_is_precheckable(checker, e)),
+        ExprKind::RecordInit { fields, .. } => {
+            fields.iter().all(|(_, _, e)| expr_is_precheckable(checker, *e))
+        }
+        ExprKind::FieldAccess { target, .. }
+        | ExprKind::MutRef(target)
+        | ExprKind::TupleIndex { target, .. } => expr_is_precheckable(checker, *target),
+        ExprKind::Tuple(elems) => elems.iter().all(|&e| expr_is_precheckable(checker, e)),
+        ExprKind::OptionSome(inner) => expr_is_precheckable(checker, *inner),
+        ExprKind::OptionNone => true,
+        ExprKind::OptionUnwrapOr { expr, default } => {
+            expr_is_precheckable(checker, *expr) && expr_is_precheckable(checker, *default)
+        }
+        ExprKind::OrReturn { expr, ret_val } => {
+            expr_is_precheckable(checker, *expr)
+                && ret_val.is_none_or(|rv| expr_is_precheckable(checker, rv))
+        }
         ExprKind::Unary { expr, .. }
         | ExprKind::IsEmpty(expr)
         | ExprKind::ResultOk(expr)
@@ -6321,7 +8035,8 @@ fn expr_is_precheckable<'src>(checker: &Checker<'src>, id: ExprId) -> bool {
         | ExprKind::Bool(_)
         | ExprKind::Unit
         | ExprKind::MapInit(_)
-        | ExprKind::EnumVariant { .. } => true,
+        | ExprKind::EnumVariant { .. }
+        | ExprKind::NamespaceConst { .. } => true,
     }
 }
 
@@ -6587,6 +8302,9 @@ fn mangle_type_part(ty: Type, enums: &[EnumDef]) -> String {
             .get(id as usize)
             .map(|e| format!("ENUM_{}", e.name))
             .unwrap_or_else(|| format!("ENUM_{id}")),
+        Type::Record(id) => format!("REC_{id}"),
+        Type::Tuple(id) => format!("TUP_{id}"),
+        Type::Option(inner) => format!("OPT_{}", mangle_type_part(inner.to_type(), enums)),
         Type::Result { ok, err } => format!(
             "RES_{}_{}",
             mangle_type_part(ok.to_type(), enums),
